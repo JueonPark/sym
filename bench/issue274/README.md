@@ -1,10 +1,12 @@
 # When does a folded relocation help? Issue 274, artifact v1
 
+Download **`evaluation-issue274-2026-11-28-v1`** from the [Sym Artifacts Wiki](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-274). The package contains the original process receipts, native runtime, historical replay inputs and checksums. [Download manifest](https://raw.githubusercontent.com/wiki/JueonPark/sym/artifacts/evaluation-issue274-2026-11-28-v1/manifest.json)
+
 This evaluation follows a relocation from its compiler-produced plan through a completed application request. The comparison changes at each boundary. A plan can save a materialization even when a manual kernel runs faster. Reusing a plan can reduce preparation even when the framework endpoint takes longer. The original model and capacity experiments put those effects in context.
 
 ## Completed application requests
 
-The prospective experiment measures a pretrained SqueezeNet 1.1 on real image crops from normalized CPU pixels to completed GPU logits. The protocol, admission rule, controls, assets, stopping rule and paired p95 test were published before timing. Each arm gets the same 112 inputs and resident FP32 model. Each compiled arm gets a fresh compiler cache and the same Inductor options. The model runs on one RTX 4070 Ti SUPER. [Protocol freeze](https://github.com/JueonPark/sym/commit/9a986f34a1ef9e14d693e5236a49a7567e1cd130) · [Application protocol](APPLICATION_PROTOCOL.md) · [Raw processes and logs](application-records.tar.gz)
+The prospective experiment measures a pretrained SqueezeNet 1.1 on real image crops from normalized CPU pixels to completed GPU logits. The protocol, admission rule, controls, assets, stopping rule and paired p95 test were published before timing. Each arm gets the same 112 inputs and resident FP32 model. Each compiled arm gets a fresh compiler cache and the same Inductor options. The model runs on one RTX 4070 Ti SUPER. [Protocol freeze](https://github.com/JueonPark/sym/commit/9a986f34a1ef9e14d693e5236a49a7567e1cd130) · [Application protocol](APPLICATION_PROTOCOL.md) · [Raw processes and logs](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-274)
 
 | Completed time, median across six fresh processes | Torch eager | Torch Inductor | Sym + Inductor |
 | --- | ---: | ---: | ---: |
@@ -15,7 +17,7 @@ The prospective experiment measures a pretrained SqueezeNet 1.1 on real image cr
 
 The automatic path reduced warm p95 in all six pairs against Inductor. Its paired geometric mean latency ratio was **0.795** (95% process-pair bootstrap interval **0.634–0.904**), meeting the prespecified criterion. Warm p50 regressed in one pair. Eager had the lowest accounted 112-call cost. The latency result covers the entire compiled inference function, including the effects of the rewrite on its consumer. Isolating the native layout kernel's contribution would require a separate intervention. [All round ratios, phases and memory observations](APPLICATION_RESULTS.md)
 
-In each Sym process, the default policy used Torch on the first call, built one native group, and executed the next 111 requests with 110 rebinds. All 2,016 measured and warmup logits passed the eager-reference tolerance and top-1 check. After timing, three transferred tensors matched the eager bits and survived owner retirement. The strided view took the guarded fallback. These observations qualify a reusable FP32 input transformation with changing values and sufficient repeated work. [Runner and checks](application.py) · [Versioned receipts](application-records.tar.gz)
+In each Sym process, the default policy used Torch on the first call, built one native group, and executed the next 111 requests with 110 rebinds. All 2,016 measured and warmup logits passed the eager-reference tolerance and top-1 check. After timing, three transferred tensors matched the eager bits and survived owner retirement. The strided view took the guarded fallback. These observations qualify a reusable FP32 input transformation with changing values and sufficient repeated work. [Runner and checks](application.py) · [Versioned receipts](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-274)
 
 ## Where a measured benefit survives
 
@@ -42,14 +44,17 @@ Each open circle is one #272 process, the diamond its cross-process median. Both
 
 ## Reproduce the results
 
-From the root of a checkout containing this release, verify the new files and the historical repository inputs. To replay the application receipts, use Python 3.10+ and an empty extraction directory. This scoring path requires no GPU, pretrained weights or Torch install.
+The [Wiki download instructions](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-274#download-and-verify) verify and extract the entire package. From the extracted `sym-issue274-2026-11-28-v1` directory, replay all 18 application processes on CPU using Python 3.10+:
 
 ```sh
-(cd bench/issue274 && sha256sum -c SHA256SUMS)
-python -m bench.issue274.verify_catalog
-mkdir -p /tmp/sym274-replay
-tar -xzf bench/issue274/application-records.tar.gz -C /tmp/sym274-replay
-python -m bench.issue274.verify_application /tmp/sym274-replay/application-records/accepted
+sha256sum -c SHA256SUMS
+work=$(mktemp -d)
+tar -xzf source/bench/issue274/application-records.tar.gz -C "$work"
+cd source
+python3 -B -m bench.issue274.verify_application "$work/application-records/accepted"
+python3 -B -m bench.issue274.verify_catalog
 ```
+
+In a source checkout, `(cd bench/issue274 && sha256sum -c SHA256SUMS)` checks the local harness, reports and plot. The Wiki package has a separate inventory covering the distributed data and runtime.
 
 The [historical catalog](CATALOG.md) identifies the immutable Wiki source, checksum of each downloadable part, aggregate archive checksum, contents and environment for each campaign. The [baseline replay](BASELINE_RESULTS.md) gives the CPU-only command to regenerate the E1–E5 results from the original snapshot at Sym revision `2617ba1`. For the figure, install Matplotlib 3.10.8 and run `python -m bench.issue274.plot_capture` from the repository root. The [SqueezeNet report](APPLICATION_RESULTS.md) gives the commands to reproduce the application campaign on CUDA and recover the per-round estimates. The [study protocol](PROTOCOL.md) records the distinction between retrospective reanalysis and the prospective application test.

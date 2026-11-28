@@ -74,7 +74,7 @@ endpoint timing envelopes differ.
 - #270 published its legality protocol, fixtures, summary counts and runner.
   Its historical stdout and exact binary/affinity record are absent from the
   public files. A new untimed execution under [issue #274](https://github.com/JueonPark/sym/issues/274)
-  has its own provenance under `bench/issue274/region-replay/`.
+  has its own [provenance](region-replay/README.md) and [versioned Wiki records](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-274).
 - #271 publishes the expanded measured sweep and its held-out workload. The
   earlier 49-plan exploratory sweep is described in the protocol. The
   historical E2/E4/E5 comparison uses whole recorded endpoints.

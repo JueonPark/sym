@@ -7,6 +7,8 @@ log was unavailable. The implementation, test fixtures and runner at the
 `cb25e615a31c387e5db95b0558f0c0813eb5e1f0`.
 [Original report](../../../docs/relocation-regions.md#same-engine-ablation) · [Fixture hashes](../historical-manifest.json)
 
+The two JSONL logs are under `source/bench/issue274/region-replay/` in the [Wiki package](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-274). Set `PACKAGE` to its extracted root for the comparisons below.
+
 All 19 host and 44 CUDA rows passed on this build. Each row uses the same bound artifact, source, parameters, device and native
 implementation for both FX graphs. The original graph clones its host source
 and materializes a transfer result before concatenation. The lowered graph
@@ -26,8 +28,8 @@ export PYTHONPATH="$BUILDS/on/python"
 export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
 taskset -c 0-7 python -m bench.issue270.ablate --device cpu > /tmp/region-host.jsonl
 taskset -c 0-7 python -m bench.issue270.ablate --device cuda > /tmp/region-cuda.jsonl
-diff -u bench/issue274/region-replay/host.jsonl /tmp/region-host.jsonl
-diff -u bench/issue274/region-replay/cuda.jsonl /tmp/region-cuda.jsonl
+diff -u "$PACKAGE/source/bench/issue274/region-replay/host.jsonl" /tmp/region-host.jsonl
+diff -u "$PACKAGE/source/bench/issue274/region-replay/cuda.jsonl" /tmp/region-cuda.jsonl
 ```
 
 The run used the Ryzen 7 7800X3D, RTX 4070 Ti SUPER, WSL2,

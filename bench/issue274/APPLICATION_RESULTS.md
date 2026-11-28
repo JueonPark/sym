@@ -5,7 +5,7 @@ completed p95 for this application relative to both Torch controls. Against
 Inductor the paired p95 ratio was 0.795, with a 95% paired bootstrap interval
 of 0.634–0.904. This met the frozen latency criterion. Eager Torch completed
 the first request sooner and had a lower total lifecycle cost over 112 calls.
-[Protocol](APPLICATION_PROTOCOL.md) · [Raw records](application-records.tar.gz)
+[Protocol](APPLICATION_PROTOCOL.md) · [Raw records](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-274)
 
 The endpoint starts from normalized dense CPU HWC float32 and finishes when
 pretrained SqueezeNet's GPU logits complete. The request trace uses 112
@@ -95,18 +95,19 @@ The protocol and asset manifest were committed before accepted timing at
 `9a986f34a1ef9e14d693e5236a49a7567e1cd130`. The run manifest records that
 revision, the protocol and runner SHA-256 values, model/photo SHA-256,
 runtime file hashes, and machine snapshots. The CPU-only scorer needs
-the repository sources and Python, independent of Torch and CUDA.
+Python 3.10+ and the sources supplied in the [versioned Wiki package](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-274#download-and-verify). Run the following in the extracted `sym-issue274-2026-11-28-v1` directory.
 
 ```sh
 out=$(mktemp -d)
-tar -xzf bench/issue274/application-records.tar.gz -C "$out"
-python -m bench.issue274.application score "$out/application-records/accepted"
+tar -xzf source/bench/issue274/application-records.tar.gz -C "$out"
+cd source
+python3 -B -m bench.issue274.application score "$out/application-records/accepted"
 ```
 
 The archive includes all per-request records, stdout/stderr logs, and both
 untimed smoke attempts. Its SHA-256 is
 `10d9fb8fd82f2189445e5f75409a15755f6d3935569a3add8f0bc0cba8881014`.
-[Archive](application-records.tar.gz)
+[Archive](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-274)
 
 To rerun on CUDA, use the qualified Python 3.14.7 and Torch 2.14.0+cu126
 environment with NumPy 2.5.3 and Pillow 12.2.0. Rebuild the Release runtime
