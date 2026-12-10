@@ -149,6 +149,35 @@ def test_c1_witness_tables_are_in_the_corpus():
     assert int(np.sum(product.view(np.uint32) != quotient.view(np.uint32))) == 3
 
 
+def test_quantize_scale_reciprocal_overflow_cpu():
+    meta, blob = load("quantize_channel_transpose_sym")
+    binding = {"symbols": {"s0": 4}}
+    # The first two reciprocals overflow in f32, so zero times infinity
+    # produces a NaN that quantizes to -128. The next scale has a finite
+    # reciprocal, so either signed zero quantizes to zero in that channel.
+    values = {"s": ref.from_bits("float32", [0x00000001, 0x00200000, 0x00200001], (3,))}
+    source_column = ref.from_bits(
+        "float32", [0x00000000, 0x80000000, 0x3F800000, 0xBF800000], (4, 1)
+    )
+    source = np.repeat(source_column, 3, axis=1)
+    expected = np.array([
+        [-128, -128, 127, -128],
+        [-128, -128, 127, -128],
+        [0, 0, 127, -128],
+    ], dtype=np.int8)
+
+    with np.errstate(over="ignore"):
+        replayed = ref.replay(meta["recipe"], source, binding["symbols"], values)
+    np.testing.assert_array_equal(replayed, expected, strict=True, err_msg="NumPy recipe replay")
+
+    bound = bind(meta, blob, binding, values)
+    for direction in ("h2d", "d2h"):
+        actual, report = dispatch(bound, source, expected, direction, policy="original_cpu")
+        assert report["implementation"] == "cpu_reference", (direction, report)
+        assert report["executed"] is True, (direction, report)
+        np.testing.assert_array_equal(actual, expected, strict=True, err_msg=direction)
+
+
 def test_symbolic_fixtures_rebind_and_footprints_scale():
     meta, blob = load("quant_dequant_padded")
     assert len(meta["bindings"]) == 2
