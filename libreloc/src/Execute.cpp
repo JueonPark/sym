@@ -15,6 +15,14 @@ namespace {
 
 // Splat the low `es` bytes of `bits` across `count` elements at `dst`.
 void fillPattern(uint8_t *dst, uint64_t bits, uint32_t es, int64_t count) {
+  // Only an all-zero bit pattern qualifies. Preserve negative zero,
+  // NaN payloads and arbitrary integer patterns exactly.
+  if (bits == 0) {
+    size_t bytes;
+    if (count > 0 && es && !__builtin_mul_overflow(count, es, &bytes))
+      std::memset(dst, 0, bytes);
+    return;
+  }
   for (int64_t e = 0; e < count; ++e)
     std::memcpy(dst + e * es, &bits, es);
 }
