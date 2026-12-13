@@ -1,6 +1,7 @@
 """CogVideoX-2B video generation with checkpoint-derived INT8 weight offload."""
 
 import argparse
+from collections import deque
 from pathlib import Path
 from time import perf_counter_ns
 
@@ -8,6 +9,28 @@ from .common import add_options, checkpoint_revision, cuda_environment, measure,
 
 
 MODEL = "zai-org/CogVideoX-2b"
+
+
+class WeightWindow:
+    """Limit outstanding Sym block consumers to two on a pressured GPU."""
+
+    def __init__(self):
+        self.pending = deque()
+
+    @classmethod
+    def for_request(cls, cuda, device, min_free_bytes):
+        if min_free_bytes and cuda.mem_get_info(device)[0] < min_free_bytes:
+            return cls()
+        return None
+
+    def before_load(self):
+        if len(self.pending) == 2:
+            self.pending.popleft().synchronize()
+
+    def after_use(self, stream):
+        # Loading the weights has already completed. Fence their last use
+        # by the transformer so the next load can still overlap one block.
+        self.pending.append(stream.record_event())
 
 
 def layer_sources(torch, block, index, weights, device):
@@ -47,6 +70,9 @@ def install_blocks(torch, pipe, weights, fast_weights, device, mode):
             self.codes = tuple(source for _, source in weights.fast_entries(keys))
 
         def forward(self, *args, **kwargs):
+            window = mode["window"]
+            if window is not None:
+                window.before_load()
             if mode["sym"]:
                 loaded = fast_weights.load_many(self.keys)
             else:
@@ -54,7 +80,10 @@ def install_blocks(torch, pipe, weights, fast_weights, device, mode):
                 scales = [self.scales[key].to(device, non_blocking=True) for key in self.keys]
                 loaded = [(q.float() * s[:, None]).half() for q, s in zip(wire, scales, strict=True)]
             overrides = dict(zip(self.names, loaded, strict=True))
-            return torch.func.functional_call(self.block, overrides, args, kwargs, strict=False)
+            result = torch.func.functional_call(self.block, overrides, args, kwargs, strict=False)
+            if window is not None:
+                window.after_use(torch.cuda.current_stream(device))
+            return result
 
     transformer = pipe.transformer
     for name, module in transformer.named_children():
@@ -77,8 +106,14 @@ def main():
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--prepared-gib", type=int, default=4)
+    parser.add_argument("--keep-encoder-cache", action="store_true",
+                        help="Skip the one-time release of idle CUDA allocations after setup")
+    parser.add_argument("--min-free-mib", type=int, default=1024,
+                        help="Limit Sym to two outstanding blocks below this much free VRAM (0 disables)")
     add_options(parser, warmup=0)
     args = parser.parse_args()
+    if args.min_free_mib < 0:
+        parser.error("--min-free-mib must be nonnegative")
     prompts = [line.strip() for line in args.prompts.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not prompts or min(args.steps, args.frames, args.width, args.height, args.prepared_gib) < 1:
         parser.error("Supply nonempty prompts and positive generation and memory limits")
@@ -97,7 +132,7 @@ def main():
     )
     pipe.set_progress_bar_config(disable=True)
     setup_start = perf_counter_ns()
-    mode = {"sym": False}
+    mode = {"sym": False, "window": None}
     limit = args.prepared_gib << 30
     with torch.inference_mode(), PreparedWireWeights(device, dtype="float16", max_prepared_bytes=limit,
                                                      max_pinned_bytes=limit) as weights, FastTransfers(
@@ -117,11 +152,23 @@ def main():
         pipe.vae.enable_tiling()
         pipe.vae.enable_slicing()
         install_blocks(torch, pipe, weights, FastWeights(owner, weights), device, mode)
+        # The standalone runner is finished with the text encoder. Return
+        # idle segments once, before either arm validates or times a request.
+        reserved_before = torch.cuda.memory_reserved(device)
+        release_ms = 0.0
+        if not args.keep_encoder_cache:
+            start = perf_counter_ns()
+            torch.cuda.empty_cache()
+            release_ms = (perf_counter_ns() - start) / 1e6
+        reserved_after = torch.cuda.memory_reserved(device)
         preparation_ms = (perf_counter_ns() - setup_start) / 1e6
 
         def generate(request, use_sym):
             positive, negative, seed = request
             mode["sym"] = use_sym
+            mode["window"] = WeightWindow.for_request(
+                torch.cuda, device, args.min_free_mib << 20,
+            ) if use_sym else None
             generator = torch.Generator(device=device).manual_seed(seed)
             output = pipe(prompt_embeds=positive.to(device), negative_prompt_embeds=negative.to(device),
                           width=args.width, height=args.height, num_frames=args.frames,
@@ -134,12 +181,18 @@ def main():
                 raise RuntimeError("CogVideoX produced nonfinite video data")
             np.testing.assert_allclose(found, expected, rtol=1e-3, atol=1e-3)
 
+        def response_metrics(_):
+            return {"limited_weight_groups": mode["window"] is not None,
+                    "reserved_bytes": torch.cuda.memory_reserved(device)}
+
         rows = measure(torch, device, {"torch_int8_offload": lambda r: generate(r, False),
                                        "sym": lambda r: generate(r, True)},
-                       requests, check, args, sym_stats=owner.stats)
+                       requests, check, args, sym_stats=owner.stats, per_response=response_metrics)
         save_report(torch, device, args, model=MODEL, diffusers=diffusers.__version__, prompts=prompts,
                     scope="prompt embeddings to decoded video, no file encoding",
                     precision="per-output-row INT8 wire, float32 dequantize, FP16 compute",
+                    encoder_cache_release_ms=release_ms, reserved_before_release_bytes=reserved_before,
+                    reserved_after_release_bytes=reserved_after,
                     preparation_ms=preparation_ms, sym_stats=owner.stats(), measurements=rows)
 
 

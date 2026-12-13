@@ -122,6 +122,15 @@ python -m bench.real_workloads.cogvideo --prompts /data/video-prompts.txt \
 Use fresh output filenames and wider prompt coverage for a scored run.
 The defaults use 49 frames and 25 denoising steps.
 
+This standalone process releases idle CUDA cache segments once after prompt
+encoding and weight preparation, before validation of either arm. Setup time
+includes that release. The JSON also reports its cost and the change in
+reserved memory. Below 1024 MiB of free device memory at Sym request start,
+the runner waits for the oldest block's compute event before loading a third
+group. The threshold is a tuning parameter. Use `--keep-encoder-cache` to
+exercise memory pressure and add `--min-free-mib 0` to reproduce the original
+unbounded schedule. Check `limited_weight_groups` for the actual decision.
+
 ## Qwen3-4B host-prefix hits
 
 Use Transformers 4.57.6 for the `DynamicCache` interface in this runner.
