@@ -1194,6 +1194,30 @@ class KVCacheSwap:
                 self.owner._wire_restores.add(self._wire_restore)
             return self._wire_restore.restore(stored)
 
+    def restore_packed_wire(self, stored):
+        """Restore one pinned [N,S,H,D] block on the current CUDA stream.
+
+        The returned block has fresh storage. Consumers that accept strides
+        can use transpose(1, 2) to view all N members in [H,S,D] order.
+        Keep the source unchanged until the copy completes or drain() returns.
+        """
+        import torch
+        self.owner._check_open()
+        if (type(stored) is not torch.Tensor or stored.device.type != "cpu"
+                or stored.layout != torch.strided or stored.is_nested
+                or stored.dtype != self.dtype or stored.requires_grad
+                or stored.is_conj() or stored.is_neg() or stored.dim() != 4
+                or tuple(stored.shape[2:]) != (self.heads, self.head_dim)
+                or any(d <= 0 for d in stored.shape)
+                or not stored.is_contiguous() or not stored.is_pinned()):
+            raise ValueError("expected a packed pinned [N,S,H,D] tensor matching the KV layout")
+        # Flatten only the two adjacent outer axes. One descriptor covers
+        # the full span, including a possible nonzero storage offset. Reuse
+        # the wire path's bounds, admission and stream-lifetime checks.
+        flat = stored.view(-1, self.heads, self.head_dim)
+        block, = self.restore_wire([flat])
+        return block.view(stored.shape)
+
     def drain(self):
         self._retire(block=True)
         if self._wire_restore is not None:

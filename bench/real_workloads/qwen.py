@@ -103,8 +103,21 @@ def main():
             packed = host.to(device, non_blocking=True)
             return restore_cache(DynamicCache, list(packed.transpose(1, 2).contiguous().unbind(0)))
 
+        def view_torch(_, host):
+            packed = host.to(device, non_blocking=True)
+            return restore_cache(DynamicCache, packed.transpose(1, 2).unbind(0))
+
         def sym_restore(_, host):
-            return restore_cache(DynamicCache, swap.restore(list(host.unbind(0))))
+            # DynamicCache accepts strided keys and values. The individual
+            # views keep the shared CUDA allocation alive as the cache grows.
+            packed = swap.restore_packed_wire(host)
+            return restore_cache(DynamicCache, packed.transpose(1, 2).unbind(0))
+
+        def wire_stats():
+            # The wire path counts actual packed copies separately from
+            # native layout dispatches. There is one swap in this benchmark.
+            counters, = owner.stats()["wire_restore"]
+            return {"logical_transfers": counters["packed_groups"], "payload_bytes": counters["payload_bytes"]}
 
         def recompute(prefix, _):
             return forward(prefix.to(device)).past_key_values
@@ -126,21 +139,25 @@ def main():
                 step = forward(token, step.past_key_values)
             return tokens, ttft_ms
 
-        for _, _, _, host in requests[::2]:
-            restored = swap.restore(list(host.unbind(0)))
-            expected = host.to(device).transpose(1, 2)
+        def check_cache(cache, expected):
+            restored = (part[0] for pair in cache.to_legacy_cache() for part in pair)
             for tensor, ref in zip(restored, expected, strict=True):
                 torch.testing.assert_close(tensor, ref, rtol=0, atol=0)
-            del restored, expected
+
+        for _, prefix, _, host in requests[::2]:
+            expected = host.to(device).transpose(1, 2)
+            for restore in (sym_restore, view_torch):
+                check_cache(restore(prefix, host), expected)
+            del expected
         swap.drain()
 
         def check(found, reference):
             if found[0] != reference[0]:
                 raise RuntimeError(f"Greedy output mismatch: {found[0]} vs {reference[0]}")
 
-        arms = {"torch_packed": lambda x: run(x, packed_torch), "torch_recompute": lambda x: run(x, recompute),
-                "sym": lambda x: run(x, sym_restore)}
-        rows = measure(torch, device, arms, requests, check, args, sym_stats=owner.stats,
+        arms = {"torch_packed": lambda x: run(x, packed_torch), "torch_view": lambda x: run(x, view_torch),
+                "torch_recompute": lambda x: run(x, recompute), "sym": lambda x: run(x, sym_restore)}
+        rows = measure(torch, device, arms, requests, check, args, sym_stats=wire_stats,
                        per_response=lambda x: {"output_tokens": len(x[0]), "ttft_ms": x[1]})
         swap.drain()
         save_report(torch, device, args, model=MODEL, dataset="SQuAD v2 development set",

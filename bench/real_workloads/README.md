@@ -131,7 +131,11 @@ real questions per document, prefills their common prefix with the real
 model, and packs the actual KV tensors in pinned RAM. Each timed request
 restores that cache or recomputes it, then generates tokens with the same
 resident Qwen weights. The packed Torch arm uses one H2D copy and a batched
-GPU permutation per request. CPU tokenization and initial cache population
+GPU permutation per request. Sym restores the pinned `[N,S,H,D]` block with
+one checked wire binding. Both Sym and `torch_view` pass transposed views
+to `DynamicCache`. Callers needing dense `[H,S,D]` tensors can still use
+`KVCacheSwap.restore`. The Sym transfer count here is the number of packed
+groups in `sym_stats.wire_restore`. CPU tokenization and initial cache population
 are outside the timed interval. This is a serial request replay with actual
 inference, without SGLang integration or a continuous-batching claim.
 
