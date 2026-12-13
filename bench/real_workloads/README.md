@@ -23,7 +23,7 @@ a separate diagnostic when needed to distinguish its cost from model compute.
 
 Activate the CUDA Sym environment in
 [the integration guide](../../docs/torch-integration.md). The script uses an
-explicit prepared Sym D2H recipe and requires a CUDA-enabled `pyreloc`. The
+explicit Sym RGB8 download and requires a CUDA-enabled `pyreloc`. The
 script loads the BasicSR 1.4.2 RRDBNet definitions and the official Real-ESRGAN
 x4plus weights. Only the required network and helper definitions are read
 from the upstream source. Pillow and NumPy provide the image preparation.
@@ -49,6 +49,14 @@ photographs, adding one `--image` for each file. Specify `--size 320x180`,
 `--size 640x360`, and `--size 960x540` with a fresh output path. The last
 case produces 3840×2160 output. Save the Sym revision and the active build
 identity with the output.
+
+For byte consumers, `--sym-rgb8 gpu` (default) uses an optional Triton
+kernel to clamp, scale in FP32 and round to nearest even in one pass. Sym
+copies one byte per channel into fresh pinned host storage. Preparation
+includes the first kernel launch and download. Use `--sym-rgb8 cpu` to run
+without Triton. It retains the FP16 transfer and FP32 widening recipe and
+finishes with vectorized CPU operations. Both runs include the same three
+PyTorch controls. Floating-point recipes retain their original semantics.
 
 All arms use one resident FP16 model, identical input tensors and GPU
 computation, and require byte-identical RGB8 pixels before timing. The timer
