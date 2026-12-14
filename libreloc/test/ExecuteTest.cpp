@@ -142,6 +142,31 @@ TEST(Execute, TransposeWithPaddingUsesGenericWalker) {
   expectH2DExact(makeBound({33, 35}, {1, 33}, {40, 1}, 4, {outer, inner}));
 }
 
+TEST(Execute, ZeroFillCoversOnlyPhysicalPaddedExtent) {
+  for (uint32_t es : {1u, 2u, 4u, 8u}) {
+    // Two channels, height 3 -> 6 and width 5 -> 9. No totalBytes hint.
+    BoundPlan b = makeBound({2, 3, 5}, {15, 5, 1}, {54, 9, 1}, es,
+                            {{1, 1, 2, 0}, {2, 3, 1, 0}});
+    std::vector<uint8_t> dst(2 * 6 * 9 * es + 2, 0xAB);
+    reloc::fillDst(b, dst.data() + 1);
+    EXPECT_EQ(dst.front(), 0xAB);
+    EXPECT_EQ(dst.back(), 0xAB);
+    EXPECT_EQ(std::vector<uint8_t>(dst.begin() + 1, dst.end() - 1),
+              std::vector<uint8_t>(dst.size() - 2, 0));
+    expectH2DExact(b);
+  }
+}
+
+TEST(Execute, ZeroFillWithEmptyOuterExtentIsNoOp) {
+  auto b = makeBound({0, 5}, {5, 1}, {7, 1}, 4, {{1, 1, 1, 0}});
+  reloc::fillDst(b, nullptr);
+}
+
+TEST(Execute, NegativeZeroPaddingKeepsSignBit) {
+  expectH2DExact(makeBound({3}, {1}, {1}, 2, {{0, 1, 2, 0x8000}}));
+  expectH2DExact(makeBound({3}, {1}, {1}, 4, {{0, 1, 2, 0x80000000}}));
+}
+
 TEST(Execute, PadFp32FillVerified) {
   // One axis extent 6, padded lo=1 hi=1 -> physical extent 8; fill = the
   // f32 bit pattern for 0.0 is 0; use a nonzero pattern to prove fill.
