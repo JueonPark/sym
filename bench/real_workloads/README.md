@@ -97,6 +97,13 @@ needs only Torch and Sym and loads the artifact with `weights_only=True`.
 Sampling and training are outside the inference timer. The benchmark uses
 FP16 features and weights, with FP32 neighborhood reductions in both arms.
 
+The benchmark selects one staging schedule for the frozen trace. When every
+FP16 fetch is at least 16 MiB and the pinned budget is at least 9 MiB, Sym
+uses two 4 MiB chunks with room for allocator headroom. Smaller or mixed
+traces keep the native schedule. Use `--staging-mib 8` to compare with the
+native chunk size on the default trace. The JSON records payloads, the chunk
+override (`null` means native), the budget, and actual resource counters.
+
 ```sh
 mkdir -p build/real-workload-assets build/real-workload-results
 python -m bench.real_workloads.graphsage prepare \

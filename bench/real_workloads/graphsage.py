@@ -101,6 +101,19 @@ def prepare(args):
         }, output)
 
 
+def staging_chunk(payloads, budget):
+    """Pick one indexed-gather schedule for a frozen FP16 feature trace."""
+    chunk = 4 << 20
+    if budget < chunk:
+        raise ValueError("Staging must cover the native small-transfer path (4 MiB)")
+    # Four full chunks leave work for both slots after the first upload.
+    # Each pinned slot may retain 12.5% headroom. Leave the native schedule
+    # (including whole-wire streaming) in place for small or mixed traces.
+    if min(payloads) >= 4 * chunk and budget >= 2 * (chunk + chunk // 8):
+        return chunk
+    return None
+
+
 def benchmark(args):
     torch, device = cuda_environment(args)
     from reloc_torch.fast import FastTransfers
@@ -122,7 +135,14 @@ def benchmark(args):
         TensorSpec(result, dense_strides(result), Const(0), "float16"),
         "h2d",
     )
-    with torch.inference_mode(), FastTransfers(device, gather_threads=args.threads, contexts=1) as owner:
+    sampled_rows = [len(batch["node_ids"]) for batch in requests]
+    payloads = [rows * features.shape[1] * 2 for rows in sampled_rows]
+    budget = args.staging_mib << 20
+    chunk = staging_chunk(payloads, budget)
+    with torch.inference_mode(), FastTransfers(
+        device, gather_threads=args.threads, contexts=1, n_buffers=2,
+        chunk_size=chunk, max_scratch_bytes=budget,
+    ) as owner:
         start = perf_counter_ns()
         program = owner.indexed(recipe)
         prepare_ms = (perf_counter_ns() - start) / 1e6
@@ -140,6 +160,7 @@ def benchmark(args):
 
         def check(lhs, rhs):
             torch.testing.assert_close(lhs, rhs, rtol=2e-3, atol=2e-3)
+            torch.testing.assert_close(lhs.argmax(1), rhs.argmax(1))
 
         with torch.autocast("cuda", enabled=False):
             rows = measure(torch, device, {"torch": lambda b: run(b, torch_fetch),
@@ -148,7 +169,8 @@ def benchmark(args):
         save_report(torch, device, args, model="3-layer mean GraphSAGE", dataset="ogbn-products",
                     training_steps=archive["training_steps"], test_accuracy_fp32=archive["test_accuracy_fp32"],
                     preparation_ms=prepare_ms, sym_stats=owner.stats(), measurements=rows,
-                    sampled_rows=[len(batch["node_ids"]) for batch in requests])
+                    sampled_rows=sampled_rows, feature_payload_bytes=payloads,
+                    chunk_override_bytes=chunk, staging_budget_bytes=budget)
 
 
 def main():
@@ -167,6 +189,7 @@ def main():
     train.add_argument("--seed", type=int, default=2026)
     run = sub.add_parser("benchmark", help="Compare Torch and Sym with the frozen model and trace")
     run.add_argument("--artifact", required=True, type=Path)
+    run.add_argument("--staging-mib", type=int, default=9, help="Pinned staging limit in MiB (minimum 4)")
     add_options(run)
     args = parser.parse_args()
     (prepare if args.command == "prepare" else benchmark)(args)
