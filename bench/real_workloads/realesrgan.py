@@ -11,9 +11,6 @@ import sys
 from time import perf_counter_ns
 
 
-ARMS = ("torch_gpu_widen", "torch_cpu_widen", "torch_gpu_rgb8", "sym_cpu_widen")
-
-
 def load_model(torch, assets, device):
     # Select the upstream network and its helper definitions without importing
     # BasicSR's training, torchvision, or deformable-convolution dependencies.
@@ -79,15 +76,24 @@ def cpu_rgb8(widened):
     return np.rint(widened.clamp_(0, 1).permute(1, 2, 0).numpy() * 255).astype(np.uint8)
 
 
-def transfers(torch, program):
-    return {
+def vectorized_rgb8(torch, widened):
+    pixels = widened.clamp_(0, 1).mul_(255).round_().to(torch.uint8)
+    return pixels.permute(1, 2, 0).numpy()
+
+
+def transfers(torch, owner, program):
+    arms = {
         "torch_gpu_widen": lambda x: cpu_rgb8(x.float().cpu()),
         "torch_cpu_widen": lambda x: cpu_rgb8(x.cpu().float()),
         "torch_gpu_rgb8": lambda x: (
             x.float().clamp_(0, 1).mul_(255).round_().to(torch.uint8).cpu().permute(1, 2, 0).numpy()
         ),
-        "sym_cpu_widen": lambda x: cpu_rgb8(program.execute(x)),
     }
+    if program is None:
+        arms["sym_gpu_rgb8"] = lambda x: owner.download_rgb8(x).permute(1, 2, 0).numpy()
+    else:
+        arms["sym_cpu_widen"] = lambda x: vectorized_rgb8(torch, program.execute(x))
+    return arms
 
 
 def forward(model, image, device):
@@ -103,10 +109,19 @@ def run_size(torch, args, model, device, size):
     inputs = [image_tensor(torch, path, size) for path in args.image]
     with torch.inference_mode(), FastTransfers(device, gather_threads=args.threads, contexts=1) as owner:
         example = forward(model, inputs[0], device)
+        torch.cuda.synchronize(device)
         start = perf_counter_ns()
-        program = sym_program(owner, example)
+        if args.sym_rgb8 == "gpu":
+            # Compile and warm the fused kernel outside the measurement.
+            owner.download_rgb8(example)
+            program = None
+            dispatch = {"implementation": "triton_rgb8_d2h"}
+        else:
+            program = sym_program(owner, example)
+            dispatch = program.selection
         preparation_ns = perf_counter_ns() - start
-        postprocess = transfers(torch, program)
+        postprocess = transfers(torch, owner, program)
+        arms = tuple(postprocess)
         del example
         for image in inputs:
             result = forward(model, image, device)
@@ -123,7 +138,7 @@ def run_size(torch, args, model, device, size):
         order = (0, 1, 3, 2)
         for round_id in range(args.rounds):
             for arm_index in order:
-                arm = ARMS[(arm_index + round_id) % len(ARMS)]
+                arm = arms[(arm_index + round_id) % len(arms)]
                 convert = postprocess[arm]
                 for image in inputs:
                     for _ in range(args.warmup):
@@ -139,27 +154,30 @@ def run_size(torch, args, model, device, size):
                     samples.append(perf_counter_ns() - start)
                     del pixels
                 stats_after = owner.stats()
-                if arm == "sym_cpu_widen":
+                width, height = size
+                values = 3 * (4 * width) * (4 * height) * args.samples
+                if arm.startswith("sym_"):
                     completed = stats_after["logical_transfers"] - stats_before["logical_transfers"]
                     if completed != args.samples:
                         raise RuntimeError(f"Sym completed {completed} of {args.samples} transfers")
                     wire_bytes = stats_after["payload_bytes"] - stats_before["payload_bytes"]
+                    if wire_bytes != values * (1 if args.sym_rgb8 == "gpu" else 2):
+                        raise RuntimeError(f"Unexpected {arm} payload of {wire_bytes} bytes")
                 else:
-                    width, height = size
                     bytes_per_value = {"torch_gpu_widen": 4, "torch_cpu_widen": 2, "torch_gpu_rgb8": 1}[arm]
-                    wire_bytes = 3 * (4 * width) * (4 * height) * bytes_per_value * args.samples
+                    wire_bytes = values * bytes_per_value
                 torch.cuda.synchronize(device)
                 rows.append({
                     "round": round_id, "arm": arm, "elapsed_ns": samples,
                     "p50_ms": median(samples) / 1e6,
                     "p95_ms": sorted(samples)[math.ceil(.95 * len(samples)) - 1] / 1e6,
                     "wire_payload_bytes": wire_bytes,
-                    "wire_bytes_basis": "runtime counter" if arm == "sym_cpu_widen" else "tensor size",
+                    "wire_bytes_basis": "runtime counter" if arm.startswith("sym_") else "tensor size",
                     "torch_peak_cuda_allocated_bytes": torch.cuda.max_memory_allocated(device),
                 })
         return {
             "input_width_height": size, "status": "complete", "sym_preparation_ns": preparation_ns,
-            "sym_dispatch": program.selection, "sym_stats": owner.stats(), "measurements": rows,
+            "sym_dispatch": dispatch, "sym_stats": owner.stats(), "measurements": rows,
         }
 
 
@@ -189,6 +207,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--sym-rgb8", choices=("gpu", "cpu"), default="gpu",
+                        help="Pack bytes with Triton before D2H or widen and convert on the CPU")
     args = parser.parse_args()
     if min(args.rounds, args.warmup, args.samples, args.threads) < 1:
         parser.error("rounds, warmup, samples and threads must be positive")
@@ -208,6 +228,7 @@ def main():
     with args.output.open("x", encoding="utf-8") as output:
         print(json.dumps({
             "model": "Real-ESRGAN x4plus", "python": sys.version, "torch": torch.__version__,
+            "sym_rgb8": args.sym_rgb8,
             "torch_cuda": torch.version.cuda, "gpu": torch.cuda.get_device_name(device),
             "gpu_free_total_after_model": torch.cuda.mem_get_info(device), "threads": args.threads,
             "rounds": args.rounds, "warmup_per_image": args.warmup, "samples_per_round": args.samples,

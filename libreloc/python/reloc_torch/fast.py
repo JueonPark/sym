@@ -841,6 +841,36 @@ class FastTransfers:
     def layout(self, recipe, source):
         return LayoutProgram(self, self.compile(recipe), source)
 
+    def download_rgb8(self, image):
+        """Pack a dense [3,H,W] FP16 CUDA image into fresh pinned CPU bytes.
+
+        Explicit RGB8 consumer contract. Saturate to [0,1], multiply by 255
+        in FP32 and round to nearest even. NaN maps to zero. Requires Triton.
+        """
+        import torch
+        from .memory import MemoryBudgetError
+        self._check_process()
+        with self._lock:
+            self._check_open()
+            if torch.autograd.forward_ad._current_level >= 0 or torch._C._are_functorch_transforms_active():
+                raise ValueError("RGB8 download does not support active transforms")
+            if (type(image) is not torch.Tensor or image.device != self.device
+                    or image.layout != torch.strided or image.is_nested
+                    or image.dtype != torch.float16 or image.requires_grad
+                    or image.is_neg() or image.ndim != 3 or image.shape[0] != 3
+                    or not image.is_contiguous() or not 0 < image.numel() < 2**31):
+                raise ValueError("RGB8 requires a dense [3,H,W] FP16 CUDA inference tensor")
+            base, capacity, offset = compat.storage_span(image)
+            if not base or offset + image.nbytes > capacity:
+                raise ValueError("RGB8 input exceeds backing storage")
+            if image.numel() > self.max_scratch_bytes:
+                raise MemoryBudgetError("RGB8 byte buffer exceeds the scratch budget")
+            from . import _rgb8
+            with torch.cuda.device(self.device):
+                host = _rgb8.download(torch, image)
+            self._record({"implementation": "triton_rgb8_d2h", "payload_bytes_transferred": host.nbytes})
+            return host
+
     def indexed(self, recipe):
         return IndexedProgram(self, self.compile(recipe))
 
