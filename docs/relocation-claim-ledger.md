@@ -8,6 +8,14 @@ The evidence establishes specific materialization, kernel and reuse effects
 under different controls. It also measures the costs of the automatic path.
 The systems thesis remains a research hypothesis. [Issue #273](https://github.com/JueonPark/sym/issues/273) · [Historical claim ledger](claim-ledger.md)
 
+The [#311 matched caller](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-311-Results) now measures the
+original operation with default automatic Sym, eager Torch, stock Inductor
+and precision-emulating Inductor. Eager wins on warm p50 in all three
+process pairs against default Sym. The earlier common-copy result is
+limited to that producer protocol. See the [executable lowering and
+contract checks](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-311-Contracts) and [measurement
+provenance](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-311-Provenance) before comparing campaigns.
+
 An **implemented contract** describes a supported behavior and its executable
 checks. A **measured effect** states the comparison and the observation
 boundary. A **proposed hypothesis** states what an additional evaluation would

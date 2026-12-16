@@ -119,6 +119,66 @@ def _rows(bound, direction):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("direction", ["h2d", "d2h"])
+@pytest.mark.parametrize("layout", ["inner", "transpose", "outer", "outer_transpose"])
+def test_quantize_reciprocal_overflow_boundary(compiler, quantize_transpose_recipe,
+                                               cuda_device, direction, layout):
+    recipe = dataclasses.replace(quantize_transpose_recipe, direction=direction)
+    if layout.startswith("outer"):
+        shape = (3, recipe.source.shape[0])
+        op = dataclasses.replace(recipe.operations[0], axis=0)
+        # Transposition prevents dimension coalescing, exposing source axis 0
+        # to the D2H eligibility check even with an inner result channel.
+        tail = recipe.operations[1:] if layout == "outer_transpose" else ()
+        out_shape = shape[::-1] if tail else shape
+        recipe = dataclasses.replace(recipe, source=_spec(shape, "float32"), operations=(op, *tail),
+                                     destination=_spec(out_shape, "int8"))
+    elif layout == "inner":
+        recipe = dataclasses.replace(recipe, operations=recipe.operations[:1],
+                                     destination=_spec((recipe.source.shape[0], 3), "int8"))
+    compiled = compiler.compile(recipe)
+    host = torch.tensor([0., -0., float("nan"), float("inf"), -float("inf"),
+                         1., -1., 0.5, -1.5, 2.5, 2**-128, -(2**-128)]).repeat_interleave(3).reshape(-1, 3)
+    source = host.T.contiguous() if layout.startswith("outer") else host
+    if direction == "d2h":
+        source = source.to(cuda_device)
+    target = cuda_device if direction == "h2d" else "cpu"
+    scales = torch.tensor([1, 0x00200000, 0x00200001], dtype=torch.int32).view(torch.float32)
+    for revision in range(2):
+        if revision:
+            scales[0] = 1.0
+        with np.errstate(over="ignore", invalid="ignore"):
+            codes = oracle_quantize(host.numpy(), scales.numpy())
+        zero = [0 if revision else -128, -128, 0]
+        assert codes[:2].tolist() == [zero, zero]
+        assert codes[2:5].tolist() == [[-128] * 3, [127] * 3, [-128] * 3]
+        if revision:
+            assert codes[7:10, 0].tolist() == [0, -2, 2]
+        plan = pyreloc.load_typed_plan(compiled.plan_bytes)
+        bound = pyreloc.bind_typed(plan, {"s0": len(host)}, {"s": ("float32", [3], scales.numpy().tobytes())})
+        rows = _rows(bound, direction)
+        assert "cpu_reference" in rows
+        device_row = "cpu_stages_cuda_stages@0" if direction == "h2d" else "cuda_stages_then_cpu@1"
+        outer_result = layout in ("outer", "transpose")
+        if (direction == "h2d" and outer_result) or (direction == "d2h" and layout == "outer_transpose"):
+            assert device_row in rows
+        else:
+            assert rows == ["cpu_reference"]
+            excluded = pyreloc.query_capability(bound, direction, "cuda")["excluded"]
+            reason = next(r["reason"] for r in excluded if r["implementation"] == device_row)
+            axis = "outer_result_axis" if direction == "h2d" else "source_outer_axis"
+            assert reason == f"stage 0: channel_not_{axis}"
+        for row in [None, *rows]:
+            options = {} if row is None else {"implementation": row}
+            request = api().prepare_typed_transfer(compiled, source, target, parameters={"s": scales}, **options)
+            result = api().execute_typed_transfer(request)
+            assert result.report["executed"]
+            assert result.report["implementation"] == (row or request.selected["implementation"])
+            np.testing.assert_array_equal(result.tensor.cpu().numpy(), codes.T if outer_result else codes,
+                                          err_msg=str((direction, layout, row, revision)))
+
+
+@pytest.mark.gpu
 def test_forced_baseline_and_every_qualified_row_match_the_oracle(compiler, quantize_transpose_recipe, cuda_device):
     compiled = compiler.compile(quantize_transpose_recipe)
     source = torch.randn(64, 3) * 40

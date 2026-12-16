@@ -120,6 +120,24 @@ def test_relocate_inverse_round_trips():
     assert back.tobytes() == src.tobytes()
 
 
+def test_inverse_scatter_uses_bound_axes_even_if_metadata_disagrees():
+    # Replace the sole v0 inverse result d0 with a well-formed constant 0.
+    # The decoder checks expression structure. Execution pairs the same
+    # offsets in both directions and never interprets this expression.
+    blob = bytes.fromhex(golden_hex("identity"))
+    assert blob[-5:] == bytes.fromhex("07 00000000")
+    altered = blob[:-5] + bytes.fromhex("01 00000000 00000000")
+    bound = pyreloc.bind(pyreloc.load_plan(altered), {})
+    src = np.arange(1, 9, dtype=np.int32)
+    dst, back = np.zeros_like(src), np.zeros_like(src)
+    pyreloc.relocate(bound, *_ptr(src), *_ptr(dst))
+    pyreloc.relocate_inverse(bound, *_ptr(dst), *_ptr(back))
+    np.testing.assert_array_equal(dst, src)
+    np.testing.assert_array_equal(back, src)
+    with pytest.raises(pyreloc.DecodeError):
+        pyreloc.load_plan(blob[:-4] + bytes.fromhex("01 000000"))
+
+
 def test_relocate_validates_buffer_sizes():
     bound = _bind_golden("identity", {})
     src = np.arange(8, dtype=np.int32)
