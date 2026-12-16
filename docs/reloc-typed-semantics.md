@@ -135,13 +135,13 @@ round-then-clamp agree for every finite `t` (the bounds are integers), so an
 implementation may use either order for finite values, but NaN must map to
 `-128`.
 
-| Input (unit scale) | Output |
+| Input (unit scale unless specified) | Output |
 | --- | --- |
 | Ties `[-2.5, -1.5, -0.5, 0.5, 1.5, 2.5]` | `[-2, -2, 0, 0, 2, 2]` |
 | Limits `[-129, -128, -127, 126, 127, 128]` | `[-128, -128, -127, 126, 127, 127]` |
 | `NaN`, `+inf`, `-inf` | `-128`, `127`, `-128` |
 | `-0.0`, any `|x| < 0.5` (including subnormals) | `0` |
-| `scale` in the subnormal range (`< 2^-126`) | Legal but degenerate: `inv = +inf`, so nonzero `x` saturates to `±127/-128` and `x = 0` gives `0 · inf = NaN → -128`. Deterministic; not rejected. |
+| `scale` in the subnormal range (`< 2^-126`) | Legal for positive finite values. Through scale bits `0x00200000` the reciprocal overflows to +∞. Either signed zero then produces NaN and code −128. From `0x00200001` the reciprocal is finite and either zero yields code 0. |
 
 Conformance: bit-exact for every input, NaN included. Characterization:
 `TypedSemantics.SymmetricRneQuantizeWitnessVectors` (scalar and every SIMD

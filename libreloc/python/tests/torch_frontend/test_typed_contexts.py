@@ -92,12 +92,35 @@ def test_configuration_reuse_and_lru_eviction(compiler, cuda_device):
         os.sched_setaffinity(0, original)
 
 
+def _independent_copy_can_pass_blocked_copy(device):
+    """Probe head-of-line blocking without Sym, in the same submission order."""
+    inputs = [torch.ones(65539, dtype=torch.float16, pin_memory=True) for _ in range(2)]
+    outputs = [torch.empty_like(x, device=device) for x in inputs]
+    producer, blocked, free = [torch.cuda.Stream(device=device) for _ in range(3)]
+    torch.cuda.synchronize(device)
+    with torch.cuda.stream(producer):
+        torch.cuda._sleep(500_000_000)
+        delayed = producer.record_event()
+    blocked.wait_event(delayed)
+    for stream, source, destination in zip((blocked, free), inputs, outputs):
+        with torch.cuda.stream(stream):
+            destination.copy_(source, non_blocking=True)
+    assert not delayed.query()
+    free.synchronize()
+    bypass = not delayed.query()
+    blocked.synchronize()
+    return bypass
+
+
 @pytest.mark.parametrize('same_device', [False, True])
 def test_async_leases_preserve_independent_order_and_shared_queue_lifetime(compiler, same_device):
     if not same_device and torch.cuda.device_count() < 2:
         pytest.skip('requires two CUDA devices')
     compiled = artifact(compiler)
     devices = (0, 0 if same_device else 1)
+    # On some devices an earlier blocked upload stalls even a direct, independent
+    # Torch upload. Submit the ready copy first there, keeping both leases live.
+    ready_first = same_device and not _independent_copy_can_pass_blocked_copy(torch.device('cuda:0'))
     with owner(per_device=2 if same_device else 1) as resources:
         queues = [TransferQueue(f'cuda:{d}', resources=resources, gather_threads=1,
                   max_scratch_bytes=1 << 20) for d in devices]
@@ -113,9 +136,13 @@ def test_async_leases_preserve_independent_order_and_shared_queue_lifetime(compi
             torch.cuda._sleep(500_000_000)
             delayed = torch.cuda.Event()
             delayed.record()
-        first = queues[0].submit(group(compiled, torch.full((65539,), 3.), devices[0]),
-                                 producer_stream=producer)
-        second = queues[1].submit(group(compiled, torch.full((65539,), 7.), devices[1]))
+        requests = [group(compiled, torch.full((65539,), v), d)
+                    for v, d in zip((3., 7.), devices)]
+        handles = {}
+        for index in ((1, 0) if ready_first else (0, 1)):
+            handles[index] = queues[index].submit(
+                requests[index], producer_stream=producer if index == 0 else None)
+        first, second = handles[0], handles[1]
         snapshot = resources.stats()['typed']
         assert snapshot['active_contexts'] == snapshot['peak_active_contexts'] == 2
         assert not delayed.query()
