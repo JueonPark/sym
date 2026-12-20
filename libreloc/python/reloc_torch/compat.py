@@ -578,6 +578,7 @@ def fx_kind(node):
         return kinds.get(target if target is not None else node.target)
     if node.op == 'call_method':
         return {'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
+                'half': 'transfer', 'float': 'transfer', 'bfloat16': 'transfer',
                 'permute': 'permute', 'transpose': 'transpose', 't': 'transpose', 'view': 'reshape',
                 'reshape': 'reshape', 'contiguous': 'materialize',
                 'squeeze': 'squeeze', 'unsqueeze': 'unsqueeze', 'flatten': 'flatten',
@@ -651,6 +652,11 @@ def fx_canonical_call(node, source_value):
     if kind == 'transfer':
         if source_value is None:
             raise ValueError('metadata_unavailable')
+        methods = {'half': torch.float16, 'float': torch.float32, 'bfloat16': torch.bfloat16}
+        if node.target in methods:
+            if len(args) != 1 or kwargs.keys() - {'memory_format'}:
+                raise ValueError('unrecognized_fx_target')
+            return aten.to.dtype, (source, methods[node.target]), kwargs
         if node.target == 'to':
             to_args = args[1:]
             copy = kwargs.get('copy', False)
