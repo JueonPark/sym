@@ -36,12 +36,10 @@ def test_compiled_indexed_prefix_on_cpu(compiler):
     import os
     import subprocess
 
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
     from reloc_torch.mlir_emit import emit_mlir
 
     args = torch.randn(100, 16), torch.tensor([2, 1, 0, 2]), torch.tensor([1, 0])
     gm = torch.fx.symbolic_trace(aggregate)
-    FakeTensorProp(gm).propagate(*args)
     candidate, = import_graph(gm, args).candidates
     assert candidate.index == "ids"
     ir = emit_mlir(candidate.recipe)
