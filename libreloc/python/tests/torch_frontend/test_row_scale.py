@@ -33,18 +33,18 @@ def test_wrong_axis():
     assert not backend.stats()["typed_executions"]
 
 
-def test_captured_plan_on_cpu(compiler):
+def test_captured_plan_on_cpu(compiler, capture_upload):
     import os
     import subprocess
 
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
     from reloc_torch import import_graph
     from reloc_torch.mlir_emit import emit_mlir
-    from bench.issue333.row_scale import restore
+
+    def restore(q, s):
+        return (q.float() * s.unsqueeze(1)).half().cuda()
 
     args = (torch.ones(8, 4, dtype=torch.int8), torch.ones(8))
-    gm = torch.fx.symbolic_trace(restore)
-    FakeTensorProp(gm).propagate(*args)
+    gm = capture_upload(restore, args)
     candidate, = import_graph(gm, args).candidates
     ir = emit_mlir(candidate.recipe)
     assert "reloc.dequantize" in ir
