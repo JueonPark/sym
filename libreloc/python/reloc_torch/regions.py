@@ -124,8 +124,10 @@ def lower(gm, backend):
     from .gather_rows import gather
     from .take_along import take_along
     from .embedding_rows import embedding
+    from .mask_upload import mask
     rules = (
         byte_rule(backend.download_policy),
+        mask,
         embedding,
         take_along,
         gather,
