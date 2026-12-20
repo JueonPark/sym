@@ -314,6 +314,16 @@ def _dequantize(node, value, current_dtype, shape, context, parameters):
     return Dequantize('float32', scale, zero_point, axis, 'affine')
 
 
+@_raw_matcher
+def _take_along(gm):
+    from .take_along import take_along
+
+    for node in gm.graph.nodes:
+        candidate = take_along(node)
+        if candidate is not None:
+            yield candidate
+
+
 def _recipe(root, members):
     import torch
     from torch.fx import map_arg
