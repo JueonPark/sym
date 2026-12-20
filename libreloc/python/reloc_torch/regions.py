@@ -21,6 +21,7 @@ class Plan:
     execute: object
     sizes: tuple = ()
     output: object = None
+    recipe: object = None
 
 
 class Entry:
@@ -120,7 +121,25 @@ def lower(gm, backend):
     from .unbind_views import unbind_views_read
     from .tile_repeat import tile
     from .interleave import interleave
-    rules = (byte_rule(backend.download_policy), interleave, tile, unbind_views_read, chunk_views_read, split_views_read, broadcast, select_plane_read, narrow_window_read, slice_read, pad, write_slice, concatenate, stack, *RULES)
+    from .gather_rows import gather
+    rules = (
+        byte_rule(backend.download_policy),
+        gather,
+        interleave,
+        tile,
+        unbind_views_read,
+        chunk_views_read,
+        split_views_read,
+        broadcast,
+        select_plane_read,
+        narrow_window_read,
+        slice_read,
+        pad,
+        write_slice,
+        concatenate,
+        stack,
+        *RULES,
+    )
     for tail in reversed(list(graph.nodes)):
         if tail in removed or tail.op not in ("call_method", "call_function"):
             continue
@@ -143,6 +162,15 @@ def lower(gm, backend):
                 backend.diagnostics.record_exclusion("intervening_operation")
                 break
             entry = Entry(plan, backend.diagnostics)
+            if plan.recipe is not None:
+                from functools import partial
+                from .artifact import UnsupportedRecipe
+                try:
+                    compiled = backend.compile_recipe(plan.recipe)
+                except UnsupportedRecipe as error:
+                    backend.diagnostics.record_exclusion(error.reason)
+                    continue
+                entry.execute = partial(plan.execute, backend.runtime, compiled, backend.diagnostics)
             with backend._lock:
                 backend._require_open()
                 registration = backend._registry.register(entry)

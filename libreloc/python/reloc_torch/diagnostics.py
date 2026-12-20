@@ -18,6 +18,8 @@ COUNTERS = (
     "cache_hits",
     "runtime_executions",
     "region_bytes",
+    "index_prepare_ns",
+    "index_bytes",
     "typed_executions",
     "typed_payload_bytes",
     "weight_preparations",

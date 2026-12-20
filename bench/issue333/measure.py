@@ -52,7 +52,7 @@ def measure(fn, args, *, prepare=None, dynamic=False, check=None, rounds=20, opt
                 del result
             stats = backend.stats()
             keys = ("dynamo_compiles", "replaced_regions", "runtime_executions", "dispatches",
-                    "fallbacks", "exclusions", "typed_payload_bytes", "region_bytes", "plans")
+                    "fallbacks", "exclusions", "typed_payload_bytes", "region_bytes", "plans", "index_prepare_ns", "index_bytes")
             print(json.dumps(dict(arm=name, cold_ms=cold, samples_ms=samples,
                                   p50_ms=statistics.median(samples),
                                   p95_ms=sorted(samples)[math.ceil(.95 * rounds) - 1],
