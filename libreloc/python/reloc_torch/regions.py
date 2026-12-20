@@ -105,10 +105,12 @@ def lower(gm, backend):
     graph = copy.deepcopy(gm.graph)
     registrations = []
     removed = set()
+    from .byte_placement import byte_rule
+    rules = (byte_rule(backend.download_policy), *RULES)
     for tail in reversed(list(graph.nodes)):
         if tail in removed or tail.op not in ("call_method", "call_function"):
             continue
-        for match in RULES:
+        for match in rules:
             plan = match(tail)
             if plan is None:
                 continue

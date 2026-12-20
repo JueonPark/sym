@@ -119,6 +119,7 @@ class RelocBackend:
         placement=None,
         prepared_execution=False,
         consumer_layout=False,
+        download_policy=None,
     ):
         if compute_backend not in ("eager", "inductor"):
             raise ValueError("compute_backend must be 'eager' or 'inductor'")
@@ -127,6 +128,7 @@ class RelocBackend:
         from .consumer_layout import normalize_policy as normalize_consumer_policy
         self._consumer_layout = normalize_consumer_policy(consumer_layout)
         self._consumer_decisions = []
+        self.download_policy = download_policy
         self._compute_backend = compute_backend
         self._inductor_options = dict(inductor_options or {})
         if self._inductor_options.get("triton.cudagraphs"):

@@ -9,13 +9,15 @@ import torch
 from reloc_torch import RelocBackend
 
 
-def measure(fn, args, *, dynamic=False, check=None, rounds=20, options=None, controls=None):
+def measure(fn, args, *, prepare=None, dynamic=False, check=None, rounds=20, options=None, controls=None):
     def exact(actual, expected):
         torch.testing.assert_close(actual, expected, check_stride=True, rtol=0, atol=0, equal_nan=True)
 
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
         torch.cuda.synchronize()
-        expected = fn(*args)
+        def invoke(function):
+            return function(*args) if prepare is None else function(prepare(*args))
+        expected = invoke(fn)
         torch.cuda.synchronize()
         for name, call in {"eager": fn, "inductor": fn, "sym": fn, **(controls or {})}.items():
             torch._dynamo.reset()
@@ -33,18 +35,18 @@ def measure(fn, args, *, dynamic=False, check=None, rounds=20, options=None, con
             if name in ("inductor", "sym"):
                 call = torch.compile(fn, backend=capture if name == "sym" else "inductor",
                                      fullgraph=True, dynamic=dynamic)
-            result = call(*args)
+            result = invoke(call)
             torch.cuda.synchronize()
             cold = 1000 * (time.perf_counter() - start)
             (check or exact)(result, expected)
             del result
             for _ in range(3):
-                call(*args)
+                invoke(call)
             torch.cuda.synchronize()
             samples = []
             for _ in range(rounds):
                 start = time.perf_counter()
-                result = call(*args)
+                result = invoke(call)
                 torch.cuda.synchronize()
                 samples.append(1000 * (time.perf_counter() - start))
                 del result
