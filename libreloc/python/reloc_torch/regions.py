@@ -123,8 +123,10 @@ def lower(gm, backend):
     from .interleave import interleave
     from .gather_rows import gather
     from .take_along import take_along
+    from .embedding_rows import embedding
     rules = (
         byte_rule(backend.download_policy),
+        embedding,
         take_along,
         gather,
         interleave,
