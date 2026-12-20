@@ -111,6 +111,7 @@ class ExecutionEntry:
         self.handle = None
         self._closed = False
         self._closed_event = closed_event
+        self.fx_region = False
         self.fallback_calls = 0
         self._lock = threading.Lock()
 
@@ -383,6 +384,7 @@ class TransportAdapter:
     context; typed placement still uses the separate dispatch policy.
     """
 
+    execution_kind = "native"
     REQUEST_ATTRIBUTES = ("bindings", "destination")
 
     MODULE = f"{__package__}.transport"
@@ -663,6 +665,7 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
                     raise ExecutionError(f"placement {path} execution failed for {entry.describe()}: {error}",
                                          direction=entry.direction, handle=entry.handle) from error
                 placement.succeeded(decision, entry.runtime)
+                entry.diagnostics.record_execution("torch", fx_region=entry.fx_region)
                 return result
             if typed:
                 options['implementation'] = ('cpu_reference' if path == 'sym_cpu' else
@@ -703,6 +706,8 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
         result = verify_result(result, src, promised)
         if decision is not None:
             placement.succeeded(decision, entry.runtime)
+        kind = getattr(entry.runtime, "execution_kind", "custom")
+        entry.diagnostics.record_execution(kind, fx_region=entry.fx_region)
         return result
 
 

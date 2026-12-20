@@ -13,7 +13,7 @@ schema 3 / wire v2). Indexed admission also verifies both operand descriptors
 against the decoded plan. A loader accepts all three formats.
 """
 from functools import cached_property, lru_cache
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import base64
 import hashlib
 import json
@@ -102,6 +102,8 @@ class CompiledRecipe:
     logical_destination: TensorSpec
     manifest: dict
     parameters: tuple[ParameterDeclaration, ...] = ()
+    # Per-load provenance only. Never serialized or part of recipe identity.
+    _disk_hit: bool = field(default=False, compare=False, repr=False)
 
     @property
     def typed(self):
