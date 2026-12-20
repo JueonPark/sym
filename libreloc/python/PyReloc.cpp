@@ -667,6 +667,24 @@ PYBIND11_MODULE(_pyreloc, m) {
                                }
                                return entries;
                              })
+      .def_property_readonly(
+          "transfer_axes",
+          [](const reloc::WindowProgram &program) {
+            auto *layout = program.transferLayout();
+            if (!layout)
+              throw BindException(
+                  "window is not a single layout-only transfer");
+            return py::make_tuple(layout->extents, layout->srcStrides);
+          })
+      .def("bind_source",
+           [](const reloc::WindowProgram &program,
+              const reloc::BufferView &source) {
+             auto bound = program.bindSource(source);
+             if (auto *error = std::get_if<reloc::BindError>(&bound))
+               throw BindException(error->message);
+             return py::make_tuple(*program.transferLayout(),
+                                   std::get<reloc::BufferView>(bound));
+           })
       .def("execute", &runWindows);
   m.def("load_window_program", [](const py::bytes &data) {
     std::string blob = data;

@@ -108,7 +108,6 @@ def prepare_transfer(compiled, source, device, *, non_blocking=False):
             f"{direction} recipe cannot move {source.device} -> {device}",
         )
     bindings = shared[0] if shared is not None else bind_symbols(compiled, source)
-    bound = bind_plan(compiled, bindings)
     if direction == "h2d":
         if not pyreloc.cuda_enabled or not torch.cuda.is_available():
             raise UnsupportedRecipe("cuda_unavailable", "no CUDA-capable runtime")
@@ -131,6 +130,10 @@ def prepare_transfer(compiled, source, device, *, non_blocking=False):
                 f"source storage belongs to cuda:{owner}, tensor declares cuda:{index}",
             )
         view = _storage_view(source, "cuda", index)
+    if compiled.recipe.windowed:
+        bound, view = bind_plan(compiled, bindings, window_source=view)
+    else:
+        bound = bind_plan(compiled, bindings)
     destination = _prepared_destination(compiled, bindings, target, shared)
     try:
         span = pyreloc.validate_transfer_source(bound, view, direction)

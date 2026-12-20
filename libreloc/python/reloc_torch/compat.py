@@ -535,13 +535,40 @@ def quantized_overload(node):
     return scalar_overload
 
 
+def slice_terms(index, rank):
+    """Return basic slices in axis order without invoking user index methods."""
+    keys = index if type(index) is tuple else (index,)
+    ellipses = sum(k is Ellipsis for k in keys)
+    if ellipses > 1 or len(keys) - ellipses > rank or not keys:
+        raise ValueError("unsupported_indexing")
+    axis, terms = 0, []
+    for key in keys:
+        if key is Ellipsis:
+            axis += rank - len(keys) + 1
+            continue
+        if type(key) is not slice or any(v is not None and type(v) is not int
+                                         for v in (key.start, key.stop, key.step)):
+            raise ValueError("unsupported_indexing")
+        if key.step is not None and key.step <= 0:
+            raise ValueError("unsupported_slice_step")
+        terms.append((axis, key))
+        axis += 1
+    if not terms:
+        raise ValueError("unsupported_indexing")
+    return tuple(terms)
+
+
 def fx_kind(node):
     """Closed normalization vocabulary, from the T1 pinned capture inventory
     plus C4's audited typed operators."""
     import operator
     import torch
     aten = torch.ops.aten
+    if (node.target is operator.getitem and len(node.args) == 2 and
+            hasattr(node.args[0], 'meta') and is_tensor(graph_value(node.args[0]))):
+        return 'slice'
     kinds = {
+        aten.slice.Tensor: 'slice',
         aten._to_copy.default: 'transfer', aten.to.device: 'transfer',
         aten.to.dtype: 'transfer', aten.to.other: 'transfer',
         aten.permute.default: 'permute', aten.transpose.int: 'transpose',
@@ -598,6 +625,9 @@ def fx_canonical_call(node, source_value):
     kind = fx_kind(node)
     if kind is None:
         raise ValueError('unrecognized_fx_target')
+    if kind == 'slice' and node.target is not aten.slice.Tensor:
+        slice_terms(node.args[1], source_value.dim())
+        return node.target, node.args, dict(node.kwargs)
     if node.target in (aten.t.default, torch.t) or (node.op == 'call_method' and node.target == 't'):
         # Tensor.t() is transpose(0, 1) for rank 2 (and rank 0/1 identity,
         # which the rank check in the recipe rejects conservatively).
@@ -729,6 +759,9 @@ def fx_validate_scalar(target, args):
         if len(args) != 2 or args[1] != 'shape' or not is_fake_tensor(args[0]):
             raise ValueError('unrecognized_fx_target')
     if target is operator.getitem:
+        if is_fake_tensor(args[0]):
+            slice_terms(args[1], args[0].dim())
+            return
         if type(args[0]) not in (tuple, list, torch.Size) or type(args[1]) is not int:
             raise ValueError('unrecognized_fx_target')
     if target in (operator.add, operator.sub, operator.mul, operator.floordiv, operator.mod):
