@@ -90,7 +90,8 @@ def admit_transfer(recipe, mlir, plan, manifest):
             raise RuntimeError("expected a layout-only window transfer")
     result = [expression(d).evaluate({}) for d in shape]
     source = [expression(d).evaluate({}) for d in src.shape]
-    if (manifest["inputs"] != [dict(shape=source, dtype=src.dtype)] or
+    if (result != [expression(d).evaluate({}) for d in dst.shape] or
+            manifest["inputs"] != [dict(shape=source, dtype=src.dtype)] or
             manifest["results"] != [dict(shape=result, dtype=dst.dtype, input=0, base=base, typed=False)] or
             _axes(result, strides) != _axes(*artifact._program.transfer_axes)):
         raise RuntimeError("compiled window map disagrees with the recipe")
