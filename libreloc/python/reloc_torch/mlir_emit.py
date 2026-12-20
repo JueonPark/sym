@@ -70,7 +70,27 @@ def _quant(name, op, value):
     return text + f' policy {op.policy}'
 
 
-def emit_mlir(recipe):
+def emit_contract(contract):
+    """Emit the function attribute shared by single and multi-result IR."""
+    dtypes = {**_PARAM_DTYPES, 'int64': 'i64'}
+
+    def descriptor(spec):
+        layout = ''
+        if tuple(map(expression, spec.strides)) != dense_strides(spec.shape):
+            layout += f', strides = {_shape(spec.strides, quoted=True)}'
+        if expression(spec.offset) != Const(0):
+            layout += f', offset = {_expr(spec.offset, quoted=True)}'
+        return f'#reloc.tensor_desc<{_shape(spec.shape, quoted=True)}, {dtypes[spec.dtype]}{layout}>'
+
+    inputs = ', '.join(map(descriptor, contract.inputs))
+    outputs = ', '.join(map(descriptor, contract.outputs))
+    guards = ', '.join(
+        f'#reloc.guard<{g.predicate}, {_expr(g.lhs, quoted=True)}, {_expr(g.rhs, quoted=True)}>'
+        for g in contract.guards)
+    return f'#reloc.contract<inputs = [{inputs}], outputs = [{outputs}], guards = [{guards}]>'
+
+
+def emit_mlir(recipe, *, include_contract=True):
     """Emit one function retaining the destination's original logical shape.
 
     Layout-only recipes keep one dtype throughout; a typed recipe's dtype
@@ -98,7 +118,9 @@ def emit_mlir(recipe):
             raise UnsupportedSymbolicExpr('index operand must describe a dense snapshot')
         index_type = _type(index.shape, {'int32': 'i32', 'int64': 'i64'}[index.dtype])
     extra = '' if index_type is None else f', %indices: {index_type}'
-    lines = [f'func.func @torch_relocation(%x: {source_type}{extra}) -> {result_type} {{']
+    # The pre-contract spelling is used only to revalidate saved inputs.
+    attrs = f' attributes {{reloc.contract = {emit_contract(recipe.contract)}}}' if include_contract else ''
+    lines = [f'func.func @torch_relocation(%x: {source_type}{extra}) -> {result_type}{attrs} {{']
     value = '%x'
     operations = recipe.operations or (Transpose(tuple(range(len(current)))),)
     for index, op in enumerate(operations):

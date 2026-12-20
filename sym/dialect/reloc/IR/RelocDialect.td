@@ -23,6 +23,7 @@ def Reloc_Dialect : Dialect {
 
   // Use generated attribute printer/parser with custom hooks
   let useDefaultAttributePrinterParser = 1;
+  let hasOperationAttrVerify = 1;
 
   // Reloc attributes are built directly from sym::SymbolExprAttr /
   // ConstantExprAttr / BinaryExprAttr via the C++ API (RelocUtils.cpp), not

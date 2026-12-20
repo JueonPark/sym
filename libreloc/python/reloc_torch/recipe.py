@@ -10,8 +10,8 @@ name, dtype and extents (``BindingParam``); a recipe never holds a pointer.
 IndexSelect recipes use wire v2, with the physical source and a separate
 index operand descriptor. Index values are supplied at binding, never cached.
 """
-from dataclasses import dataclass
-from .symbolic import Expr
+from dataclasses import dataclass, field
+from .symbolic import DimensionSource, Expr, contract_sources
 
 _TENSOR_DTYPES = {'float32': 32, 'float16': 16, 'bfloat16': 16, 'int8': 8}
 _PARAM_DTYPES = {**_TENSOR_DTYPES, 'int32': 32}
@@ -26,6 +26,40 @@ class TensorSpec:
     strides: tuple[Expr | int, ...]
     offset: Expr | int
     dtype: str
+
+
+@dataclass(frozen=True)
+class ShapeGuard:
+    predicate: str
+    lhs: Expr | int
+    rhs: Expr | int
+
+    def __post_init__(self):
+        if self.predicate not in ('eq', 'le', 'lt'):
+            raise ValueError('expected eq, le or lt guard predicate')
+
+
+@dataclass(frozen=True)
+class BindingContract:
+    """Ordered tensor arguments and fresh, separately allocated results.
+
+    Strides and storage offsets count elements. A bare symbol in an input
+    dimension binds its value. Every other occurrence is an equality check.
+    """
+    inputs: tuple[TensorSpec, ...]
+    outputs: tuple[TensorSpec, ...]
+    guards: tuple[ShapeGuard, ...] = ()
+    sources: tuple[DimensionSource, ...] = field(init=False, compare=False)
+
+    def __post_init__(self):
+        if not self.inputs or not self.outputs:
+            raise ValueError('expected at least one input and one output')
+        for spec in (*self.inputs, *self.outputs):
+            if not spec.shape or len(spec.strides) != len(spec.shape):
+                raise ValueError('expected one stride per axis and positive rank')
+            if spec.dtype not in (*_PARAM_DTYPES, 'int64'):
+                raise ValueError('unsupported binding dtype')
+        object.__setattr__(self, 'sources', contract_sources(self))
 
 
 @dataclass(frozen=True)
@@ -161,6 +195,11 @@ class Recipe:
     operations: tuple[Transpose | Reshape | Pad | Cast | Quantize | Dequantize | IndexSelect, ...]
     destination: TensorSpec
     direction: str
+
+    @property
+    def contract(self):
+        indices = tuple(op.indices for op in self.operations if isinstance(op, IndexSelect))
+        return BindingContract((self.source, *indices), (self.destination,))
 
     @property
     def canonical_identity(self):

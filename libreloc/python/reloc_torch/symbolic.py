@@ -221,6 +221,121 @@ def operation_shape(shape, operation):
     raise UnsupportedSymbolicExpr('unknown operation')
 
 
+@dataclass(frozen=True)
+class DimensionSource:
+    name: str
+    operand: int
+    axis: int
+
+
+def contract_sources(contract):
+    """Collect all input witnesses before checking derived expressions."""
+    sources = []
+    for operand, spec in enumerate(contract.inputs):
+        for axis, dim in enumerate(spec.shape):
+            if isinstance(dim, Symbol):
+                sources.append(DimensionSource(dim.name, operand, axis))
+    names = {s.name for s in sources}
+
+    def check(expr):
+        match expression(expr):
+            case Symbol(name):
+                if name not in names:
+                    raise UnsupportedSymbolicExpr(f'no input extent binds symbol {name}')
+            case Add(lhs, rhs) | Mul(lhs, rhs):
+                check(lhs)
+                check(rhs)
+            case FloorDiv(lhs, _) | Mod(lhs, _):
+                check(lhs)
+            case Const(_):
+                pass
+            case _:
+                raise UnsupportedSymbolicExpr('unknown binding expression')
+
+    for spec in (*contract.inputs, *contract.outputs):
+        for expr in (*spec.shape, *spec.strides, spec.offset):
+            check(expr)
+    for guard in contract.guards:
+        check(guard.lhs)
+        check(guard.rhs)
+    return tuple(sources)
+
+
+@dataclass(frozen=True)
+class BoundContract:
+    bindings: dict
+    inputs: tuple
+    outputs: tuple
+    input_bytes: tuple[int, ...]
+    output_bytes: tuple[int, ...]
+
+
+def _required_bytes(spec, *, writable):
+    """Exclusive high address in bytes from the allocation base."""
+    if any(d <= 0 for d in spec.shape):
+        raise GuardError('positive_extent')
+    if spec.offset < 0 or any(s < 0 for s in spec.strides):
+        raise GuardError('negative_layout')
+    width = {'int8': 1, 'float16': 2, 'bfloat16': 2, 'int32': 4,
+             'float32': 4, 'int64': 8}[spec.dtype]
+    size = width
+    for extent in spec.shape:
+        size = _i64(size * extent)  # Even a broadcast must have a legal logical size.
+    span = 1
+    for stride, extent in sorted(zip(spec.strides, spec.shape)):
+        if extent == 1:
+            continue
+        # Sufficient proof for dense, permuted and gapped writes. A layout
+        # without this proof must be handled by the original operation.
+        if writable and stride < span:
+            raise GuardError('output_overlap_unproven')
+        span = _i64(span + _i64((extent - 1) * stride))
+    return _i64(_i64(spec.offset + span) * width)
+
+
+def bind_contract(contract, inputs, storage_bytes):
+    """Bind every input, then size independent fresh result allocations.
+
+    Each capacity is for the full input allocation, including any prefix
+    before its storage offset. Only metadata is read. No allocation is made.
+    """
+    from .recipe import TensorSpec
+    if len(inputs) != len(contract.inputs) or len(storage_bytes) != len(inputs):
+        raise GuardError('input_arity')
+    for spec, actual in zip(contract.inputs, inputs):
+        if len(spec.shape) != len(actual.shape):
+            raise GuardError('input_descriptor')
+        for value in (*actual.shape, *actual.strides, actual.offset):
+            _i64(value)
+    bindings = {}
+    for source in contract.sources:
+        value = inputs[source.operand].shape[source.axis]
+        if bindings.setdefault(source.name, value) != value:
+            raise GuardError('repeated_symbol')
+
+    def ev(expr):
+        return expression(expr).evaluate(bindings, checked=True)
+
+    def resolve(spec):
+        return TensorSpec(tuple(map(ev, spec.shape)), tuple(map(ev, spec.strides)),
+                          ev(spec.offset), spec.dtype)
+
+    required = []
+    for spec, actual, capacity in zip(contract.inputs, inputs, storage_bytes):
+        if resolve(spec) != actual:
+            raise GuardError('input_descriptor')
+        required.append(_required_bytes(actual, writable=False))
+        if required[-1] > _i64(capacity):
+            raise GuardError('storage_bounds')
+    for guard in contract.guards:
+        lhs, rhs = ev(guard.lhs), ev(guard.rhs)
+        if not {'eq': lhs == rhs, 'le': lhs <= rhs, 'lt': lhs < rhs}[guard.predicate]:
+            raise GuardError('shape_guard')
+    outputs = tuple(map(resolve, contract.outputs))
+    sizes = tuple(_required_bytes(spec, writable=True) for spec in outputs)
+    return BoundContract(bindings, tuple(inputs), outputs, tuple(required), sizes)
+
+
 def bind_recipe(recipe, sources, concrete_source, *, bindings=None):
     """Validate before a standalone binder call; return canonical symbol values.
 

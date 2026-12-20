@@ -247,7 +247,13 @@ class CompiledRecipe:
         if version != (3 if recipe.indexed else (2 if recipe.typed else 1)):
             raise RuntimeError("compiled recipe format version does not match its recipe")
         mlir = emit_mlir(recipe).encode("utf-8")
-        return _admit(recipe, mlir, plan, payload["manifest"])
+        # v0-v2 artifacts written before contract attributes hash the old
+        # function header. Reproduce that exact spelling only on load. Both
+        # spellings still pass through the same manifest and wire checks.
+        manifest = payload["manifest"]
+        if isinstance(manifest, dict) and manifest.get("input_sha256") != hashlib.sha256(mlir).hexdigest():
+            mlir = emit_mlir(recipe, include_contract=False).encode("utf-8")
+        return _admit(recipe, mlir, plan, manifest)
 
     def save(self, path):
         Path(path).write_bytes(self.to_bytes())

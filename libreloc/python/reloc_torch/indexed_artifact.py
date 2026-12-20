@@ -6,17 +6,21 @@ from .artifact import (CompiledRecipe, _exact_keys, _integer, _parse_constraints
                        _parse_descriptor, _parse_expr, _same_descriptor,
                        _validate_base, _wire_symbols)
 from .recipe import Cast, IndexSelect, TensorSpec
-from .symbolic import (Const, GuardError, bind_recipe, dense_strides, expression,
-                       symbol_sources)
+from .symbolic import Const, GuardError, SymbolSource, bind_recipe, dense_strides, expression
 
 
 def sources_for(recipe):
-    sources = list(symbol_sources(recipe.source.shape))
-    known = {s.name for s in sources}
-    for source in symbol_sources(recipe.operations[0].indices.shape):
-        if source.name not in known:
-            sources.append(dataclasses.replace(source, operand='indices'))
-    return tuple(sources)
+    # Wire v2 uses a single size witness per symbol. Other occurrences
+    # remain descriptor checks, including a shared table/index dimension.
+    sources = {}
+    for dim in recipe.contract.sources:
+        operand = ('source', 'indices')[dim.operand]
+        old = sources.get(dim.name)
+        if old is None:
+            sources[dim.name] = SymbolSource(dim.name, dim.axis, operand=operand)
+        elif old.operand == operand:
+            sources[dim.name] = dataclasses.replace(old, equal_axes=old.equal_axes + (dim.axis,))
+    return tuple(sources.values())
 
 
 def bind_values(compiled, source, index):
