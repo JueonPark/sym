@@ -44,6 +44,41 @@ def Reloc_TransposeOp : Reloc_Op<"transpose", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_WindowOp : Reloc_Op<"window", [Pure]> {
+  let summary = "Read count elements along an axis at start + index * step";
+  let description = [{
+    A normalized, rank-preserving view. The caller must resolve clipping
+    and negative indices before constructing it. The step and count must be
+    positive. Folding requires a proof that every selected index is in range.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$axis,
+                       I64Attr:$start, I64Attr:$count, I64Attr:$step);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `axis` $axis `start` $start `count` $count `step` $step
+    attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_WindowPlanResultOp : Reloc_Op<"window_plan_result", [Pure]> {
+  let summary = "A folded address map relative to a full source allocation";
+  let description = [{
+    The plan's source describes the full input. Base is an element displacement
+    from that input's origin to the first valid read, independent of padding.
+    For each valid output coordinate, subtract the leading pad widths, then
+    take the dot product with the source strides and add base. Coordinates
+    in pad regions use the staged fill and never dereference the input.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$base, AnyAttr:$plan);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `base` $base `plan` `(` $plan `)` attr-dict `:`
+    qualified(type($input)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
 def Reloc_IndexSelectOp : Reloc_Op<"index_select", [Pure]> {
   let summary = "Select rows using a runtime signed integer index tensor";
   let description = [{

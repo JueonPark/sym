@@ -14,6 +14,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
 using namespace mlir::reloc;
@@ -620,8 +621,56 @@ LogicalResult mlir::reloc::foldValueStage(
 // Chain-op dispatch (#B4)
 //===----------------------------------------------------------------------===//
 
+/// Compose the selected dimension of the current view with a positive
+/// arithmetic progression. All offsets count elements in the original source.
+static LogicalResult foldWindow(PlanBuilder &plan, WindowOp op) {
+  auto reject = [&](StringRef reason) {
+    plan.bailReason = reason.str();
+    return failure();
+  };
+  int64_t axis = op.getAxis(), start = op.getStart(), count = op.getCount(),
+          step = op.getStep();
+  PlanAxis &selected = plan.axes[axis];
+  int64_t extent, stride;
+  if (!getConstant(selected.extent, extent) ||
+      !getConstant(selected.srcStride, stride))
+    return reject("window_bounds");
+
+  // The source map is over the valid interior. A window wholly inside that
+  // interior removes the pad. Keeping fill cells would require a new mask.
+  int64_t lo = 0;
+  const PlanPad *pad = plan.findPad(axis);
+  if (pad && (!getConstant(pad->lo, lo) || start < lo))
+    return reject("window_crosses_fill");
+  int64_t first = start - lo;
+  if (first >= extent || count - 1 > (extent - 1 - first) / step)
+    return reject(pad ? "window_crosses_fill" : "window_bounds");
+
+  int64_t delta, base, increment;
+  if (llvm::MulOverflow(first, stride, delta) ||
+      llvm::AddOverflow(plan.sourceBase.value_or(0), delta, base) ||
+      llvm::MulOverflow(step, stride, increment))
+    return reject("window_overflow");
+
+  // A value stage that preceded the selection still looks up its channel
+  // in the old coordinates, including any leading padding at that point.
+  if (tracksChannels(plan)) {
+    SmallVector<AffineExpr> dims;
+    for (size_t i = 0; i < plan.axes.size(); ++i)
+      dims.push_back(getAffineDimExpr(i, plan.ctx));
+    dims[axis] = dims[axis] * step + start;
+    replaceChannelDims(plan, dims);
+  }
+  if (pad)
+    llvm::erase_if(plan.pads, [&](const PlanPad &p) { return p.axis == axis; });
+  plan.sourceBase = base;
+  selected.extent = sym::ConstantExprAttr::get(plan.ctx, count);
+  selected.srcStride = sym::ConstantExprAttr::get(plan.ctx, increment);
+  return success();
+}
+
 bool mlir::reloc::isFoldableChainOp(Operation *op) {
-  return isa<TransposeOp, ReshapeOp, PadOp, IndexSelectOp>(op) ||
+  return isa<TransposeOp, ReshapeOp, PadOp, WindowOp, IndexSelectOp>(op) ||
          isTypedValueTransformOp(op);
 }
 
@@ -639,6 +688,7 @@ foldTypedOp(PlanBuilder &plan, OpType op, ValueTransform transform,
 
 LogicalResult mlir::reloc::foldChainOp(PlanBuilder &plan, Operation *op) {
   return llvm::TypeSwitch<Operation *, LogicalResult>(op)
+      .Case([&](WindowOp window) { return foldWindow(plan, window); })
       .Case([&](TransposeOp transpose) {
         return foldTranspose(plan, transpose.getPerm());
       })

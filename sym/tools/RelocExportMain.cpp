@@ -459,9 +459,12 @@ int main(int argc, char **argv) {
   auto &block = function.front();
   for (Operation &op : block.without_terminator()) {
     if (isa<reloc::PlanResultOp, reloc::TypedPlanResultOp,
-            reloc::IndexedPlanResultOp>(op))
+            reloc::IndexedPlanResultOp, reloc::WindowPlanResultOp>(op))
       return unsupported("prefolded_input",
                          "input must contain original reloc chain operations");
+    if (isa<reloc::WindowOp>(op))
+      return unsupported("window_unsupported",
+                         "wire v0-v2 cannot encode a window base");
     if (auto select = dyn_cast<reloc::IndexSelectOp>(op)) {
       if (!indexedSignature || chainCount != 0 ||
           select.getIndices() != function.getArgument(1) ||

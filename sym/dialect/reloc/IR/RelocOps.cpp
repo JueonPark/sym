@@ -12,9 +12,115 @@
 #include "SymUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OpImplementation.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
 using namespace mlir::reloc;
+
+LogicalResult WindowOp::verify() {
+  auto input = cast<sym::SymbolicTensorType>(getInput().getType());
+  auto result = cast<sym::SymbolicTensorType>(getResult().getType());
+  auto shape = input.getShape();
+  int64_t axis = getAxis(), start = getStart(), count = getCount(),
+          step = getStep();
+  if (axis < 0 || static_cast<size_t>(axis) >= shape.size())
+    return emitOpError("window axis out of range");
+  if (start < 0 || count <= 0 || step <= 0)
+    return emitOpError(
+        "expected nonnegative start and positive count and step");
+  int64_t distance, last;
+  if (llvm::MulOverflow(count - 1, step, distance) ||
+      llvm::AddOverflow(start, distance, last))
+    return emitOpError("last window index overflows i64");
+  if (auto extent = dyn_cast<sym::ConstantExprAttr>(shape[axis]);
+      extent && last >= extent.getValue())
+    return emitOpError("last window index is outside the selected dimension");
+  if (input.getElementType() != result.getElementType() ||
+      shape.size() != result.getShape().size())
+    return emitOpError("window must preserve rank and element type");
+  for (auto [i, dim] : llvm::enumerate(shape)) {
+    Attribute expected = i == static_cast<size_t>(axis)
+                             ? sym::ConstantExprAttr::get(getContext(), count)
+                             : dim;
+    if (proveEqual(expected, result.getShape()[i]) != Proof::Proven)
+      return emitOpError() << "window result extent mismatch at axis " << i;
+  }
+  return success();
+}
+
+namespace {
+std::optional<int64_t> constantSize(Attribute expr) {
+  if (auto c = dyn_cast<sym::ConstantExprAttr>(expr))
+    return c.getValue();
+  return std::nullopt;
+}
+} // namespace
+
+LogicalResult WindowPlanResultOp::verify() {
+  auto typed = dyn_cast<TypedPlanAttr>(getPlan());
+  auto layout = typed ? typed.getLayout() : dyn_cast<PlanAttr>(getPlan());
+  if (!layout)
+    return emitOpError("expected a layout or typed plan");
+  auto input = cast<sym::SymbolicTensorType>(getInput().getType());
+  auto output = cast<sym::SymbolicTensorType>(getResult().getType());
+  auto src = layout.getSrc(), dst = layout.getDst();
+  if (layout.getAxes().empty() || src.getExtents() != input.getShape() ||
+      (!typed && src.getElementType() != dst.getElementType()) ||
+      (dst.getExtents().size() == output.getShape().size() &&
+       dst.getExtents() != output.getShape()) ||
+      src.getElementType() != input.getElementType() ||
+      dst.getElementType() != output.getElementType() ||
+      (typed && (typed.getSource() != src ||
+                 typed.getResult().getExtents() != output.getShape())))
+    return emitOpError("window descriptors disagree with the tensor types");
+  auto dense = [](TensorDescAttr desc) {
+    return desc.getStrides().empty() && constantSize(desc.getOffset()) == 0;
+  };
+  if (!dense(src) || !dense(dst) || (typed && !dense(typed.getResult())) ||
+      layout.getNoCopy() || !layout.getInverse().getValue().isPermutation())
+    return emitOpError("expected a materialized window with dense endpoints");
+  int64_t last = getBase();
+  if (last < 0)
+    return emitOpError("negative window base");
+  auto inputs = staticElementCount(input);
+  auto outputs = staticElementCount(output);
+  if (!inputs || !outputs)
+    return emitOpError("expected bounded static window tensors");
+
+  // Include only valid coordinates in the read span. Verify every write,
+  // including the fill cells, against the canonical dense result layout.
+  SmallVector<int64_t> padding(layout.getAxes().size(), 0);
+  SmallVector<bool> padded(padding.size(), false);
+  for (auto pad : layout.getPadFill()) {
+    if (pad.getValue() != layout.getPadFill().front().getValue())
+      return emitOpError("window fill values disagree at shared corners");
+    auto lo = constantSize(pad.getLo()), hi = constantSize(pad.getHi());
+    auto axis = pad.getDstAxis();
+    if (padded[axis] || !lo || !hi || *lo < 0 || *hi < 0 ||
+        llvm::AddOverflow(*lo, *hi, padding[axis]))
+      return emitOpError("expected a single bounded pad per window axis");
+    padded[axis] = true;
+  }
+  int64_t writes = 1;
+  for (size_t i = layout.getAxes().size(); i-- > 0;) {
+    AxisInfoAttr axis = layout.getAxes()[i];
+    auto extent = constantSize(axis.getExtent());
+    auto stride = constantSize(axis.getSrcStride());
+    int64_t delta, width;
+    if (!extent || *extent < 1 || !stride || *stride < 1 ||
+        llvm::MulOverflow(*extent - 1, *stride, delta) ||
+        llvm::AddOverflow(last, delta, last) || last >= *inputs)
+      return emitOpError("window read exceeds the source allocation");
+    if (llvm::AddOverflow(*extent, padding[i], width) ||
+        constantSize(dst.getExtents()[i]) != width ||
+        constantSize(axis.getDstStride()) != writes ||
+        llvm::MulOverflow(writes, width, writes))
+      return emitOpError("cannot prove dense disjoint window writes");
+  }
+  if (writes != *outputs)
+    return emitOpError("window write count disagrees with the result");
+  return success();
+}
 
 static TensorDescAttr indexedDescriptor(Type type) {
   auto tensor = cast<sym::SymbolicTensorType>(type);

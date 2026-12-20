@@ -10,11 +10,31 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/APFloat.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include <string>
 
 using namespace mlir;
 using namespace mlir::reloc;
+
+std::optional<int64_t>
+mlir::reloc::staticElementCount(sym::SymbolicTensorType type) {
+  auto element = type.getElementType();
+  if (type.getShape().empty() || !element.isIntOrFloat())
+    return std::nullopt;
+  int64_t elements = 1;
+  for (Attribute extent : type.getShape()) {
+    auto n = dyn_cast<sym::ConstantExprAttr>(extent);
+    if (!n || n.getValue() <= 0 ||
+        llvm::MulOverflow(elements, n.getValue(), elements))
+      return std::nullopt;
+  }
+  int64_t bits = element.getIntOrFloatBitWidth();
+  int64_t bytes;
+  if (bits % 8 || llvm::MulOverflow(elements, bits / 8, bytes))
+    return std::nullopt;
+  return elements;
+}
 
 //===----------------------------------------------------------------------===//
 // sym <-> affine expression bridge
