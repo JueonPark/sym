@@ -574,7 +574,12 @@ def import_graph(gm, example_inputs=None):
     nodes = list(normalized.graph.nodes)
     originals = {n.name: n for n in gm.graph.nodes}
     exclusions = [Exclusion(n.name, n.meta['reloc_reason']) for n in nodes if 'reloc_reason' in n.meta]
-    candidates, seen = [], set()
+    from .row_scale import candidates as row_scales
+
+    candidates = list(row_scales(gm))
+    claimed = {name for c in candidates for name in c.members}
+    seen = {n for n in nodes if n.name in claimed}
+    exclusions = [e for e in exclusions if e.node not in claimed]
     for transfer in nodes:
         if not _transfer(transfer) or transfer in seen:
             continue
