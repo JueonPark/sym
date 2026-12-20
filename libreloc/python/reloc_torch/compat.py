@@ -535,6 +535,28 @@ def quantized_overload(node):
     return scalar_overload
 
 
+def _narrow_slice(source, dim, start, length):
+    """Prove narrow's range before converting to the clipping slice overload."""
+    import torch
+    if any(type(v) is not int for v in (dim, start, length)):
+        raise ValueError("narrow_argument")
+    tensor = graph_value(source)
+    if not is_tensor(tensor):
+        raise ValueError("metadata_unavailable")
+    rank = tensor.dim()
+    if not -rank <= dim < rank:
+        raise ValueError("unsupported_view_dimension")
+    axis = dim % rank
+    size = tensor.shape[axis]
+    if type(size) is not int:
+        raise ValueError("symbolic_window")
+    if start < 0:
+        start += size
+    if start < 0 or length < 0 or start + length > size:
+        raise ValueError("narrow_bounds")
+    return torch.ops.aten.slice.Tensor, (source, axis, start, start + length, 1), {}
+
+
 def slice_terms(index, rank):
     """Return basic slices in axis order without invoking user index methods."""
     keys = index if type(index) is tuple else (index,)
@@ -569,6 +591,7 @@ def fx_kind(node):
         return 'slice'
     kinds = {
         aten.slice.Tensor: 'slice',
+        torch.narrow: 'slice', aten.narrow.default: 'slice', aten.narrow.Tensor: 'slice',
         aten._to_copy.default: 'transfer', aten.to.device: 'transfer',
         aten.to.dtype: 'transfer', aten.to.other: 'transfer',
         aten.permute.default: 'permute', aten.transpose.int: 'transpose',
@@ -609,7 +632,7 @@ def fx_kind(node):
                 'permute': 'permute', 'transpose': 'transpose', 't': 'transpose', 'view': 'reshape',
                 'reshape': 'reshape', 'contiguous': 'materialize',
                 'squeeze': 'squeeze', 'unsqueeze': 'unsqueeze', 'flatten': 'flatten',
-                'index_select': 'index_select',
+                'narrow': 'slice', 'index_select': 'index_select',
                 'size': 'scalar'}.get(node.target)
     return None
 
@@ -625,6 +648,16 @@ def fx_canonical_call(node, source_value):
     kind = fx_kind(node)
     if kind is None:
         raise ValueError('unrecognized_fx_target')
+    if node.target is aten.narrow.Tensor:
+        raise ValueError('narrow_argument')
+    if kind == 'slice' and node.target in ('narrow', torch.narrow, aten.narrow.default):
+        args, kwargs = node.args, dict(node.kwargs)
+        if not args:
+            key = 'self' if 'self' in kwargs else 'input'
+            if key not in kwargs:
+                raise ValueError('metadata_unavailable')
+            args = (kwargs.pop(key),)
+        return _narrow_slice(*args, **kwargs)
     if kind == 'slice' and node.target is not aten.slice.Tensor:
         slice_terms(node.args[1], source_value.dim())
         return node.target, node.args, dict(node.kwargs)
