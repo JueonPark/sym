@@ -70,6 +70,16 @@ _CASTS = {('float32', 'float16'): Cast('float16', 'ieee_rne'), ('float16', 'floa
           ('float32', 'bfloat16'): Cast('bfloat16', 'ieee_rne'), ('bfloat16', 'float32'): Cast('float32', 'exact')}
 
 
+# A matcher sees the original FX vocabulary before generic transfer
+# discovery. It must yield disjoint regions that require a compiled recipe.
+_raw_matchers = []
+
+
+def _raw_matcher(match):
+    _raw_matchers.append(match)
+    return match
+
+
 def normalize_graph(gm, example_inputs=None):
     """Copy and normalize known nodes; never replay arbitrary Python or transfers.
 
@@ -279,6 +289,12 @@ def _parameter(value, role, per_channel, extent, context, parameters):
         return InlineParam('float32', (), (bits,))
     _require(type(value) is int and -128 <= value <= 127, 'unsupported_parameter')
     return InlineParam('int32', (), (value & 0xFFFFFFFF,))
+
+
+@_raw_matcher
+def _row_scale(gm):
+    from .row_scale import candidates
+    yield from candidates(gm)
 
 
 def _dequantize(node, value, current_dtype, shape, context, parameters):
@@ -574,9 +590,7 @@ def import_graph(gm, example_inputs=None):
     nodes = list(normalized.graph.nodes)
     originals = {n.name: n for n in gm.graph.nodes}
     exclusions = [Exclusion(n.name, n.meta['reloc_reason']) for n in nodes if 'reloc_reason' in n.meta]
-    from .row_scale import candidates as row_scales
-
-    candidates = list(row_scales(gm))
+    candidates = [c for match in _raw_matchers for c in match(gm)]
     claimed = {name for c in candidates for name in c.members}
     seen = {n for n in nodes if n.name in claimed}
     exclusions = [e for e in exclusions if e.node not in claimed]
