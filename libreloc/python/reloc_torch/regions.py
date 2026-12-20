@@ -122,8 +122,10 @@ def lower(gm, backend):
     from .tile_repeat import tile
     from .interleave import interleave
     from .gather_rows import gather
+    from .take_along import take_along
     rules = (
         byte_rule(backend.download_policy),
+        take_along,
         gather,
         interleave,
         tile,
