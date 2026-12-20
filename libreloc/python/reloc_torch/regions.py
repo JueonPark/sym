@@ -20,6 +20,7 @@ class Plan:
     metadata: object
     execute: object
     sizes: tuple = ()
+    output: object = None
 
 
 class Entry:
@@ -108,7 +109,8 @@ def lower(gm, backend):
     from .byte_placement import byte_rule
     from .batch_stack import stack
     from .batch_cat import concatenate
-    rules = (byte_rule(backend.download_policy), concatenate, stack, *RULES)
+    from .fresh_copy import write_slice
+    rules = (byte_rule(backend.download_policy), write_slice, concatenate, stack, *RULES)
     for tail in reversed(list(graph.nodes)):
         if tail in removed or tail.op not in ("call_method", "call_function"):
             continue
@@ -117,7 +119,8 @@ def lower(gm, backend):
             if plan is None:
                 continue
             members = set(plan.members)
-            if any(set(n.users) - members for n in members - {tail}):
+            output = tail if plan.output is None else plan.output
+            if any(set(n.users) - members for n in members - {output}):
                 backend.diagnostics.record_exclusion("escaping_intermediate")
                 break
             # Do not move a read across unrelated operations. Even seemingly
@@ -140,8 +143,8 @@ def lower(gm, backend):
             with graph.inserting_before(tail):
                 result = graph.call_function(torch.ops.reloc_torch.region.default,
                                              (list(plan.inputs), list(plan.sizes), registration.handle))
-                result.meta = dict(tail.meta)
-            tail.replace_all_uses_with(result)
+                result.meta = dict(output.meta)
+            output.replace_all_uses_with(result, delete_user_cb=lambda user: user not in members)
             for node in reversed(ordered):
                 graph.erase_node(node)
                 removed.add(node)
