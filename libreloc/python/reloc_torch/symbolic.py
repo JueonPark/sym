@@ -199,11 +199,17 @@ def infer_reshape(source_shape, target_shape):
 
 
 def operation_shape(shape, operation):
-    from .recipe import TYPED_OPERATIONS, IndexSelect, Pad, Reshape, Transpose
+    from .recipe import TYPED_OPERATIONS, IndexSelect, Pad, Reshape, Transpose, Window
     if isinstance(operation, TYPED_OPERATIONS):
         # Value transforms are element-wise: the logical shape is unchanged.
         return tuple(shape)
     match operation:
+        case Window(axis, start, count, step):
+            if axis >= len(shape) or not isinstance(expression(shape[axis]), Const):
+                raise UnsupportedSymbolicExpr('expected a static window axis')
+            if start + (count - 1) * step >= expression(shape[axis]).value:
+                raise UnsupportedSymbolicExpr('window exceeds source axis')
+            return (*shape[:axis], Const(count), *shape[axis+1:])
         case IndexSelect(indices, 0):
             return (expression(indices.shape[0]), *shape[1:])
         case Transpose(perm):

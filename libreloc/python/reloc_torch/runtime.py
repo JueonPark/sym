@@ -222,7 +222,7 @@ def load_plan(plan_bytes):
     return pyreloc.load_plan(plan_bytes)
 
 
-def bind_plan(compiled, bindings):
+def bind_plan(compiled, bindings, *, window_source=None):
     """Bind through the standalone binder; expected rejections become a reason.
 
     Every call counts as one binder call on the diagnostics of the execution
@@ -235,6 +235,8 @@ def bind_plan(compiled, bindings):
     if diagnostics is not None:
         diagnostics.increment("symbol_binds")
     try:
+        if window_source is not None:
+            return compiled.decoded_plan.bind_source(window_source)
         return compiled.bind_layout(bindings)
     except pyreloc.BindError as error:
         raise UnsupportedRecipe("bind_error", str(error)) from error

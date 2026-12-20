@@ -130,6 +130,8 @@ class CompilerClient:
     def _compile(self, recipe):
         mlir = emit_mlir(recipe).encode("utf-8")
         flags = []
+        if recipe.windowed:
+            flags.append("--windows")
         if recipe.typed:
             flags.append("--typed")
         if recipe.indexed:

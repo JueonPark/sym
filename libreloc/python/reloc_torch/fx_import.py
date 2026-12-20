@@ -20,9 +20,9 @@ import struct
 
 from . import compat
 from .recipe import (BindingParam, Cast, Dequantize, Fill, InlineParam, IndexSelect, Pad, Recipe, Reshape,
-                     TensorSpec, Transpose)
+                     TensorSpec, Transpose, Window)
 from .symbolic import (Const, SymbolSource, UnsupportedSymbolicExpr, dense_strides,
-                       expression, infer_reshape, mul, operation_shape, product)
+                       add, expression, infer_reshape, mul, operation_shape, product)
 
 
 @dataclass(frozen=True)
@@ -131,7 +131,7 @@ def normalize_graph(gm, example_inputs=None):
                 reason = str(error)
                 node.meta['reloc_reason'] = reason if reason in {
                     'unrecognized_fx_target', 'metadata_unavailable', 'unsupported_padding',
-                    'unsupported_view_dimension',
+                    'unsupported_view_dimension', 'unsupported_indexing', 'unsupported_slice_step',
                 } else 'normalization_failed'
                 value = None
         if value is not None:
@@ -153,7 +153,7 @@ def _tensor_input(node):
 
 
 def _layout(node):
-    return compat.fx_kind(node) in {'permute', 'transpose', 'reshape', 'squeeze',
+    return compat.fx_kind(node) in {'slice', 'permute', 'transpose', 'reshape', 'squeeze',
                                     'unsqueeze', 'flatten', 'materialize', 'pad', 'index_select'}
 
 
@@ -242,6 +242,27 @@ def _view_dim(dim, rank):
     return dim % rank
 
 
+def _windows(node, shape):
+    """Normalize basic indexing and ATen slice with Python clipping semantics."""
+    import operator
+    if node.target is operator.getitem:
+        terms = compat.slice_terms(node.args[1], len(shape))
+    else:
+        opts = _options(node)
+        axis = _view_dim(opts.get("dim", 0), len(shape))
+        terms = ((axis, slice(opts.get("start"), opts.get("end"), opts.get("step", 1))),)
+    for axis, key in terms:
+        _require(all(v is None or type(v) is int for v in (key.start, key.stop, key.step)),
+                 "symbolic_window")
+        _require(key.step is None or 0 < key.step < 2**63, "unsupported_slice_step")
+        extent = expression(shape[axis])
+        _require(isinstance(extent, Const), "symbolic_window")
+        start, stop, step = key.indices(extent.value)
+        count = len(range(start, stop, step))
+        _require(count > 0, "empty_window")
+        yield Window(axis, start, count, step)
+
+
 def _cast(before, after):
     op = _CASTS.get((compat.dtype_name(before), compat.dtype_name(after)))
     _require(op is not None, 'typed_transform_unavailable')
@@ -320,6 +341,13 @@ def _recipe(root, members):
     src = context.tensor_spec(source, require_dense=False)
     _require(src.offset == Const(0) and src.strides == dense_strides(src.shape), 'source_layout')
     _require(src.dtype in {'float32', 'float16', 'bfloat16', 'int8'}, 'unsupported_dtype')
+    windowed = any(compat.fx_kind(node) == 'slice' for node in members)
+    if windowed:
+        _require(not context.sources, 'symbolic_window')
+        _require(src.dtype in ('float16', 'float32') and source.device.type == 'cpu'
+                 and _transfer(members[-1]) and all(compat.fx_kind(n) in {
+                     'slice', 'transpose', 'permute', 'materialize'} for n in members[:-1]),
+                 'window_chain_unsupported')
     operations, shape, direction = [], src.shape, None
     strides, offset = src.strides, src.offset
     current_dtype = src.dtype
@@ -331,6 +359,14 @@ def _recipe(root, members):
         _require(compat.is_tensor(value), 'metadata_unavailable')
         _require(not value.requires_grad or not torch.is_grad_enabled(), 'requires_grad')
         kind = compat.fx_kind(node)
+        if kind == 'slice':
+            for op in _windows(node, shape):
+                operations.append(op)
+                shape = operation_shape(shape, op)
+                offset = add(offset, mul(op.start, strides[op.axis]))
+                strides = tuple(mul(s, op.step) if i == op.axis else s
+                                for i, s in enumerate(strides))
+            continue
         opts = _options(node)
         def scalar(n):
             value = compat.graph_value(n)
@@ -355,6 +391,11 @@ def _recipe(root, members):
                 _require(before.dtype != value.dtype, 'same_device_transfer')
             memory_format = opts.get('memory_format')
             _require(memory_format in (None, torch.preserve_format, torch.contiguous_format), 'unsupported_memory_format')
+            if windowed:
+                _require(direction == 'h2d' and before.dtype == value.dtype, 'window_chain_unsupported')
+                # The destination must be a fresh dense copy. Check the captured
+                # layout below, including preserve_format on transposed views.
+                strides, offset = dense_strides(shape), Const(0)
             if before.dtype != value.dtype:
                 op = _cast(before.dtype, value.dtype)
                 _require(compat.dtype_name(before.dtype) == current_dtype, 'typed_transform_unavailable')

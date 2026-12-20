@@ -121,6 +121,43 @@ WindowProgram::append(WindowResult result, const RelocationPlan &layout,
   return std::nullopt;
 }
 
+const BoundPlan *WindowProgram::transferLayout() const {
+  if (programs.size() != 1 || sources.size() != 1)
+    return nullptr;
+  auto *layout = std::get_if<BoundPlan>(&programs.front());
+  return layout && layout->padRegions.empty() ? layout : nullptr;
+}
+
+std::variant<BufferView, BindError>
+WindowProgram::bindSource(BufferView source) const {
+  auto *layout = transferLayout();
+  if (!layout)
+    return BindError{"expected one layout-only window without padding"};
+  const auto &input = sources.front();
+  if (source.kind != MemoryKind::Host || source.extents != input.shape ||
+      source.elementSize != input.width || source.offsetBytes != 0)
+    return BindError{"window source descriptor mismatch"};
+  auto span = viewSpanBytes(source, "window input");
+  if (auto *error = std::get_if<TransferError>(&span))
+    return BindError{error->message};
+  int64_t stride = 1;
+  for (size_t i = input.shape.size(); i-- > 0;) {
+    if (source.strides[i] != stride)
+      return BindError{"window requires dense source strides"};
+    stride *= input.shape[i]; // checked by dense() at decode
+  }
+  // validMap proves base and every addressed element lie inside this input.
+  // Keep the original allocation and capacity for the transport validator.
+  source.offsetBytes = destinations.front().base * input.width;
+  source.extents = layout->extents;
+  source.strides = layout->srcStrides;
+  auto checked =
+      validateTransferSource(*layout, source, TransferDirection::HostToDevice);
+  if (auto *error = std::get_if<TransferError>(&checked))
+    return BindError{error->message};
+  return source;
+}
+
 std::optional<std::string>
 WindowProgram::execute(const std::vector<Input> &inputs,
                        const std::vector<Output> &outputs) const {
