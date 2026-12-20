@@ -61,17 +61,15 @@ def test_rejected_artifact_preserves_original(monkeypatch):
     backend.close()
 
 
-def test_captured_plan_on_cpu(compiler):
+def test_captured_plan_on_cpu(compiler, capture_upload):
     import os
     import subprocess
 
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
     from reloc_torch import import_graph
     from reloc_torch.mlir_emit import emit_mlir
 
     args = inputs()
-    gm = torch.fx.symbolic_trace(case)
-    FakeTensorProp(gm).propagate(*args)
+    gm = capture_upload(case, args)
     candidate, = import_graph(gm, args).candidates
     ir = emit_mlir(candidate.recipe)
     assert "reloc.index_select" in ir
