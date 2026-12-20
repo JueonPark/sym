@@ -54,10 +54,12 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   }
 
   /// Mark every chain op for per-op fallback; the chain stays intact. A
-  /// chain with a typed op also records `reason` (only where none is
+  /// chain with a typed op or window also records `reason` (only where none is
   /// recorded yet, so re-marking never rewrites the first run's reason).
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
-    bool typed = llvm::any_of(chain, isTypedValueTransformOp);
+    bool typed = llvm::any_of(chain, [](Operation *op) {
+      return isTypedValueTransformOp(op) || isa<WindowOp>(op);
+    });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
       if ((typed || reason == "binding_contract") &&
@@ -114,14 +116,16 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
     // order-independent between the two segments.
     if (Operation *rootDef = chain.front()->getOperand(0).getDefiningOp())
       if (!isFoldableChainOp(rootDef) &&
-          !isa<PlanResultOp, TypedPlanResultOp, IndexedPlanResultOp>(rootDef))
+          !isa<PlanResultOp, TypedPlanResultOp, IndexedPlanResultOp,
+               WindowPlanResultOp>(rootDef))
         for (Value operand : rootDef->getOperands())
           if (operand.getDefiningOp() &&
               isFoldableChainOp(operand.getDefiningOp()))
             return markFallback(chain, "structural");
     for (Operation *user : tail->getResult(0).getUsers())
       if (!isFoldableChainOp(user) &&
-          !isa<PlanResultOp, TypedPlanResultOp, IndexedPlanResultOp>(user))
+          !isa<PlanResultOp, TypedPlanResultOp, IndexedPlanResultOp,
+               WindowPlanResultOp>(user))
         for (Value result : user->getResults())
           for (Operation *downstream : result.getUsers())
             if (isFoldableChainOp(downstream))
@@ -164,6 +168,22 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
     // chain back (all-or-nothing). A typed transfer function leaves its
     // stable reason in the builder; layout bails report "layout_bail".
     Value root = chain.front()->getOperand(0);
+    if (llvm::any_of(chain, [](Operation *op) { return isa<WindowOp>(op); })) {
+      // Prove all extents and byte counts before constructing any strides.
+      auto bounded = [](Value v) {
+        return staticElementCount(cast<sym::SymbolicTensorType>(v.getType()))
+            .has_value();
+      };
+      if (!bounded(root) || llvm::any_of(chain, [&](Operation *op) {
+            if (!bounded(op->getResult(0)))
+              return true;
+            if (auto pad = dyn_cast<PadOp>(op))
+              return !isa<sym::ConstantExprAttr>(pad.getLo()) ||
+                     !isa<sym::ConstantExprAttr>(pad.getHi());
+            return false;
+          }))
+        return markFallback(chain, "window_bounds");
+    }
     PlanBuilder builder(cast<sym::SymbolicTensorType>(root.getType()));
     for (Operation *op : chain)
       if (failed(foldChainOp(builder, op)))
@@ -171,8 +191,22 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
                                        ? StringRef("layout_bail")
                                        : StringRef(builder.bailReason));
 
+    if (builder.sourceBase && !builder.pads.empty()) {
+      // Pad order is not encoded at corners shared by two axes. Only
+      // identical fused values make such writes independent of that order.
+      if (llvm::any_of(builder.pads, [&](const PlanPad &pad) {
+            return pad.value != builder.pads.front().value;
+          }))
+        return markFallback(chain, "window_fill_order");
+    }
+
     OpBuilder rewriter(tail);
     Value materialized;
+    auto windowResult = [&](Attribute attr) -> Value {
+      return rewriter.create<WindowPlanResultOp>(
+          tail->getLoc(), tail->getResult(0).getType(), root,
+          rewriter.getI64IntegerAttr(*builder.sourceBase), attr);
+    };
     if (!builder.stages.empty()) {
       // C2: at least one value stage folded -> a typed plan. In-pass
       // verification through TypedPlanAttr::getChecked; a null plan is a
@@ -185,8 +219,11 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
         if (!typed)
           return failure();
       }
-      materialized = rewriter.create<TypedPlanResultOp>(
-          tail->getLoc(), tail->getResult(0).getType(), root, typed);
+      if (builder.sourceBase)
+        materialized = windowResult(typed);
+      else
+        materialized = rewriter.create<TypedPlanResultOp>(
+            tail->getLoc(), tail->getResult(0).getType(), root, typed);
     } else {
       // In-pass verification: finalize builds the plan through
       // PlanAttr::getChecked. A null plan means the P1a verifier rejected
@@ -200,13 +237,16 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
       // #B5: canonicalize so equivalent chains materialize identical plans
       // (skipped under canonicalize=false, the attribution mode).
       if (canonicalize) {
-        plan = canonicalizePlan(plan, tail->getLoc());
+        plan = canonicalizePlan(plan, tail->getLoc(), !builder.sourceBase);
         if (!plan)
           return failure(); // getChecked already emitted the diagnostic
       }
 
-      materialized = rewriter.create<PlanResultOp>(
-          tail->getLoc(), tail->getResult(0).getType(), root, plan);
+      if (builder.sourceBase)
+        materialized = windowResult(plan);
+      else
+        materialized = rewriter.create<PlanResultOp>(
+            tail->getLoc(), tail->getResult(0).getType(), root, plan);
     }
     tail->getResult(0).replaceAllUsesWith(materialized);
     // Erase tail-first: each predecessor's single use dies with its
