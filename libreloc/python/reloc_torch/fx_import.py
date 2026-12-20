@@ -542,6 +542,16 @@ def _extract(gm, root, members, context, parameters):
     return GraphModule(gm, graph), tuple(bindings)
 
 
+@_raw_matcher
+def _gather_rows(gm):
+    from .gather_rows import gather
+
+    for node in gm.graph.nodes:
+        candidate = gather(node)
+        if candidate is not None:
+            yield candidate
+
+
 def _indexed_recipe(root, members):
     """Only selection first, then an optional single cast and blocking H2D.
 
