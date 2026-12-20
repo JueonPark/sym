@@ -118,7 +118,8 @@ def lower(gm, backend):
     from .split_views import split_views_read
     from .chunk_views import chunk_views_read
     from .unbind_views import unbind_views_read
-    rules = (byte_rule(backend.download_policy), unbind_views_read, chunk_views_read, split_views_read, broadcast, select_plane_read, narrow_window_read, slice_read, pad, write_slice, concatenate, stack, *RULES)
+    from .tile_repeat import tile
+    rules = (byte_rule(backend.download_policy), tile, unbind_views_read, chunk_views_read, split_views_read, broadcast, select_plane_read, narrow_window_read, slice_read, pad, write_slice, concatenate, stack, *RULES)
     for tail in reversed(list(graph.nodes)):
         if tail in removed or tail.op not in ("call_method", "call_function"):
             continue
