@@ -334,7 +334,10 @@ class RelocBackend:
         extra = ()
         if self._owns_runtime and self._builtin_importer:
             from .regions import lower
+            from .row_scale import candidates
+            layout_graph, typed = self._rewrite(layout_graph, tuple(candidates(layout_graph)))
             layout_graph, extra = lower(layout_graph, self)
+            extra += tuple(typed)
         report = self.importer(layout_graph, example_inputs)
         for exclusion in report.exclusions:
             self.diagnostics.record_exclusion(exclusion.reason)
