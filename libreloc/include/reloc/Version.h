@@ -23,6 +23,9 @@ inline constexpr uint32_t kTypedWireFormatVersion = 1;
 /// Dense row-selection plans with an explicit index operand; v0/v1 unchanged.
 inline constexpr uint32_t kIndexedWireFormatVersion = 2;
 
+/// Static window regions with ordered results and embedded v0/v1 plans.
+inline constexpr uint32_t kWindowWireFormatVersion = 3;
+
 /// Human-readable library identification.
 const char *versionString();
 

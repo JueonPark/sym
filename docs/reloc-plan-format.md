@@ -343,3 +343,35 @@ then call `bind_indexed(plan, symbols, (dtype, extents, bytes))` and
 `prepare_dispatch` / `execute_dispatch`. The physical source view must agree
 with the bound shape and element width, and pass the usual storage-span proof.
 Older v0/v1 loaders reject v2 instead of interpreting selection as a layout.
+
+## Wire Format v3
+
+Static windows use the standard little-endian `RPLN` header with version
+3 and zero symbols. Two u32 counts give the number of inputs and results.
+Both are positive. Each input must be used. Each result follows in the
+order of the function's return operands.
+
+| Field | Encoding | Meaning |
+| --- | --- | --- |
+| Input | u32 | Zero-based argument number |
+| Base | i64 | Nonnegative displacement in source elements |
+| Rank | u32 | Logical result rank, 1 through 64 |
+| Shape | rank × i64 | Positive logical extents before canonicalization |
+| Length | u32 | Bytes in the following complete nested artifact |
+| Plan | length bytes | v0 layout or v1 ordered casts, including its header |
+
+The nested source describes the whole original allocation. All references
+to one input must agree on its dense shape and type. The nested layout's
+axes describe valid cells. The decoder checks the last read against the
+source, including the base, and checks dense disjoint output strides and
+the padded byte count against the logical shape. Each result owns its
+destination. Other nested versions, trailing data, unresolved parameters,
+symbols, changed storage contracts and no-copy plans are unsupported.
+The executable host subset is described in [Static window folding](reloc-windows.md).
+
+Manifest schema 4 includes the standard compiler identity, status, wire and
+schema versions and SHA-256 digests of the source and plan. It adds
+`plan_count`, `inputs` and `results`. Each descriptor has `dtype` and
+`shape`. Results also carry `input`, `base` and `typed`. Admission compares
+these fields with the decoded program. The plan digest covers result order,
+input slots, bases, shapes and every nested artifact.

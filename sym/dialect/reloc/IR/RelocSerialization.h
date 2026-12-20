@@ -19,6 +19,11 @@
 namespace mlir {
 namespace reloc {
 
+/// Wire v3 stores complete static window plans in function return order.
+FailureOr<std::vector<uint8_t>>
+encodeWindowPlans(uint32_t inputs, ArrayRef<WindowPlanResultOp> results,
+                  Location loc);
+
 /// Wire v2: physical source, runtime index descriptor, logical result and
 /// numerical policy. Existing v0/v1 encodings stay unchanged.
 FailureOr<std::vector<uint8_t>>
