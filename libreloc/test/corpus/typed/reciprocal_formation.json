@@ -81,7 +81,7 @@
       "divisibility": []
     },
     "fills": [],
-    "input_sha256": "3e54cf4b9da7fe4498fb450404995ea61d8c6183159374a6230d7c00c7f66c9c",
+    "input_sha256": "60a87ebfccbaee3240e17894fb1f30d2b6899d167cd37c31abbedd706245d79b",
     "logical_destination": {
       "dtype": "int8",
       "offset": [
@@ -153,7 +153,7 @@
     "symbols": [],
     "wire_version": 1
   },
-  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[8], f32>) -> !sym.tensor<[8], i8> {\n  %v0 = reloc.quantize %x scale(dense<0x3E99999A> : tensor<f32>) policy symmetric_rne : !sym.tensor<[8], f32> -> !sym.tensor<[8], i8>\n  return %v0 : !sym.tensor<[8], i8>\n}\n",
+  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[8], f32>) -> !sym.tensor<[8], i8> attributes {reloc.contract = #reloc.contract<inputs = [#reloc.tensor_desc<[8], f32>], outputs = [#reloc.tensor_desc<[8], i8>], guards = []>} {\n  %v0 = reloc.quantize %x scale(dense<0x3E99999A> : tensor<f32>) policy symmetric_rne : !sym.tensor<[8], f32> -> !sym.tensor<[8], i8>\n  return %v0 : !sym.tensor<[8], i8>\n}\n",
   "name": "reciprocal_formation",
   "parameters": {},
   "plan_sha256": "1759ba18957a293b4e59b885156da3b97e5d67b049a3dccff308da7ec16ce1b2",

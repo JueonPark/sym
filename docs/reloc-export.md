@@ -49,8 +49,57 @@ Exit codes:
   compiler pass/verifier error, or encoding error. Diagnostics go to stderr.
   There is no successful artifact or manifest from this invocation.
 
+## Function binding contract
+
+The Torch emitter attaches `reloc.contract` to the relocation function.
+Its ordered `#reloc.tensor_desc` lists correspond one-to-one to the function
+arguments and results. The verifier checks arity, shape and element type
+against the signature. A missing stride list denotes canonical row-major
+storage. Offsets default to zero. Both use elements as their unit.
+
+```mlir
+func.func private @example(!sym.tensor<[N, 4], f32>, !sym.tensor<[K], i64>)
+    -> (!sym.tensor<[K], i64>, !sym.tensor<[4, N], f32>) attributes {
+  reloc.contract = #reloc.contract<
+    inputs = [#reloc.tensor_desc<[N, 4], f32, strides = [K, 1], offset = 2>,
+              #reloc.tensor_desc<[K], i64>],
+    outputs = [#reloc.tensor_desc<[K], i64>, #reloc.tensor_desc<[4, N], f32>],
+    guards = [#reloc.guard<le, 4, K>, #reloc.guard<eq, N mod 2, 0>]>}
+```
+
+In this declaration, the leading extents of the two arguments bind `N` and
+`K`. The first input starts two elements into its allocation. Its row stride
+is the length of the second input. The guards require at least four elements
+per row and an even row count. Any direct input occurrence of a repeated
+symbol must give the same value. Symbols appearing only in derived expressions,
+output shapes, strides, offsets or guards are invalid. Guards are conjunctive
+integer comparisons (`eq`, `le`, `lt`). Floor division and modulo require a
+positive constant divisor.
+
+In Python, construct a `BindingContract` from `TensorSpec` and `ShapeGuard`
+values. Pass the concrete input specs and full allocation capacities in bytes
+to `bind_contract(contract, inputs, storage_bytes)`. For positive extents and
+nonnegative strides the exclusive storage bound in elements is
+`offset + 1 + sum((extent - 1) * stride)`. The binder checks signed 64-bit
+arithmetic, including the logical byte count for zero-stride reads. It
+returns concrete result layouts and required capacities for **separate,
+fresh allocations**. For writes, after ignoring singleton axes and sorting
+by increasing stride, each stride must cover the span of the previous axes.
+An unproved layout fails binding. Rebind on every change of layout or storage
+capacity.
+
+The example describes an IR signature. The existing v0/v1/v2 exporter still
+accepts only the chains below. Explicit strides, nonzero offsets or extra
+guards preserve the original chain with `reloc.fallback_reason =
+"binding_contract"` and cause export to return status 2 with no plan bytes.
+Dense recipes retain the existing wire formats. Portable artifacts written
+before the new function attribute remain readable.
+
+## Supported chains
+
 The input module must contain exactly one defined, single-block `func.func`
-with one `!sym.tensor` input and one `!sym.tensor` result. Its body must be one
+with one `!sym.tensor` source and one `!sym.tensor` result. Indexed chains take
+a second argument for the index vector as described below. The body must be one
 connected chain of `reloc.transpose`, `reloc.reshape`, and/or `reloc.pad`, plus,
 under `--typed`, `reloc.cast`, `reloc.quantize` and/or `reloc.dequantize`, and
 `func.return` must consume the final chain result. Every value has exactly its
