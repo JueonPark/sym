@@ -114,7 +114,8 @@ def lower(gm, backend):
     from .slice_window import slice_read
     from .narrow_window import narrow_window_read
     from .select_plane import select_plane_read
-    rules = (byte_rule(backend.download_policy), select_plane_read, narrow_window_read, slice_read, pad, write_slice, concatenate, stack, *RULES)
+    from .broadcast_read import broadcast
+    rules = (byte_rule(backend.download_policy), broadcast, select_plane_read, narrow_window_read, slice_read, pad, write_slice, concatenate, stack, *RULES)
     for tail in reversed(list(graph.nodes)):
         if tail in removed or tail.op not in ("call_method", "call_function"):
             continue
