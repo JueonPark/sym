@@ -579,6 +579,16 @@ def _indexed_recipe(root, members):
     return Recipe(spec, (IndexSelect(index_spec), *recipe.operations), destination, 'h2d'), ctx, guards, (index,)
 
 
+@_raw_matcher
+def _embedding_rows(gm):
+    from .embedding_rows import embedding
+
+    for node in gm.graph.nodes:
+        candidate = embedding(node)
+        if candidate is not None:
+            yield candidate
+
+
 def import_graph(gm, example_inputs=None):
     """Discover safe pure regions without changing gm; compilation is still required."""
     normalized = normalize_graph(gm, example_inputs)
