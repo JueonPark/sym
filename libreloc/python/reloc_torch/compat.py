@@ -267,6 +267,9 @@ _KNOWN_VIEW_TARGETS = frozenset({
 
 def graph_may_alias_inputs(node):
     """Conservative alias edges using pinned exceptions plus schema contracts."""
+    import operator
+    if node.target is operator.getitem and fx_kind(node) == 'slice':
+        return True
     if graph_target(node.target) in _KNOWN_VIEW_TARGETS:
         return True
     schema = getattr(node.target, "_schema", None)
@@ -536,15 +539,21 @@ def quantized_overload(node):
 
 
 def slice_terms(index, rank):
-    """Return basic slices in axis order without invoking user index methods."""
+    """Apply the one optional scalar index last so other axes keep their numbers."""
     keys = index if type(index) is tuple else (index,)
     ellipses = sum(k is Ellipsis for k in keys)
     if ellipses > 1 or len(keys) - ellipses > rank or not keys:
         raise ValueError("unsupported_indexing")
-    axis, terms = 0, []
+    axis, terms, selected = 0, [], None
     for key in keys:
         if key is Ellipsis:
             axis += rank - len(keys) + 1
+            continue
+        if type(key) is int:
+            if selected is not None:
+                raise ValueError("unsupported_indexing")
+            selected = (axis, key)
+            axis += 1
             continue
         if type(key) is not slice or any(v is not None and type(v) is not int
                                          for v in (key.start, key.stop, key.step)):
@@ -553,9 +562,41 @@ def slice_terms(index, rank):
             raise ValueError("unsupported_slice_step")
         terms.append((axis, key))
         axis += 1
+    if selected is not None:
+        terms = [(i, key) for i, key in terms if key != slice(None)]
+        terms.append(selected)
     if not terms:
         raise ValueError("unsupported_indexing")
     return tuple(terms)
+
+
+def _check_selection(tensor, key):
+    if not is_tensor(tensor):
+        raise ValueError("metadata_unavailable")
+    for axis, index in slice_terms(key, tensor.dim()):
+        if type(index) is int:
+            size = tensor.shape[axis]
+            if type(size) is not int:
+                raise ValueError("select_symbolic")
+            if not -size <= index < size:
+                raise ValueError("select_bounds")
+            if tensor.dim() == 1:
+                raise ValueError("rank_zero")
+
+
+def _select_call(source, dim, index):
+    import operator
+
+    tensor = graph_value(source)
+    if not is_tensor(tensor):
+        raise ValueError("metadata_unavailable")
+    if type(dim) is not int or type(index) is not int:
+        raise ValueError("unsupported_indexing")
+    if not -tensor.dim() <= dim < tensor.dim():
+        raise ValueError("select_bounds")
+    key = (slice(None),) * (dim % tensor.dim()) + (index,)
+    _check_selection(tensor, key)
+    return operator.getitem, (source, key), {}
 
 
 def fx_kind(node):
@@ -572,6 +613,7 @@ def fx_kind(node):
         aten._to_copy.default: 'transfer', aten.to.device: 'transfer',
         aten.to.dtype: 'transfer', aten.to.other: 'transfer',
         aten.permute.default: 'permute', aten.transpose.int: 'transpose',
+        torch.select: 'slice', aten.select.int: 'slice',
         aten.t.default: 'transpose', torch.t: 'transpose',
         aten.view.default: 'reshape', aten.reshape.default: 'reshape',
         aten._unsafe_view.default: 'reshape',
@@ -607,7 +649,7 @@ def fx_kind(node):
         return {'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
                 'half': 'transfer', 'float': 'transfer', 'bfloat16': 'transfer',
                 'permute': 'permute', 'transpose': 'transpose', 't': 'transpose', 'view': 'reshape',
-                'reshape': 'reshape', 'contiguous': 'materialize',
+                'reshape': 'reshape', 'contiguous': 'materialize', 'select': 'slice',
                 'squeeze': 'squeeze', 'unsqueeze': 'unsqueeze', 'flatten': 'flatten',
                 'index_select': 'index_select',
                 'size': 'scalar'}.get(node.target)
@@ -623,10 +665,18 @@ def fx_canonical_call(node, source_value):
     import torch
     aten = torch.ops.aten
     kind = fx_kind(node)
+    if kind == 'slice' and node.target in ('select', torch.select, aten.select.int):
+        args, kwargs = node.args, dict(node.kwargs)
+        if not args:
+            key = 'self' if 'self' in kwargs else 'input'
+            if key not in kwargs:
+                raise ValueError('metadata_unavailable')
+            args = (kwargs.pop(key),)
+        return _select_call(*args, **kwargs)
     if kind is None:
         raise ValueError('unrecognized_fx_target')
     if kind == 'slice' and node.target is not aten.slice.Tensor:
-        slice_terms(node.args[1], source_value.dim())
+        _check_selection(source_value, node.args[1])
         return node.target, node.args, dict(node.kwargs)
     if node.target in (aten.t.default, torch.t) or (node.op == 'call_method' and node.target == 't'):
         # Tensor.t() is transpose(0, 1) for rank 2 (and rank 0/1 identity,

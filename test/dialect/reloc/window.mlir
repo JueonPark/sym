@@ -26,6 +26,18 @@ func.func @slice_two_axes(%x: !sym.tensor<[11, 6], f32>) -> !sym.tensor<[5, 2], 
   return %1 : !sym.tensor<[5, 2], f32>
 }
 
+// x.select(1, 2) fixes the middle coordinate and removes only that axis.
+// CHECK-LABEL: func.func @select_plane
+// CHECK: reloc.window_plan_result %{{.*}} base 12
+// CHECK-SAME: src = tensor<[5, 4, 6], f32>, dst = tensor<[5, 6], f32>
+// CHECK-SAME: extent = 5, src_stride = 24, dst_stride = 6
+// CHECK-SAME: extent = 6, src_stride = 1, dst_stride = 1
+func.func @select_plane(%x: !sym.tensor<[5, 4, 6], f32>) -> !sym.tensor<[5, 6], f32> {
+  %0 = reloc.window %x axis 1 start 2 count 1 step 1 : !sym.tensor<[5, 4, 6], f32> -> !sym.tensor<[5, 1, 6], f32>
+  %1 = reloc.reshape %0 to [5, 6] : !sym.tensor<[5, 1, 6], f32> -> !sym.tensor<[5, 6], f32>
+  return %1 : !sym.tensor<[5, 6], f32>
+}
+
 // CHECK-LABEL: func.func @nested
 // CHECK: reloc.window_plan_result %{{.*}} base 3
 // CHECK-SAME: extent = 2, src_stride = 6, dst_stride = 1

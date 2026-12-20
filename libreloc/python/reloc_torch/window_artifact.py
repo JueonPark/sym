@@ -68,7 +68,7 @@ def _axes(shape, strides):
 def admit_transfer(recipe, mlir, plan, manifest):
     """Recheck the requested logical map independently of the compiler's fold."""
     from .artifact import CompiledRecipe
-    from .recipe import Transpose, Window
+    from .recipe import Reshape, Transpose, Window
     from .symbolic import expression, operation_shape
 
     if recipe.direction != "h2d":
@@ -78,11 +78,23 @@ def admit_transfer(recipe, mlir, plan, manifest):
     shape = src.shape
     strides = tuple(expression(s).evaluate({}) for s in src.strides)
     base = 0
-    for op in recipe.operations:
+    for position, op in enumerate(recipe.operations):
         if isinstance(op, Window):
             shape = operation_shape(shape, op)
             base += op.start * strides[op.axis]
             strides = tuple(s * op.step if i == op.axis else s for i, s in enumerate(strides))
+        elif isinstance(op, Reshape):
+            # Only the singleton just selected may disappear. Other reshapes
+            # require a separate proof of the source stride map.
+            previous = recipe.operations[position - 1] if position else None
+            if not isinstance(previous, Window) or previous.count != 1:
+                raise RuntimeError("expected a singleton window before rank reduction")
+            axis = previous.axis
+            reduced = operation_shape(shape, op)
+            if reduced != shape[:axis] + shape[axis + 1:]:
+                raise RuntimeError("window rank reduction changed an unselected dimension")
+            shape = reduced
+            strides = strides[:axis] + strides[axis + 1:]
         elif isinstance(op, Transpose):
             shape = operation_shape(shape, op)
             strides = tuple(strides[i] for i in op.perm)

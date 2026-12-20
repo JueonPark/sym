@@ -130,6 +130,7 @@ def normalize_graph(gm, example_inputs=None):
                 # unsupported call look like an unknown target.
                 reason = str(error)
                 node.meta['reloc_reason'] = reason if reason in {
+                    'select_bounds', 'select_symbolic', 'rank_zero',
                     'unrecognized_fx_target', 'metadata_unavailable', 'unsupported_padding',
                     'unsupported_view_dimension', 'unsupported_indexing', 'unsupported_slice_step',
                 } else 'normalization_failed'
@@ -252,6 +253,12 @@ def _windows(node, shape):
         axis = _view_dim(opts.get("dim", 0), len(shape))
         terms = ((axis, slice(opts.get("start"), opts.get("end"), opts.get("step", 1))),)
     for axis, key in terms:
+        if type(key) is int:
+            size = expression(shape[axis])
+            _require(isinstance(size, Const), "select_symbolic")
+            _require(-size.value <= key < size.value, "select_bounds")
+            yield Window(axis, key % size.value, 1, 1), True
+            continue
         _require(all(v is None or type(v) is int for v in (key.start, key.stop, key.step)),
                  "symbolic_window")
         _require(key.step is None or 0 < key.step < 2**63, "unsupported_slice_step")
@@ -260,7 +267,7 @@ def _windows(node, shape):
         start, stop, step = key.indices(extent.value)
         count = len(range(start, stop, step))
         _require(count > 0, "empty_window")
-        yield Window(axis, start, count, step)
+        yield Window(axis, start, count, step), False
 
 
 def _cast(before, after):
@@ -360,12 +367,16 @@ def _recipe(root, members):
         _require(not value.requires_grad or not torch.is_grad_enabled(), 'requires_grad')
         kind = compat.fx_kind(node)
         if kind == 'slice':
-            for op in _windows(node, shape):
+            for op, drop_axis in _windows(node, shape):
                 operations.append(op)
                 shape = operation_shape(shape, op)
                 offset = add(offset, mul(op.start, strides[op.axis]))
                 strides = tuple(mul(s, op.step) if i == op.axis else s
                                 for i, s in enumerate(strides))
+                if drop_axis:
+                    shape = shape[:op.axis] + shape[op.axis + 1:]
+                    strides = strides[:op.axis] + strides[op.axis + 1:]
+                    operations.append(Reshape(shape))
             continue
         opts = _options(node)
         def scalar(n):
