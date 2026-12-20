@@ -21,6 +21,30 @@ def Reloc_TensorDescAttr : Reloc_Attr<"TensorDesc", "tensor_desc"> {
   let genVerifyDecl = 1;
 }
 
+def Reloc_GuardAttr : Reloc_Attr<"Guard", "guard"> {
+  let summary = "A required eq, le or lt comparison of symbolic integers";
+  let parameters = (ins StringRefParameter<>:$predicate,
+                         "::mlir::Attribute":$lhs, "::mlir::Attribute":$rhs);
+  let hasCustomAssemblyFormat = 1;
+  let genVerifyDecl = 1;
+}
+
+// Each descriptor corresponds to a function argument or result in order.
+// Bare input dimensions bind symbols. Every other occurrence is a check.
+def Reloc_ContractAttr : Reloc_Attr<"Contract", "contract"> {
+  let summary = "Physical layouts and binding constraints on a relocation function";
+  let parameters = (ins "::mlir::ArrayAttr":$inputs,
+                         "::mlir::ArrayAttr":$outputs,
+                         "::mlir::ArrayAttr":$guards);
+  let assemblyFormat = [{
+    `<` `inputs` `=` $inputs `,` `outputs` `=` $outputs `,` `guards` `=` $guards `>`
+  }];
+  let genVerifyDecl = 1;
+  let extraClassDeclaration = [{
+    bool hasImplicitLayoutsAndNoGuards() const;
+  }];
+}
+
 // 2. Axis mapping entry: named axis with extent and src/dst strides.
 def Reloc_AxisInfoAttr : Reloc_Attr<"AxisInfo", "axis_info"> {
   let summary = "Named plan axis with extent and src/dst strides";

@@ -415,6 +415,12 @@ int main(int argc, char **argv) {
     return unsupported("invalid_function_count",
                        "expected exactly one function");
   func::FuncOp function = functions.front();
+  if (auto contract =
+          function->getAttrOfType<reloc::ContractAttr>("reloc.contract");
+      contract && !contract.hasImplicitLayoutsAndNoGuards())
+    return unsupported(
+        "binding_contract",
+        "wire v0-v2 require implicit dense layouts and no additional guards");
   if (function.isExternal() || !llvm::hasSingleElement(function.getBody()) ||
       (function.getNumArguments() != 1 && function.getNumArguments() != 2) ||
       function.getNumResults() != 1)

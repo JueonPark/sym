@@ -28,6 +28,7 @@ add_custom_target(RelocIRIncGen DEPENDS
 # Dialect Library
 add_mlir_dialect_library(MLIRRelocDialect
   RelocAttributes.cpp
+  RelocContract.cpp
   RelocDialect.cpp
   RelocOps.cpp
   RelocSerialization.cpp
@@ -41,6 +42,7 @@ add_mlir_dialect_library(MLIRRelocDialect
 
   LINK_LIBS PUBLIC
   MLIRIR
+  MLIRFunctionInterfaces
   MLIRSupport
   MLIRSymDialect
 )

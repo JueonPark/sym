@@ -60,7 +60,8 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
     bool typed = llvm::any_of(chain, isTypedValueTransformOp);
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
-      if (typed && !op->hasAttr(kFallbackReasonAttrName))
+      if ((typed || reason == "binding_contract") &&
+          !op->hasAttr(kFallbackReasonAttrName))
         op->setAttr(kFallbackReasonAttrName,
                     StringAttr::get(&getContext(), reason));
     }
@@ -76,6 +77,15 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
       def = def->getOperand(0).getDefiningOp();
     }
     std::reverse(chain.begin(), chain.end());
+
+    // The current plan builder assumes canonical storage. Never lose an
+    // explicit contract by folding a strided operand as a dense tensor.
+    for (Operation *parent = tail->getParentOp(); parent;
+         parent = parent->getParentOp()) {
+      auto contract = parent->getAttrOfType<ContractAttr>("reloc.contract");
+      if (contract && !contract.hasImplicitLayoutsAndNoGuards())
+        return markFallback(chain, "binding_contract");
+    }
 
     // Already marked (previous bail or manual opt-out): re-mark the whole
     // chain rather than leaving it alone. A prior pass (or a hand-authored
