@@ -59,3 +59,25 @@ def test_rejected_artifact_preserves_original(monkeypatch):
     assert stats["exclusions"].get("rejected_artifact")
     assert stats["runtime_executions"] == stats["replaced_regions"] == 0
     backend.close()
+
+
+def test_captured_plan_on_cpu(compiler):
+    import os
+    import subprocess
+
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+    from reloc_torch import import_graph
+    from reloc_torch.mlir_emit import emit_mlir
+
+    args = inputs()
+    gm = torch.fx.symbolic_trace(case)
+    FakeTensorProp(gm).propagate(*args)
+    candidate, = import_graph(gm, args).candidates
+    ir = emit_mlir(candidate.recipe)
+    assert "reloc.index_select" in ir
+    result = subprocess.run([os.environ["SYM_OPT"], "--reloc-fold"],
+                            input=ir, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("reloc.indexed_plan_result") == 1
+    assert "reloc.fallback" not in result.stdout
+    assert compiler.compile(candidate.recipe).wire_version == 2
