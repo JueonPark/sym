@@ -17,6 +17,7 @@ COUNTERS = (
     "symbol_binds",
     "cache_hits",
     "runtime_executions",
+    "region_bytes",
     "typed_executions",
     "typed_payload_bytes",
     "weight_preparations",
@@ -62,6 +63,12 @@ class Diagnostics:
     def record_redispatch(self, reason):
         with self._lock:
             self.redispatches[str(reason)] += 1
+
+    def record_region(self, implementation, transferred):
+        with self._lock:
+            self._counters["runtime_executions"] += 1
+            self._counters["region_bytes"] += transferred
+            self.dispatches[implementation] += 1
 
     def record_dispatch(self, report):
         """Aggregate an R3 typed dispatch report: the implementation that ran

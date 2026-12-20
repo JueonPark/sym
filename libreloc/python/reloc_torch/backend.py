@@ -160,6 +160,7 @@ class RelocBackend:
         self._compiler = compiler
         self._runtime = runtime
         self._importer = importer
+        self._builtin_importer = importer is None
         self._registry = registry
         self.diagnostics = Diagnostics()
         self._cache = ArtifactCache(cache_capacity)
@@ -167,6 +168,7 @@ class RelocBackend:
         self._gpu_regions = []
         self._lock = threading.RLock()
         self._replaced = 0
+        self._plans = []
         self._closed = False
 
     @property
@@ -217,6 +219,7 @@ class RelocBackend:
         result = self.diagnostics.snapshot()
         with self._lock:
             result["replaced_regions"] = self._replaced
+            result["plans"] = list(self._plans)
             result["live_handles"] = len(self._live)
             runtime = self._runtime
             regions = tuple(self._gpu_regions)
@@ -328,10 +331,15 @@ class RelocBackend:
             layout_graph, decisions = lower_consumer_layout(gm, example_inputs, policy=self._consumer_layout)
             with self._lock:
                 self._consumer_decisions.extend(decisions)
+        extra = ()
+        if self._owns_runtime and self._builtin_importer:
+            from .regions import lower
+            layout_graph, extra = lower(layout_graph, self)
         report = self.importer(layout_graph, example_inputs)
         for exclusion in report.exclusions:
             self.diagnostics.record_exclusion(exclusion.reason)
         rewritten, registrations = self._rewrite(layout_graph, report.candidates)
+        registrations += extra
         if self._compute_backend == "inductor":
             try:
                 # Inductor/AOT may mutate their input graph. Keep both our
