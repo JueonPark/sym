@@ -111,7 +111,8 @@ def lower(gm, backend):
     from .batch_cat import concatenate
     from .fresh_copy import write_slice
     from .dynamic_pad import pad
-    rules = (byte_rule(backend.download_policy), pad, write_slice, concatenate, stack, *RULES)
+    from .slice_window import slice_read
+    rules = (byte_rule(backend.download_policy), slice_read, pad, write_slice, concatenate, stack, *RULES)
     for tail in reversed(list(graph.nodes)):
         if tail in removed or tail.op not in ("call_method", "call_function"):
             continue
