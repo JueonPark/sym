@@ -402,6 +402,7 @@ class RelocBackend:
                 extent_guards=candidate.extent_guards,
                 closed_event=self._execution_closed,
                 indexed=candidate.index is not None,
+                lookup=candidate.lookup,
             )
             with self._lock:
                 self._require_open()
@@ -412,6 +413,7 @@ class RelocBackend:
                     graph, root, tail, compiled, registration.handle, device,
                     [nodes[name] for name in candidate.parameters],
                     nodes[candidate.index] if candidate.index is not None else None,
+                    candidate.lookup,
                 )
             tail.replace_all_uses_with(op_node)
             for member in reversed(members):
@@ -449,7 +451,7 @@ def _region_reason(nodes, candidate):
     return None
 
 
-def _insert_transfer(graph, root, tail, compiled, handle, device, parameters=(), index=None):
+def _insert_transfer(graph, root, tail, compiled, handle, device, parameters=(), index=None, lookup=None):
     import torch
     from .ops import OP, TYPED_OP, INDEX_SELECT_OP
 
@@ -483,6 +485,8 @@ def _insert_transfer(graph, root, tail, compiled, handle, device, parameters=(),
     destination = compiled.logical_destination
     out_shape = [emit(dim) for dim in destination.shape]
     out_strides = [emit(dim) for dim in destination.strides]
+    if lookup is not None:
+        out_shape, out_strides = list(lookup.shape), list(lookup.strides)
     if index is not None:
         node = graph.call_function(
             INDEX_SELECT_OP,

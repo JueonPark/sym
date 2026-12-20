@@ -19,6 +19,8 @@ COUNTERS = (
     "runtime_executions",
     "typed_executions",
     "typed_payload_bytes",
+    "index_prepare_ns",
+    "index_bytes",
     "weight_preparations",
     "weight_invalidations",
 )
