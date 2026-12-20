@@ -107,7 +107,8 @@ def lower(gm, backend):
     removed = set()
     from .byte_placement import byte_rule
     from .batch_stack import stack
-    rules = (byte_rule(backend.download_policy), stack, *RULES)
+    from .batch_cat import concatenate
+    rules = (byte_rule(backend.download_policy), concatenate, stack, *RULES)
     for tail in reversed(list(graph.nodes)):
         if tail in removed or tail.op not in ("call_method", "call_function"):
             continue
