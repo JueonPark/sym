@@ -26,6 +26,39 @@ func.func @slice_two_axes(%x: !sym.tensor<[11, 6], f32>) -> !sym.tensor<[5, 2], 
   return %1 : !sym.tensor<[5, 2], f32>
 }
 
+// x.select(1, 2) fixes the middle coordinate and removes only that axis.
+// CHECK-LABEL: func.func @select_plane
+// CHECK: reloc.window_plan_result %{{.*}} base 12
+// CHECK-SAME: src = tensor<[5, 4, 6], f32>, dst = tensor<[5, 6], f32>
+// CHECK-SAME: extent = 5, src_stride = 24, dst_stride = 6
+// CHECK-SAME: extent = 6, src_stride = 1, dst_stride = 1
+func.func @select_plane(%x: !sym.tensor<[5, 4, 6], f32>) -> !sym.tensor<[5, 6], f32> {
+  %0 = reloc.window %x axis 1 start 2 count 1 step 1 : !sym.tensor<[5, 4, 6], f32> -> !sym.tensor<[5, 1, 6], f32>
+  %1 = reloc.reshape %0 to [5, 6] : !sym.tensor<[5, 1, 6], f32> -> !sym.tensor<[5, 6], f32>
+  return %1 : !sym.tensor<[5, 6], f32>
+}
+
+// The selected row has one coordinate, so its stride 5 is never used.
+// CHECK-LABEL: func.func @select_odd
+// CHECK: reloc.window_plan_result %{{.*}} base 5
+// CHECK-SAME: extent = 3, src_stride = 2, dst_stride = 1
+func.func @select_odd(%x: !sym.tensor<[2, 5], f32>) -> !sym.tensor<[3], f32> {
+  %0 = reloc.window %x axis 1 start 0 count 3 step 2 : !sym.tensor<[2, 5], f32> -> !sym.tensor<[2, 3], f32>
+  %1 = reloc.window %0 axis 0 start 1 count 1 step 1 : !sym.tensor<[2, 3], f32> -> !sym.tensor<[1, 3], f32>
+  %2 = reloc.reshape %1 to [3] : !sym.tensor<[1, 3], f32> -> !sym.tensor<[3], f32>
+  return %2 : !sym.tensor<[3], f32>
+}
+
+// Two rows actually cross the gap. A flat stride of 2 would skip element 5.
+// CHECK-LABEL: func.func @cannot_flatten_odd
+// CHECK: reloc.window
+// CHECK: reloc.reshape
+func.func @cannot_flatten_odd(%x: !sym.tensor<[2, 5], f32>) -> !sym.tensor<[6], f32> {
+  %0 = reloc.window %x axis 1 start 0 count 3 step 2 : !sym.tensor<[2, 5], f32> -> !sym.tensor<[2, 3], f32>
+  %1 = reloc.reshape %0 to [6] : !sym.tensor<[2, 3], f32> -> !sym.tensor<[6], f32>
+  return %1 : !sym.tensor<[6], f32>
+}
+
 // CHECK-LABEL: func.func @nested
 // CHECK: reloc.window_plan_result %{{.*}} base 3
 // CHECK-SAME: extent = 2, src_stride = 6, dst_stride = 1
