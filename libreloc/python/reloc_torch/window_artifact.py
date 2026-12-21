@@ -50,3 +50,49 @@ def admit_windows(mlir, plan, manifest):
             _canonical(manifest["results"]) != _canonical(program.results)):
         raise RuntimeError("window manifest does not match decoded program")
     return WindowArtifact(plan, _canonical(manifest), program)
+
+
+def _axes(shape, strides):
+    """Compare static maps across rank-changing coalescing and singleton axes."""
+    axes = []
+    for extent, stride in zip(reversed(shape), reversed(strides), strict=True):
+        if extent == 1:
+            continue
+        if axes and stride == axes[-1][0] * axes[-1][1]:
+            axes[-1] = (axes[-1][0] * extent, axes[-1][1])
+        else:
+            axes.append((extent, stride))
+    return axes
+
+
+def admit_transfer(recipe, mlir, plan, manifest):
+    """Recheck the requested logical map independently of the compiler's fold."""
+    from .artifact import CompiledRecipe
+    from .recipe import Transpose, Window
+    from .symbolic import expression, operation_shape
+
+    if recipe.direction != "h2d":
+        raise RuntimeError("window transfer requires a host source")
+    artifact = admit_windows(mlir, plan, manifest)
+    src, dst = recipe.source, recipe.destination
+    shape = src.shape
+    strides = tuple(expression(s).evaluate({}) for s in src.strides)
+    base = 0
+    for op in recipe.operations:
+        if isinstance(op, Window):
+            shape = operation_shape(shape, op)
+            base += op.start * strides[op.axis]
+            strides = tuple(s * op.step if i == op.axis else s for i, s in enumerate(strides))
+        elif isinstance(op, Transpose):
+            shape = operation_shape(shape, op)
+            strides = tuple(strides[i] for i in op.perm)
+        else:
+            raise RuntimeError("expected a layout-only window transfer")
+    result = [expression(d).evaluate({}) for d in shape]
+    source = [expression(d).evaluate({}) for d in src.shape]
+    if (result != [expression(d).evaluate({}) for d in dst.shape] or
+            manifest["inputs"] != [dict(shape=source, dtype=src.dtype)] or
+            manifest["results"] != [dict(shape=result, dtype=dst.dtype, input=0, base=base, typed=False)] or
+            _axes(result, strides) != _axes(*artifact._program.transfer_axes)):
+        raise RuntimeError("compiled window map disagrees with the recipe")
+    return CompiledRecipe(recipe, plan, _validate_base(manifest, (4, 3)), 3, (), (), (), src, dst, manifest)

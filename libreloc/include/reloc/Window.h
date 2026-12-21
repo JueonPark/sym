@@ -3,6 +3,7 @@
 #define RELOC_WINDOW_H
 
 #include "reloc/Decode.h"
+#include "reloc/Transfer.h"
 #include "reloc/TypedExecute.h"
 
 namespace reloc {
@@ -27,6 +28,11 @@ public:
   load(const uint8_t *data, size_t size);
   const std::vector<WindowTensor> &inputs() const { return sources; }
   const std::vector<WindowResult> &results() const { return destinations; }
+
+  /// A blocking transfer consumes a single untyped, unpadded result.
+  /// Always pair its layout with the displaced view returned by bindSource.
+  const BoundPlan *transferLayout() const;
+  std::variant<BufferView, BindError> bindSource(BufferView source) const;
 
   struct Input {
     const void *data;
