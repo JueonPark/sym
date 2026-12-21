@@ -79,6 +79,37 @@ def Reloc_WindowPlanResultOp : Reloc_Op<"window_plan_result", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_CopyRegionsOp : Reloc_Op<"copy_regions", [Pure]> {
+  let summary = "Update disjoint rectangles of the first tensor in source order";
+  let description = [{
+    The first operand supplies all untouched cells. Each following input
+    supplies one dense rectangle across its leading planes, starting at
+    (plane, row, column) in the flattened destination. This SSA operation
+    models the value after the writes. Reusing the initial storage requires
+    the caller to prove freshness and no intervening observers.
+  }];
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, DenseI64ArrayAttr:$origins);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `origins` $origins attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult getByteOffsets(::llvm::SmallVectorImpl<int64_t> &offsets);
+  }];
+}
+
+def Reloc_CopyPlanOp : Reloc_Op<"copy_plan", [Pure]> {
+  let summary = "Verified rectangular copies into a dense initial tensor";
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, DenseI64ArrayAttr:$origins,
+                       DenseI64ArrayAttr:$offsets);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `origins` $origins `offsets` $offsets attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
 def Reloc_ConcatOp : Reloc_Op<"concat", [Pure]> {
   let summary = "Concatenate ordered dense tensors along a normalized axis";
   let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, I64Attr:$axis);

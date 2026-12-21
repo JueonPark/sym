@@ -20,7 +20,7 @@ from . import compat
 from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
-from .recipe import ConcatRecipe, PlacementRecipe, Recipe, TensorSpec
+from .recipe import ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, TensorSpec
 from .resources import AUTO, _transfer_configuration
 from .runtime import ExecutionEntry, TransportAdapter
 from .symbolic import Add, Const, FloorDiv, Mod, Mul, Symbol, dense_strides, expression
@@ -411,7 +411,8 @@ class RelocBackend:
                 continue
             if isinstance(candidate.recipe, PlacementRecipe) and (
                     type(self.runtime) is not TransportAdapter or not self.runtime.available):
-                kind = "concat" if isinstance(candidate.recipe, ConcatRecipe) else "stack"
+                kind = ("copy" if isinstance(candidate.recipe, CopyRecipe) else
+                        "concat" if isinstance(candidate.recipe, ConcatRecipe) else "stack")
                 self.diagnostics.record_exclusion(kind + "_runtime")
                 continue
             # Cheap structural checks first, on the untouched graph; compile
@@ -493,6 +494,8 @@ def _region_reason(nodes, candidate):
     members = [nodes.get(name) for name in candidate.members]
     if root is None or any(member is None for member in members):
         return "graph_mismatch"
+    if isinstance(candidate.recipe, CopyRecipe) and members[-1].users:
+        return "escaping_copy"
     member_set = set(members)
     if any(user not in member_set for member in members[:-1] for user in member.users):
         return "escaping_intermediate"
@@ -501,7 +504,12 @@ def _region_reason(nodes, candidate):
 
 def _insert_transfer(graph, root, tail, compiled, handle, device, parameters=(), index=None):
     import torch
-    from .ops import OP, TYPED_OP, INDEX_SELECT_OP, STACK_OP, CONCAT_OP
+    from .ops import OP, TYPED_OP, INDEX_SELECT_OP, STACK_OP, CONCAT_OP, COPY_OP
+
+    if isinstance(compiled.recipe, CopyRecipe):
+        # Keep the factory and every post-write use of its tensor. Only the
+        # dead copy_ results and their private views may be erased.
+        return graph.call_function(COPY_OP, (root, list(parameters), handle))
 
     if isinstance(compiled.recipe, PlacementRecipe):
         shape = [d.value for d in compiled.recipe.destination.shape]

@@ -11,6 +11,7 @@ IndexSelect recipes use wire v2, with the physical source and a separate
 index operand descriptor. Index values are supplied at binding, never cached.
 Stack and concat recipes reuse ordered wire-v3 windows. Schema 5 describes
 leading stack offsets and schema 6 describes per-row concat prefixes.
+Schema 7 records byte offsets for writes into an initial destination.
 """
 from dataclasses import dataclass, field
 from .symbolic import DimensionSource, Expr, contract_sources
@@ -227,6 +228,12 @@ class StackRecipe(PlacementRecipe):
 class ConcatRecipe(PlacementRecipe):
     """A static concatenation along one normalized axis."""
     axis: int
+
+
+@dataclass(frozen=True)
+class CopyRecipe(PlacementRecipe):
+    """Slot zero is the initial destination. Remaining slots are CPU reads."""
+    origins: tuple[tuple[int, int, int], ...]
 
 
 @dataclass(frozen=True)

@@ -647,18 +647,18 @@ PYBIND11_MODULE(_pyreloc, m) {
         "byte offset and diagnostic on invalid input.");
 
   py::register_exception<BindException>(m, "BindError");
-  py::class_<reloc::ConcatLayout>(m, "ConcatLayout")
-      .def_property_readonly("rows", &reloc::ConcatLayout::rows)
-      .def_property_readonly("pitch", &reloc::ConcatLayout::pitch)
-      .def_property_readonly("offsets", &reloc::ConcatLayout::offsets)
-      .def("execute", [](const reloc::ConcatLayout &layout,
+  py::class_<reloc::PlacementLayout>(m, "PlacementLayout")
+      .def_property_readonly("rows", &reloc::PlacementLayout::rows)
+      .def_property_readonly("pitch", &reloc::PlacementLayout::pitch)
+      .def_property_readonly("offsets", &reloc::PlacementLayout::offsets)
+      .def("execute", [](const reloc::PlacementLayout &layout,
                          const std::vector<reloc::BufferView> &inputs,
                          const reloc::BufferView &output, uintptr_t stream,
                          py::tuple owners) {
         if (owners.size() != inputs.size() + 1 ||
             std::any_of(owners.begin(), owners.end(),
                         [](py::handle obj) { return obj.is_none(); }))
-          throw py::value_error("expected one owner per concat buffer");
+          throw py::value_error("expected one owner per placement buffer");
         auto token = std::make_shared<py::tuple>(owners);
         std::optional<std::string> error;
         {
@@ -669,7 +669,16 @@ PYBIND11_MODULE(_pyreloc, m) {
         if (error)
           throw BindException(*error);
       });
+  m.attr("ConcatLayout") = m.attr("PlacementLayout");
   py::class_<reloc::WindowProgram>(m, "WindowProgram")
+      .def("bind_copies",
+           [](const reloc::WindowProgram &program,
+              const std::vector<int64_t> &offsets) {
+             auto bound = program.bindCopies(offsets);
+             if (auto *error = std::get_if<reloc::BindError>(&bound))
+               throw BindException(error->message);
+             return std::get<reloc::PlacementLayout>(std::move(bound));
+           })
       .def("bind_concat",
            [](const reloc::WindowProgram &program, int64_t axis,
               const std::vector<int64_t> &offsets) {

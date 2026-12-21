@@ -212,6 +212,39 @@ def execute_transfer(request, *, n_buffers=4, n_streams=2, gather_threads=1,
         request._execution_lock.release()
 
 
+def execute_copies(entry, dst, sources):
+    """Check the entire group before touching the original destination."""
+    import torch
+    from .runtime import _fallback, suspend_interception
+
+    if entry.closed:
+        raise RuntimeError("execution entry is closed")
+    artifact = entry.compiled
+    slots = artifact.recipe.slots
+    if artifact.copies is None or len(sources) + 1 != len(slots):
+        raise RuntimeError("copy signature mismatch")
+    with suspend_interception():
+        for i, (tensor, slot) in enumerate(zip((dst, *sources), slots, strict=True)):
+            reason = source_reason(tensor)
+            if (reason or tensor.device.type != ("cpu" if i else "cuda") or
+                    compat.dtype_name(tensor.dtype) != slot.source.dtype or
+                    tuple(tensor.shape) != tuple(d.value for d in slot.source.shape) or
+                    tensor.is_neg() or tensor.is_conj()):
+                _fallback(entry, dst, (), reason or "copy_descriptor", parameters=sources)
+                return
+        entry.runtime._require_open()
+        views = [_storage_view(t, "host", -1) for t in sources]
+        output = _storage_view(dst, "cuda", dst.device.index)
+        entry.diagnostics.increment("runtime_executions")
+        artifact.copies.execute(views, output, compat.cuda_stream_handle(dst.device),
+                                (*sources, dst))
+        # Raw DMA bypasses Torch. Match one version bump per original
+        # copy_ on ordinary tensors. The fallback performs its own bumps.
+        for _ in sources:
+            torch.autograd.graph.increment_version(dst)
+        entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
+
+
 def execute_placement(entry, sources, out_shape, device):
     """Validate every slot before submitting the first blocking H2D."""
     import torch

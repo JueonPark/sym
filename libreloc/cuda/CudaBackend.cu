@@ -274,9 +274,9 @@ bool cudaPointerDevice(const void *pointer, int &device, std::string &error) {
 }
 
 std::optional<std::string>
-ConcatLayout::executeCuda(const std::vector<BufferView> &inputs,
-                          const BufferView &output, void *stream,
-                          std::shared_ptr<void> owners) const {
+PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
+                             const BufferView &output, void *stream,
+                             std::shared_ptr<void> owners) const {
   DeviceScope scope(output.device);
   if (scope.status != cudaSuccess)
     return cudaGetErrorString(scope.status);
@@ -285,7 +285,7 @@ ConcatLayout::executeCuda(const std::vector<BufferView> &inputs,
   if (!cudaPointerDevice(reinterpret_cast<void *>(output.base), ordinal, error))
     return error;
   if (ordinal != output.device || !owners)
-    return "concat requires the destination device and strong owners";
+    return "placement requires the destination device and strong owners";
 
   // Allocate retirement state before the first submission. Never release
   // host storage when the runtime cannot establish stream completion.
@@ -296,18 +296,24 @@ ConcatLayout::executeCuda(const std::vector<BufferView> &inputs,
   retained->token = std::move(owners);
   cudaError_t status = cudaSuccess;
   for (size_t i = 0; i < inputs.size(); ++i) {
-    size_t width = sources[i].bytes / rowCount;
-    status = cudaMemcpy2DAsync(
-        reinterpret_cast<void *>(output.base + prefixes[i]), rowPitch,
-        reinterpret_cast<const void *>(inputs[i].base), width, width, rowCount,
-        cudaMemcpyHostToDevice, asStream(stream));
+    auto [planes, rows, width] = regions[i];
+    for (int64_t plane = 0; plane < planes; ++plane) {
+      status = cudaMemcpy2DAsync(
+          reinterpret_cast<void *>(output.base + prefixes[i] +
+                                   plane * rowCount * rowPitch),
+          rowPitch,
+          reinterpret_cast<const void *>(inputs[i].base + plane * rows * width),
+          width, width, rows, cudaMemcpyHostToDevice, asStream(stream));
+      if (status != cudaSuccess)
+        break;
+    }
     if (status != cudaSuccess)
       break;
   }
   auto completion = cudaStreamSynchronize(asStream(stream));
   if (completion != cudaSuccess) {
     detail::quarantine(std::move(retained));
-    return std::string("concat completion unknown: ") +
+    return std::string("placement completion unknown: ") +
            cudaGetErrorString(completion);
   }
   if (status != cudaSuccess)
