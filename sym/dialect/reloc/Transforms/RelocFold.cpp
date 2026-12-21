@@ -38,10 +38,13 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   using RelocFoldPassBase::RelocFoldPassBase;
 
   void runOnOperation() override {
-    SmallVector<ConcatOp> concats;
-    getOperation().walk([&](ConcatOp op) { concats.push_back(op); });
-    for (ConcatOp op : concats)
-      if (failed(processConcat(op)))
+    SmallVector<Operation *> placements;
+    getOperation().walk([&](Operation *op) {
+      if (isa<ConcatOp, CopyRegionsOp>(op))
+        placements.push_back(op);
+    });
+    for (Operation *op : placements)
+      if (failed(processPlacement(op)))
         return signalPassFailure();
 
     // A stack owns its pad chains. Prove the whole placement before
@@ -73,7 +76,7 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
     bool typed = llvm::any_of(chain, [](Operation *op) {
       return isTypedValueTransformOp(op) ||
-             isa<WindowOp, StackOp, ConcatOp>(op);
+             isa<WindowOp, StackOp, ConcatOp, CopyRegionsOp>(op);
     });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
@@ -85,38 +88,47 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
     return success();
   }
 
-  LogicalResult processConcat(ConcatOp concat) {
+  LogicalResult processPlacement(Operation *op) {
     // This path requires one independent dense input per interval. Leave
     // producers with more general address maps to their own folding rules.
-    if (concat->hasAttr(kFallbackAttrName) ||
-        llvm::any_of(concat.getInputs(),
+    auto concat = dyn_cast<ConcatOp>(op);
+    if (op->hasAttr(kFallbackAttrName) ||
+        llvm::any_of(op->getOperands(),
                      [](Value v) { return !isa<BlockArgument>(v); }))
-      return markFallback({concat}, "concat_input");
-    for (auto *parent = concat->getParentOp(); parent;
+      return markFallback({op}, concat ? "concat_input" : "copy_input");
+    for (auto *parent = op->getParentOp(); parent;
          parent = parent->getParentOp()) {
       auto contract = parent->getAttrOfType<ContractAttr>("reloc.contract");
       if (contract && !contract.hasImplicitLayoutsAndNoGuards())
-        return markFallback({concat}, "binding_contract");
+        return markFallback({op}, "binding_contract");
     }
     SmallVector<int64_t> offsets;
-    if (failed(concat.getRowOffsets(offsets)))
+    if (failed(concat ? concat.getRowOffsets(offsets)
+                      : cast<CopyRegionsOp>(op).getByteOffsets(offsets)))
       return failure();
-    OpBuilder builder(concat);
+    OpBuilder builder(op);
     SmallVector<Value> segments;
-    for (Value input : concat.getInputs()) {
+    for (Value input : op->getOperands()) {
       PlanBuilder identity(cast<sym::SymbolicTensorType>(input.getType()));
-      PlanAttr plan = identity.finalize(concat.getLoc());
+      PlanAttr plan = identity.finalize(op->getLoc());
       if (!plan)
         return failure();
       segments.push_back(builder.create<WindowPlanResultOp>(
-          concat.getLoc(), input.getType(), input, builder.getI64IntegerAttr(0),
+          op->getLoc(), input.getType(), input, builder.getI64IntegerAttr(0),
           plan));
     }
-    auto result = builder.create<ConcatPlanOp>(
-        concat.getLoc(), concat.getResult().getType(), segments,
-        concat.getAxisAttr(), builder.getDenseI64ArrayAttr(offsets));
-    concat.getResult().replaceAllUsesWith(result.getResult());
-    concat.erase();
+    auto bytes = builder.getDenseI64ArrayAttr(offsets);
+    auto type = op->getResult(0).getType();
+    Value result;
+    if (concat)
+      result = builder.create<ConcatPlanOp>(op->getLoc(), type, segments,
+                                            concat.getAxisAttr(), bytes);
+    else
+      result = builder.create<CopyPlanOp>(
+          op->getLoc(), type, segments,
+          cast<CopyRegionsOp>(op).getOriginsAttr(), bytes);
+    op->getResult(0).replaceAllUsesWith(result);
+    op->erase();
     return success();
   }
 

@@ -57,7 +57,7 @@ llvm::cl::opt<bool>
 llvm::cl::opt<bool> windowPlans(
     "windows",
     llvm::cl::desc(
-        "Export complete static window regions (wire v3, schema 4)."));
+        "Export static windows and placements (wire v3, schemas 4-7)."));
 // Attribution mode (bench/beat_torch): export the raw fold output without
 // plan canonicalization. Same transfer, same wire format and manifest; the
 // manifest does not record the mode, so consumers that must tell the two
@@ -403,10 +403,12 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
       ret.getNumOperands() == 1 ? ret.getOperand(0).getDefiningOp() : nullptr;
   bool stacked = isa_and_nonnull<reloc::StackOp>(root);
   bool concatenated = isa_and_nonnull<reloc::ConcatOp>(root);
+  bool copies = isa_and_nonnull<reloc::CopyRegionsOp>(root);
   for (auto &op : block.without_terminator()) {
-    if (concatenated) {
+    if (concatenated || copies) {
       if (&op != root)
-        return unsupported("concat_input", "expected dense concat arguments");
+        return unsupported(copies ? "copy_input" : "concat_input",
+                           "expected dense placement arguments");
     } else if (stacked) {
       if (&op != root && !isa<reloc::PadOp>(op))
         return unsupported("stack_chain", "expected only pads before stack");
@@ -434,13 +436,17 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
   auto concat = concatenated
                     ? ret.getOperand(0).getDefiningOp<reloc::ConcatPlanOp>()
                     : reloc::ConcatPlanOp{};
+  auto copy = copies ? ret.getOperand(0).getDefiningOp<reloc::CopyPlanOp>()
+                     : reloc::CopyPlanOp{};
+  if (copies && !copy)
+    return unsupported("copy_input", "expected complete copy placement");
   if (concatenated && !concat)
     return unsupported("concat_input", "expected complete concat placement");
   if (stacked && !batch)
     return unsupported("stack_chain", "expected complete batch placement");
   for (Operation &op : block.without_terminator())
-    if (!isa<reloc::WindowPlanResultOp, reloc::StackPlanOp,
-             reloc::ConcatPlanOp>(op)) {
+    if (!isa<reloc::WindowPlanResultOp, reloc::StackPlanOp, reloc::ConcatPlanOp,
+             reloc::CopyPlanOp>(op)) {
       auto reason = op.getAttrOfType<StringAttr>("reloc.fallback_reason");
       return unsupported(reason ? reason.getValue() : StringRef("window_chain"),
                          "every result must fold to a complete window");
@@ -457,9 +463,10 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
   for (auto arg : function.getArguments())
     inputs.push_back(describe(arg.getType()));
   SmallVector<reloc::WindowPlanResultOp> plans;
-  auto values = concat  ? concat.getInputs()
-                : batch ? batch.getInputs()
-                        : ret.getOperands();
+  auto values = copy     ? copy.getInputs()
+                : concat ? concat.getInputs()
+                : batch  ? batch.getInputs()
+                         : ret.getOperands();
   for (Value result : values) {
     auto op = result.getDefiningOp<reloc::WindowPlanResultOp>();
     if (!op || !isa<BlockArgument>(op.getInput()) || !result.hasOneUse())
@@ -480,13 +487,20 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
     return 1;
   StringRef blob(reinterpret_cast<const char *>(encoded->data()),
                  encoded->size());
-  auto meta = baseManifest("ok", concatenated ? 6 : stacked ? 5 : 4, 3);
-  if (batch || concat) {
+  auto meta = baseManifest("ok",
+                           copies         ? 7
+                           : concatenated ? 6
+                           : stacked      ? 5
+                                          : 4,
+                           3);
+  if (batch || concat || copy) {
     meta["batch"] = describe(ret.getOperand(0).getType());
     if (concat)
       meta["axis"] = static_cast<int64_t>(concat.getAxis());
     json::Array offsets;
-    for (int64_t offset : concat ? concat.getOffsets() : batch.getOffsets())
+    for (int64_t offset : copy     ? copy.getOffsets()
+                          : concat ? concat.getOffsets()
+                                   : batch.getOffsets())
       offsets.push_back(offset);
     meta["offsets"] = std::move(offsets);
   }

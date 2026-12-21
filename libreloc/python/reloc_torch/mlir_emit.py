@@ -1,6 +1,6 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
 from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, IndexSelect, Pad, Quantize, Reshape,
-                     ConcatRecipe, PlacementRecipe, Transpose, Window)
+                     ConcatRecipe, CopyRecipe, PlacementRecipe, Transpose, Window)
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
 
@@ -108,8 +108,12 @@ def _emit_placement(recipe):
             shape, value = target, f'%v{i}_{j}'
         values.append(value)
         types.append(_type(shape, dtype))
-    name, axis = ('concat', recipe.axis) if isinstance(recipe, ConcatRecipe) else ('stack', 0)
-    lines.append(f'  %batch = reloc.{name} {", ".join(values)} axis {axis} : ({", ".join(types)}) -> {result}')
+    if isinstance(recipe, CopyRecipe):
+        origins = ', '.join(str(x) for origin in recipe.origins for x in origin)
+        name, attrs = 'copy_regions', f'origins [{origins}]'
+    else:
+        name, attrs = ('concat', f'axis {recipe.axis}') if isinstance(recipe, ConcatRecipe) else ('stack', 'axis 0')
+    lines.append(f'  %batch = reloc.{name} {", ".join(values)} {attrs} : ({", ".join(types)}) -> {result}')
     lines.extend([f'  return %batch : {result}', '}'])
     return '\n'.join(lines) + '\n'
 

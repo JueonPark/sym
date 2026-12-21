@@ -122,6 +122,60 @@ WindowProgram::append(WindowResult result, const RelocationPlan &layout,
   return std::nullopt;
 }
 
+bool WindowProgram::identityMap(size_t i) const {
+  const auto &src = sources[i];
+  const auto &dst = destinations[i];
+  auto *map = std::get_if<BoundPlan>(&programs[i]);
+  return map && dst.input == i && !dst.base && dst.tensor.shape == src.shape &&
+         map->padRegions.empty() && map->extents.size() == 1 &&
+         map->srcStrides[0] == 1 && map->dstStrides[0] == 1 &&
+         map->totalBytes == src.bytes;
+}
+
+std::variant<PlacementLayout, BindError>
+WindowProgram::bindCopies(const std::vector<int64_t> &offsets) const {
+  if (offsets.empty() || offsets.size() + 1 != sources.size() ||
+      sources.size() != destinations.size() || !identityMap(0) ||
+      sources.front().shape.size() < 2)
+    return BindError{"invalid copy destination or input count"};
+  PlacementLayout result;
+  result.destination = sources.front();
+  const auto &dst = result.destination;
+  result.rowPitch = dst.shape.back() * dst.width;
+  result.rowCount = dst.shape[dst.shape.size() - 2];
+  int64_t planePitch = result.rowPitch * result.rowCount;
+  int64_t planes = dst.bytes / planePitch;
+  for (size_t i = 0; i < offsets.size(); ++i) {
+    const auto &src = sources[i + 1];
+    int64_t offset = offsets[i];
+    if (!identityMap(i + 1) || src.width != dst.width || src.shape.size() < 2 ||
+        src.shape.size() > dst.shape.size() || offset < 0 || offset % dst.width)
+      return BindError{"invalid copy source or byte offset"};
+    int64_t width = src.shape.back() * src.width;
+    int64_t rows = src.shape[src.shape.size() - 2];
+    int64_t depth = src.bytes / width / rows;
+    int64_t plane = offset / planePitch;
+    int64_t y = offset % planePitch / result.rowPitch;
+    int64_t x = offset % result.rowPitch;
+    if (plane > planes - depth || y > result.rowCount - rows ||
+        x > result.rowPitch - width)
+      return BindError{"copy rectangle outside destination"};
+    for (size_t j = 0; j < i; ++j) {
+      const auto &other = result.regions[j];
+      int64_t p = offsets[j] / planePitch;
+      int64_t r = offsets[j] % planePitch / result.rowPitch;
+      int64_t c = offsets[j] % result.rowPitch;
+      if (plane < p + other.planes && p < plane + depth && y < r + other.rows &&
+          r < y + rows && x < c + other.width && c < x + width)
+        return BindError{"copy rectangles overlap"};
+    }
+    result.regions.push_back({depth, rows, width});
+    result.sources.push_back(src);
+  }
+  result.prefixes = offsets;
+  return result;
+}
+
 std::variant<ConcatLayout, BindError>
 WindowProgram::bindConcat(int64_t axis,
                           const std::vector<int64_t> &offsets) const {
@@ -138,14 +192,7 @@ WindowProgram::bindConcat(int64_t axis,
   shape[axis] = 0;
   for (size_t i = 0; i < sources.size(); ++i) {
     const auto &src = sources[i];
-    const auto &dst = destinations[i];
-    auto *map = std::get_if<BoundPlan>(&programs[i]);
-    // A dense identity map coalesces to one contiguous run. Never treat a
-    // transpose, pad, displaced window or typed program as a flat source.
-    if (!map || dst.input != i || dst.base || dst.tensor.shape != src.shape ||
-        !map->padRegions.empty() || map->extents.size() != 1 ||
-        map->srcStrides[0] != 1 || map->dstStrides[0] != 1 ||
-        map->totalBytes != src.bytes || src.width != result.destination.width ||
+    if (!identityMap(i) || src.width != result.destination.width ||
         src.shape.size() != shape.size())
       return BindError{"concat requires ordered identity maps"};
     for (size_t k = 0; k < shape.size(); ++k)
@@ -156,6 +203,7 @@ WindowProgram::bindConcat(int64_t axis,
         __builtin_add_overflow(result.rowPitch, src.bytes / result.rowCount,
                                &result.rowPitch))
       return BindError{"invalid concat byte offset or row size"};
+    result.regions.push_back({1, result.rowCount, src.bytes / result.rowCount});
   }
   if (!footprint(result.destination))
     return BindError{"concat byte footprint overflow"};
@@ -164,15 +212,15 @@ WindowProgram::bindConcat(int64_t axis,
 }
 
 std::optional<std::string>
-ConcatLayout::execute(const std::vector<BufferView> &inputs,
-                      const BufferView &output, void *stream,
-                      std::shared_ptr<void> owners) const {
+PlacementLayout::execute(const std::vector<BufferView> &inputs,
+                         const BufferView &output, void *stream,
+                         std::shared_ptr<void> owners) const {
   auto matches = [](const BufferView &view, const WindowTensor &tensor) {
     if (view.offsetBytes || view.extents != tensor.shape ||
         view.elementSize != tensor.width ||
         !validBuffer(reinterpret_cast<const void *>(view.base), tensor.bytes,
                      tensor) ||
-        std::holds_alternative<TransferError>(viewSpanBytes(view, "concat")))
+        std::holds_alternative<TransferError>(viewSpanBytes(view, "placement")))
       return false;
     int64_t stride = 1;
     for (size_t i = tensor.shape.size(); i-- > 0;) {
@@ -183,15 +231,15 @@ ConcatLayout::execute(const std::vector<BufferView> &inputs,
     return true;
   };
   if (inputs.size() != sources.size() || !matches(output, destination))
-    return "concat destination or source count mismatch";
+    return "placement destination or source count mismatch";
   WindowProgram::Output out{reinterpret_cast<void *>(output.base),
                             static_cast<size_t>(destination.bytes)};
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto &input = inputs[i];
     if (input.kind != MemoryKind::Host || !matches(input, sources[i]))
-      return "concat source descriptor mismatch";
+      return "placement source descriptor mismatch";
     if (overlaps(out, reinterpret_cast<void *>(input.base), sources[i].bytes))
-      return "concat destination overlaps a source";
+      return "placement destination overlaps a source";
   }
   if (output.kind == MemoryKind::Cuda) {
 #ifdef RELOC_ENABLE_CUDA
@@ -199,15 +247,19 @@ ConcatLayout::execute(const std::vector<BufferView> &inputs,
 #else
     (void)stream;
     (void)owners;
-    return "concat requires a CUDA build";
+    return "placement requires a CUDA build";
 #endif
   }
   for (size_t i = 0; i < inputs.size(); ++i) {
-    int64_t width = sources[i].bytes / rowCount;
-    for (int64_t row = 0; row < rowCount; ++row)
-      std::memcpy(
-          reinterpret_cast<void *>(output.base + row * rowPitch + prefixes[i]),
-          reinterpret_cast<void *>(inputs[i].base + row * width), width);
+    auto [planes, rows, width] = regions[i];
+    for (int64_t plane = 0; plane < planes; ++plane)
+      for (int64_t row = 0; row < rows; ++row)
+        std::memcpy(
+            reinterpret_cast<void *>(output.base + prefixes[i] +
+                                     (plane * rowCount + row) * rowPitch),
+            reinterpret_cast<void *>(inputs[i].base +
+                                     (plane * rows + row) * width),
+            width);
   }
   return std::nullopt;
 }

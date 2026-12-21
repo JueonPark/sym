@@ -22,6 +22,15 @@ def pixels(a, b):
                         for x in (a, b)])
 
 
+def copy_pixels(a, b):
+    h = max(a.shape[1], b.shape[1])
+    w = max(a.shape[2], b.shape[2])
+    dst = torch.zeros((2, 3, h, w), dtype=a.dtype, device="cuda:0")
+    dst[0, :, :a.shape[1], :a.shape[2]].copy_(a)
+    dst[1, :, :b.shape[1], :b.shape[2]].copy_(b)
+    return dst
+
+
 def timed(call):
     torch.cuda.synchronize()
     baseline = torch.cuda.memory_allocated()
@@ -60,6 +69,8 @@ def main():
     parser.add_argument("--annotations", type=Path, required=True)
     parser.add_argument("--revision", default="1d5f47bd3bdd2c4bbfa585418ffe6da5028b4c0b")
     parser.add_argument("--profile", action="store_true", help="Collect CUDA copy and kernel counts")
+    parser.add_argument("--copy-regions", action="store_true",
+                        help="Compare explicit destination writes against eager and Inductor")
     args = parser.parse_args()
     args.batches = 1
     processor = AutoImageProcessor.from_pretrained(MODEL, revision=args.revision)
@@ -83,7 +94,9 @@ def main():
                               padded_bytes=expected.nbytes - source,
                               pinned=[x.is_pinned() for x in images],
                               gpu=torch.cuda.get_device_name(), torch=torch.__version__)))
-        for arm in ("eager", "inductor", "separate", "stack"):
+        assemble = copy_pixels if args.copy_regions else pixels
+        arms = ("eager", "inductor", "copy") if args.copy_regions else ("eager", "inductor", "separate", "stack")
+        for arm in arms:
             torch._dynamo.reset()
             graphs, staging = [], []
             backend = RelocBackend(compute_backend="inductor",
@@ -104,22 +117,25 @@ def main():
 
             def compile_and_run():
                 nonlocal fn
-                fn = pixels if arm == "eager" else torch.compile(
-                    pixels, fullgraph=True, dynamic=False,
+                fn = assemble if arm == "eager" else torch.compile(
+                    assemble, fullgraph=True, dynamic=False,
                     backend="inductor" if arm == "inductor" else capture)
                 return fn(*images)
 
             fn = None
             result, cold, _ = timed(compile_and_run)
             torch.testing.assert_close(result, expected, rtol=0, atol=0, check_stride=True)
+            if args.copy_regions:
+                untouched = ~mask[:, None].expand_as(result)
+                assert torch.equal(result[untouched].view(torch.uint8), expected[untouched].view(torch.uint8))
             torch.testing.assert_close(detect(result), reference, rtol=1e-4, atol=1e-4)
             assert torch.equal(batch.mask, mask)
             del result
             boundary = warm(lambda: fn(*images))
             request = warm(lambda: detect(fn(*images)))
             stats = backend.stats()
-            if arm in ("stack", "separate"):
-                assert stats["replaced_regions"] == (1 if arm == "stack" else 2)
+            if arm in ("stack", "separate", "copy"):
+                assert stats["replaced_regions"] == (2 if arm == "separate" else 1)
                 assert stats["folded_executions"] == 47 * stats["replaced_regions"]
                 assert not stats["fallbacks"]
             events = device_events(lambda: fn(*images)) if args.profile else None

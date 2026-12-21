@@ -4,7 +4,7 @@ import hashlib
 import json
 
 from .artifact import _exact_keys, _integer, _validate_base
-from .recipe import ConcatRecipe, PlacementRecipe
+from .recipe import ConcatRecipe, CopyRecipe, PlacementRecipe
 
 
 @dataclass(frozen=True)
@@ -38,7 +38,7 @@ def admit_windows(mlir, plan, manifest, *, schema=4):
 
     _exact_keys(manifest, ("schema_version", "wire_version", "compiler", "status",
                            "plan_count", "inputs", "results", "input_sha256", "plan_sha256",
-                           *(("batch", "offsets") if schema in (5, 6) else ()),
+                           *(("batch", "offsets") if schema in (5, 6, 7) else ()),
                            *(("axis",) if schema == 6 else ())),
                 "window manifest")
     _validate_base(manifest, (schema, 3))
@@ -62,6 +62,7 @@ class PlacementArtifact:
     layouts: tuple
     offsets: tuple
     concat: object = None
+    copies: object = None
 
 
 def _check_slot(slot, bound):
@@ -99,7 +100,8 @@ def admit_placement(recipe, mlir, plan, manifest):
 
 def _decode_placement(recipe, mlir, plan, manifest):
     concat = isinstance(recipe, ConcatRecipe)
-    window = admit_windows(mlir, plan, manifest, schema=6 if concat else 5)
+    copies = isinstance(recipe, CopyRecipe)
+    window = admit_windows(mlir, plan, manifest, schema=7 if copies else 6 if concat else 5)
 
     def describe(spec):
         return dict(shape=[d.value for d in spec.shape], dtype=spec.dtype)
@@ -111,6 +113,16 @@ def _decode_placement(recipe, mlir, plan, manifest):
             manifest["results"] != expected):
         raise RuntimeError("compiled placement descriptors disagree with the recipe")
     offsets = tuple(_integer(n, "offset") for n in manifest["offsets"])
+    if copies:
+        dst = recipe.destination
+        height, width = (dim.value for dim in dst.shape[-2:])
+        size = {"float32": 4, "float16": 2}[dst.dtype]
+        expected_offsets = tuple(((p * height + y) * width + x) * size
+                                 for p, y, x in recipe.origins)
+        if offsets != expected_offsets or recipe.slots[0].source != dst:
+            raise RuntimeError("copy offsets or initial destination disagree with the recipe")
+        layout = window._program.bind_copies(offsets)
+        return PlacementArtifact(recipe, window, (), offsets, copies=layout)
     if concat:
         if _integer(manifest["axis"], "axis") != recipe.axis:
             raise RuntimeError("concat axis disagrees with the recipe")

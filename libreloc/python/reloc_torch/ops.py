@@ -1,4 +1,4 @@
-"""Functional relocation custom ops with exact, metadata-only fake kernels.
+"""Relocation custom ops with exact, metadata-only fake kernels.
 
 ``reloc_torch::transfer`` (T3) is the layout-only op: output dtype equals the
 source dtype. ``reloc_torch::typed_transfer`` (C4, issue #144) carries a
@@ -163,6 +163,23 @@ def _define_placement(name):
     return placement
 
 
+# Declare the mutation explicitly and let the implementation own version
+# increments. custom_op would add one extra bump to replayed Torch copies.
+if not hasattr(torch.ops.reloc_torch, 'copy_regions_'):
+    library.define('reloc_torch::copy_regions_', '(Tensor(a!) dst, Tensor[] sources, str handle) -> ()')
+
+    @library.impl('reloc_torch::copy_regions_', 'default')
+    def _copy_regions(dst, sources, handle):
+        from .transport import execute_copies
+        execute_copies(lookup_handle(handle), dst, sources)
+
+    @library.register_fake('reloc_torch::copy_regions_')
+    def _copy_fake(dst, sources, handle):
+        return None
+
+
+copy_regions = torch.ops.reloc_torch.copy_regions_
+COPY_OP = torch.ops.reloc_torch.copy_regions_.default
 stack_transfer = _define_placement('reloc_torch::stack_transfer')
 concat_transfer = _define_placement('reloc_torch::concat_transfer')
 CONCAT_OP = torch.ops.reloc_torch.concat_transfer.default
@@ -175,4 +192,4 @@ TYPED_OP = torch.ops.reloc_torch.typed_transfer.default
 
 __all__ = ("OP", "QUALIFIED_NAME", "SCHEMA", "TYPED_OP", "TYPED_QUALIFIED_NAME", "TYPED_SCHEMA",
            "transfer", "typed_transfer", "INDEX_SELECT_OP", "index_select_transfer",
-           "STACK_OP", "stack_transfer", "CONCAT_OP", "concat_transfer")
+           "STACK_OP", "stack_transfer", "CONCAT_OP", "concat_transfer", "COPY_OP", "copy_regions")

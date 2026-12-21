@@ -20,7 +20,7 @@ import struct
 
 from . import compat
 from .recipe import (BindingParam, Cast, Dequantize, Fill, InlineParam, IndexSelect, Pad, Recipe, Reshape,
-                     ConcatRecipe, PlacementRecipe, StackRecipe, TensorSpec, Transpose, Window)
+                     ConcatRecipe, CopyRecipe, PlacementRecipe, StackRecipe, TensorSpec, Transpose, Window)
 from .symbolic import (Const, SymbolSource, UnsupportedSymbolicExpr, dense_strides,
                        add, expression, infer_reshape, mul, operation_shape, product)
 
@@ -714,6 +714,129 @@ def _placement_candidate(gm, nodes, originals, join, tails):
                      parameters=tuple(p.source for p in parts[1:]))
 
 
+def _copy_origin(index, dst, src):
+    """Normalize a static leading index and unit-stride spatial slices."""
+    keys = index if isinstance(index, tuple) else (index,)
+    _require(len(keys) <= len(dst) and 2 <= len(src) <= len(dst), 'copy_rank')
+    keys = keys + (slice(None),) * (len(dst) - len(keys))
+    leading = len(dst) - len(src)
+    plane = 0
+    for key, extent in zip(keys[:leading], dst[:leading]):
+        _require(type(key) is int and -extent <= key < extent, 'copy_index')
+        plane = plane * extent + key % extent
+    starts = []
+    for axis, (key, extent, size) in enumerate(zip(keys[leading:], dst[leading:], src)):
+        _require(isinstance(key, slice) and (key.step is None or (type(key.step) is int and key.step == 1)) and
+                 all(k is None or (type(k) is int and -extent <= k <= extent)
+                     for k in (key.start, key.stop)), 'copy_slice')
+        start, stop, _ = key.indices(extent)
+        _require(stop - start == size, 'copy_shape')
+        if axis < len(src) - 2:
+            _require(start == 0 and size == extent, 'copy_planes')
+            plane *= size
+        else:
+            starts.append(start)
+    return (plane, *starts)
+
+
+def _copy_candidate(gm, dst, nodes, values):
+    import operator
+    import torch
+    from torch.fx import Graph, GraphModule
+
+    opts = dst.kwargs
+    _require(not opts.get('requires_grad') and opts.get('out') is None and
+             opts.get('layout') in (None, torch.strided) and
+             opts.get('memory_format') in (None, torch.contiguous_format), 'copy_destination')
+    shape = dst.args[0] if dst.args else opts.get('size')
+    _require(isinstance(shape, (tuple, list)) and 2 <= len(shape) <= 64 and
+             all(type(d) is int and d > 0 for d in shape), 'copy_static')
+    device, dtype = opts.get('device'), opts.get('dtype')
+    captured = compat.graph_value(dst)
+    if dtype is None and compat.is_tensor(captured):
+        dtype = captured.dtype
+    _require(isinstance(device, (str, torch.device)) and torch.device(device).type == 'cuda' and
+             dtype in (torch.float16, torch.float32), 'copy_destination')
+
+    def spec(dims):
+        dims = tuple(map(Const, dims))
+        return TensorSpec(dims, dense_strides(dims), Const(0), compat.dtype_name(dtype))
+
+    target = spec(shape)
+    descriptors = [target]
+    members, sources, origins, boxes = [], [], [], []
+    # Require an uninterrupted run of private views and dead copy_ results.
+    # Moving even a single write across an alias read or source mutation
+    # could change the observed bytes.
+    pos = nodes.index(dst) + 1
+    while pos + 1 < len(nodes):
+        view, write = nodes[pos:pos + 2]
+        if not (view.op == 'call_function' and view.target is operator.getitem and
+                view.args[0] is dst and write.op == 'call_method' and
+                write.target == 'copy_' and write.args[0] is view):
+            break
+        _require(list(view.users) == [write] and not write.users, 'escaping_copy')
+        _require(len(write.args) in (2, 3) and not set(write.kwargs) - {'non_blocking'} and
+                 (write.args[2] if len(write.args) == 3 else write.kwargs.get('non_blocking', False))
+                 is False, 'copy_options')
+        source = write.args[1]
+        _require(getattr(source, 'op', None) == 'placeholder', 'copy_source')
+        tensor = values.get(source.name)
+        _require(compat.is_tensor(tensor) and tensor.device.type == 'cpu' and
+                 tensor.layout == torch.strided and not tensor.is_quantized and
+                 (not tensor.requires_grad or not torch.is_grad_enabled()), 'copy_source')
+        _require(tensor.dtype == dtype, 'copy_dtype')
+        dims = tuple(tensor.shape)
+        _require(all(type(d) is int and d > 0 for d in dims), 'copy_static')
+        _require(tensor.is_contiguous() and tensor.storage_offset() == 0, 'copy_layout')
+        origin = _copy_origin(view.args[1], shape, dims)
+        spans = (math.prod(dims[:-2]), *dims[-2:])
+        box = tuple((a, a + n) for a, n in zip(origin, spans))
+        for other in boxes:
+            _require(any(b <= c or d <= a for (a, b), (c, d) in zip(box, other)), 'copy_overlap')
+        boxes.append(box)
+        members.extend((view, write))
+        descriptors.append(spec(dims))
+        sources.append(source)
+        origins.append(origin)
+        pos += 2
+
+    _require(bool(members), 'copy_sequence')
+    # No other view or user of the allocation may observe a partial state.
+    _require(all(user in members or user.op == 'output' for user in dst.users), 'copy_observer')
+    graph = Graph()
+    mapping = {dst: graph.placeholder('destination')}
+    for i, source in enumerate(sources):
+        mapping[source] = graph.placeholder(f'src{i}')
+    for member in members:
+        mapping[member] = graph.node_copy(member, lambda n: mapping[n])
+    graph.output(mapping[dst])
+    slots = tuple(Recipe(t, (), t, 'h2d') for t in descriptors)
+    recipe = CopyRecipe(slots, target, tuple(origins))
+    return Candidate(dst.name, members[-1].name, tuple(n.name for n in members), recipe,
+                     (), (), GraphModule(gm, graph), device=torch.device(device),
+                     parameters=tuple(s.name for s in sources))
+
+
+def _copy_regions(gm, normalized, candidates, exclusions):
+    import torch
+    nodes = list(gm.graph.nodes)
+    if not any(n.op == 'call_method' and n.target == 'copy_' for n in nodes):
+        return
+    values = {n.name: compat.graph_value(n) for n in normalized if n.op == 'placeholder'}
+    for dst in nodes:
+        if dst.op != 'call_function' or dst.target not in (torch.full, torch.zeros, torch.empty):
+            continue
+        try:
+            candidate = _copy_candidate(gm, dst, nodes, values)
+        except _Reject as error:
+            exclusions.append(Exclusion(dst.name, error.reason))
+            continue
+        accepted = {candidate.source, *candidate.members}
+        exclusions[:] = [e for e in exclusions if e.node not in accepted]
+        candidates.append(candidate)
+
+
 def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True):
     """Discover safe pure regions without changing gm; compilation is still required."""
     normalized = normalize_graph(gm, example_inputs)
@@ -780,4 +903,5 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
             continue
         candidates = [c for c in candidates if c.tail not in batch.members]
         candidates.append(batch)
+    _copy_regions(gm, nodes, candidates, exclusions)
     return ImportReport(tuple(candidates), tuple(dict.fromkeys(exclusions)))

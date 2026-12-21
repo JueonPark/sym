@@ -22,9 +22,9 @@ struct WindowResult {
   bool typed;
 };
 
-/// Checked row intervals for a fresh, dense concatenation. Widths, offsets
-/// and pitch are in bytes. No invocation pointers are retained.
-class ConcatLayout {
+/// Checked rectangles in dense storage. Widths, offsets and pitch are
+/// in bytes. No invocation pointers are retained.
+class PlacementLayout {
 public:
   int64_t rows() const { return rowCount; }
   int64_t pitch() const { return rowPitch; }
@@ -35,7 +35,7 @@ public:
 
 private:
   friend class WindowProgram;
-  ConcatLayout() = default;
+  PlacementLayout() = default;
 #ifdef RELOC_ENABLE_CUDA
   std::optional<std::string> executeCuda(const std::vector<BufferView> &inputs,
                                          const BufferView &output, void *stream,
@@ -43,9 +43,15 @@ private:
 #endif
   std::vector<WindowTensor> sources;
   WindowTensor destination;
+  struct Region {
+    int64_t planes, rows, width;
+  };
+  std::vector<Region> regions;
   std::vector<int64_t> prefixes;
   int64_t rowCount = 1, rowPitch = 0;
 };
+
+using ConcatLayout = PlacementLayout;
 
 /// Immutable, fully bound v3 region. No pointer or invocation state is cached.
 class WindowProgram {
@@ -54,6 +60,11 @@ public:
   load(const uint8_t *data, size_t size);
   const std::vector<WindowTensor> &inputs() const { return sources; }
   const std::vector<WindowResult> &results() const { return destinations; }
+
+  /// Input zero describes the existing destination. Each offset addresses
+  /// the top-left cell of the first plane of one source rectangle.
+  std::variant<PlacementLayout, BindError>
+  bindCopies(const std::vector<int64_t> &offsets) const;
 
   std::variant<ConcatLayout, BindError>
   bindConcat(int64_t axis, const std::vector<int64_t> &offsets) const;
@@ -82,6 +93,7 @@ public:
 
 private:
   WindowProgram() = default;
+  bool identityMap(size_t i) const;
   std::optional<std::string> append(WindowResult result,
                                     const RelocationPlan &layout,
                                     const TypedRelocationPlan *typedPlan);

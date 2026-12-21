@@ -56,6 +56,74 @@ std::optional<int64_t> constantSize(Attribute expr) {
 }
 } // namespace
 
+static LogicalResult verifyCopies(Operation *op, ArrayRef<int64_t> origins,
+                                  SmallVectorImpl<int64_t> &offsets) {
+  auto dst = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  auto dims = dst.getShape();
+  auto count = staticElementCount(dst);
+  if (!count || dims.size() < 2 || op->getNumOperands() < 2 ||
+      op->getOperand(0).getType() != dst ||
+      origins.size() != 3ULL * (op->getNumOperands() - 1))
+    return op->emitOpError(
+        "expected a static initial tensor and one origin per copy");
+
+  int64_t width = *constantSize(dims.back());
+  int64_t height = *constantSize(dims[dims.size() - 2]);
+  int64_t planes = *count / width / height;
+  int64_t bytes = dst.getElementType().getIntOrFloatBitWidth() / 8;
+  struct Box {
+    int64_t plane, y, x, depth, h, w;
+  };
+  SmallVector<Box> boxes;
+  for (auto [i, input] : llvm::enumerate(op->getOperands().drop_front())) {
+    auto src = cast<sym::SymbolicTensorType>(input.getType());
+    auto shape = src.getShape();
+    auto elements = staticElementCount(src);
+    if (!elements || src.getElementType() != dst.getElementType() ||
+        shape.size() < 2 || shape.size() > dims.size())
+      return op->emitOpError("incompatible copy rank or element type");
+    int64_t w = *constantSize(shape.back()),
+            h = *constantSize(shape[shape.size() - 2]);
+    int64_t depth = *elements / w / h;
+    int64_t p = origins[3 * i], y = origins[3 * i + 1], x = origins[3 * i + 2];
+    if (p < 0 || y < 0 || x < 0 || p > planes - depth || y > height - h ||
+        x > width - w)
+      return op->emitOpError("copy rectangle outside destination");
+    for (auto b : boxes)
+      if (p < b.plane + b.depth && b.plane < p + depth && y < b.y + b.h &&
+          b.y < y + h && x < b.x + b.w && b.x < x + w)
+        return op->emitOpError("copy rectangles overlap");
+    boxes.push_back({p, y, x, depth, h, w});
+    // Bounded by the verified destination byte footprint.
+    offsets.push_back(((p * height + y) * width + x) * bytes);
+  }
+  return success();
+}
+
+LogicalResult CopyRegionsOp::getByteOffsets(SmallVectorImpl<int64_t> &offsets) {
+  return verifyCopies(*this, getOrigins(), offsets);
+}
+
+LogicalResult CopyRegionsOp::verify() {
+  SmallVector<int64_t> offsets;
+  return getByteOffsets(offsets);
+}
+
+LogicalResult CopyPlanOp::verify() {
+  SmallVector<int64_t> offsets;
+  if (failed(verifyCopies(*this, getOrigins(), offsets)))
+    return failure();
+  if (getOffsets() != ArrayRef(offsets))
+    return emitOpError("copy byte offsets disagree with origins");
+  for (Value input : getInputs()) {
+    auto plan = input.getDefiningOp<WindowPlanResultOp>();
+    if (!plan || !input.hasOneUse() || plan.getBase() != 0 ||
+        !isa<PlanAttr>(plan.getPlan()))
+      return emitOpError("expected non-escaping, undisplaced copy inputs");
+  }
+  return success();
+}
+
 static LogicalResult verifyConcat(Operation *op, int64_t axis,
                                   SmallVectorImpl<int64_t> &offsets) {
   auto result = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
