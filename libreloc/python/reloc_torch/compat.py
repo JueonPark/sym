@@ -678,6 +678,9 @@ def fx_kind(node):
         aten.squeeze.dims: 'squeeze', aten.unsqueeze.default: 'unsqueeze',
         aten.flatten.using_ints: 'flatten',
         torch.stack: 'stack', aten.stack.default: 'stack',
+        torch.cat: 'concat', torch.concat: 'concat', torch.concatenate: 'concat',
+        aten.cat.default: 'concat', aten.concat.default: 'concat', aten.concatenate.default: 'concat',
+        aten.cat.out: 'concat',
         aten.index_select.default: 'index_select', torch.index_select: 'index_select',
         aten.clone.default: 'materialize', aten.contiguous.default: 'materialize',
         aten.constant_pad_nd.default: 'pad', aten.sym_size.int: 'scalar',
@@ -756,6 +759,15 @@ def fx_canonical_call(node, source_value):
     overload = quantized_overload(node)
     if overload is not None:
         return overload, node.args, dict(node.kwargs)
+    if kind == 'concat':
+        kwargs = dict(node.kwargs)
+        if 'out' in kwargs or node.target is aten.cat.out:
+            raise ValueError('concat_out')
+        if 'axis' in kwargs and node.target in (torch.cat, torch.concat, torch.concatenate):
+            if 'dim' in kwargs:
+                raise ValueError('concat_axis')
+            kwargs['dim'] = kwargs.pop('axis')
+        return aten.cat.default, node.args, kwargs
     if kind == 'stack':
         if 'out' in node.kwargs:
             raise ValueError('unrecognized_fx_target')

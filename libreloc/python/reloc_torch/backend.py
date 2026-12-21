@@ -20,7 +20,7 @@ from . import compat
 from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
-from .recipe import Recipe, StackRecipe, TensorSpec
+from .recipe import ConcatRecipe, PlacementRecipe, Recipe, TensorSpec
 from .resources import AUTO, _transfer_configuration
 from .runtime import ExecutionEntry, TransportAdapter
 from .symbolic import Add, Const, FloorDiv, Mod, Mul, Symbol, dense_strides, expression
@@ -288,24 +288,24 @@ class RelocBackend:
     def compile_recipe(self, recipe):
         """Compile through the bounded cache; rejections raise ``UnsupportedRecipe``."""
         self._require_open()
-        if isinstance(recipe, StackRecipe):
+        if isinstance(recipe, PlacementRecipe):
             from .compiler import CompilerClient
             from .mlir_emit import emit_mlir
-            from .window_artifact import StackArtifact, admit_stack
+            from .window_artifact import PlacementArtifact, admit_placement
 
-            def compile_stack():
+            def compile_placement():
                 compiled = self.compiler.compile(recipe)
-                if not isinstance(compiled, StackArtifact) or not compiled.window.plan:
-                    raise UnsupportedRecipe("missing_artifact", "expected a compiled stack")
+                if not isinstance(compiled, PlacementArtifact) or not compiled.window.plan:
+                    raise UnsupportedRecipe("missing_artifact", "expected a compiled placement")
                 if compiled.recipe != recipe:
-                    raise UnsupportedRecipe("invalid_artifact", "stack input or placement mismatch")
+                    raise UnsupportedRecipe("invalid_artifact", "input or placement mismatch")
                 if type(self.compiler) is CompilerClient:
                     return compiled
-                return admit_stack(recipe, emit_mlir(recipe).encode(), compiled.window.plan,
+                return admit_placement(recipe, emit_mlir(recipe).encode(), compiled.window.plan,
                                    compiled.window.manifest)
 
             key = (recipe, self.compiler.identity, self.runtime.capability_identity)
-            return self._cache.get_or_compile(key, compile_stack, self.diagnostics)
+            return self._cache.get_or_compile(key, compile_placement, self.diagnostics)
 
         key = artifact_key(
             recipe,
@@ -406,12 +406,13 @@ class RelocBackend:
         replaced = 0
         for candidate in candidates:
             self.diagnostics.increment("fx_matches")
-            if not isinstance(getattr(candidate, "recipe", None), (Recipe, StackRecipe)):
+            if not isinstance(getattr(candidate, "recipe", None), (Recipe, PlacementRecipe)):
                 self.diagnostics.record_fold_failure("missing_recipe")
                 continue
-            if isinstance(candidate.recipe, StackRecipe) and (
+            if isinstance(candidate.recipe, PlacementRecipe) and (
                     type(self.runtime) is not TransportAdapter or not self.runtime.available):
-                self.diagnostics.record_exclusion("stack_runtime")
+                kind = "concat" if isinstance(candidate.recipe, ConcatRecipe) else "stack"
+                self.diagnostics.record_exclusion(kind + "_runtime")
                 continue
             # Cheap structural checks first, on the untouched graph; compile
             # and copy only for a region that can actually be replaced.
@@ -500,11 +501,12 @@ def _region_reason(nodes, candidate):
 
 def _insert_transfer(graph, root, tail, compiled, handle, device, parameters=(), index=None):
     import torch
-    from .ops import OP, TYPED_OP, INDEX_SELECT_OP, STACK_OP
+    from .ops import OP, TYPED_OP, INDEX_SELECT_OP, STACK_OP, CONCAT_OP
 
-    if isinstance(compiled.recipe, StackRecipe):
+    if isinstance(compiled.recipe, PlacementRecipe):
         shape = [d.value for d in compiled.recipe.destination.shape]
-        node = graph.call_function(STACK_OP, ([root, *parameters], handle, shape, torch.device(device)))
+        target = CONCAT_OP if isinstance(compiled.recipe, ConcatRecipe) else STACK_OP
+        node = graph.call_function(target, ([root, *parameters], handle, shape, torch.device(device)))
         node.meta = dict(tail.meta)
         return node
 

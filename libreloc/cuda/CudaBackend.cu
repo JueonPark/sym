@@ -2,7 +2,9 @@
 
 #ifdef RELOC_ENABLE_CUDA
 
+#include "../src/TransferInternal.h"
 #include "reloc/CudaBackend.h"
+#include "reloc/Window.h"
 
 #include <cstdlib>
 #include <cuda_runtime.h>
@@ -269,6 +271,48 @@ bool cudaPointerDevice(const void *pointer, int &device, std::string &error) {
   }
   device = attributes.device;
   return true;
+}
+
+std::optional<std::string>
+ConcatLayout::executeCuda(const std::vector<BufferView> &inputs,
+                          const BufferView &output, void *stream,
+                          std::shared_ptr<void> owners) const {
+  DeviceScope scope(output.device);
+  if (scope.status != cudaSuccess)
+    return cudaGetErrorString(scope.status);
+  int ordinal = -1;
+  std::string error;
+  if (!cudaPointerDevice(reinterpret_cast<void *>(output.base), ordinal, error))
+    return error;
+  if (ordinal != output.device || !owners)
+    return "concat requires the destination device and strong owners";
+
+  // Allocate retirement state before the first submission. Never release
+  // host storage when the runtime cannot establish stream completion.
+  struct Retained : detail::QuarantineNode {
+    std::shared_ptr<void> token;
+  };
+  auto retained = std::make_unique<Retained>();
+  retained->token = std::move(owners);
+  cudaError_t status = cudaSuccess;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    size_t width = sources[i].bytes / rowCount;
+    status = cudaMemcpy2DAsync(
+        reinterpret_cast<void *>(output.base + prefixes[i]), rowPitch,
+        reinterpret_cast<const void *>(inputs[i].base), width, width, rowCount,
+        cudaMemcpyHostToDevice, asStream(stream));
+    if (status != cudaSuccess)
+      break;
+  }
+  auto completion = cudaStreamSynchronize(asStream(stream));
+  if (completion != cudaSuccess) {
+    detail::quarantine(std::move(retained));
+    return std::string("concat completion unknown: ") +
+           cudaGetErrorString(completion);
+  }
+  if (status != cudaSuccess)
+    return std::string("cudaMemcpy2DAsync: ") + cudaGetErrorString(status);
+  return std::nullopt;
 }
 
 bool cudaPointerIsPinnedHost(const void *pointer) {

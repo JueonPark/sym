@@ -647,7 +647,37 @@ PYBIND11_MODULE(_pyreloc, m) {
         "byte offset and diagnostic on invalid input.");
 
   py::register_exception<BindException>(m, "BindError");
+  py::class_<reloc::ConcatLayout>(m, "ConcatLayout")
+      .def_property_readonly("rows", &reloc::ConcatLayout::rows)
+      .def_property_readonly("pitch", &reloc::ConcatLayout::pitch)
+      .def_property_readonly("offsets", &reloc::ConcatLayout::offsets)
+      .def("execute", [](const reloc::ConcatLayout &layout,
+                         const std::vector<reloc::BufferView> &inputs,
+                         const reloc::BufferView &output, uintptr_t stream,
+                         py::tuple owners) {
+        if (owners.size() != inputs.size() + 1 ||
+            std::any_of(owners.begin(), owners.end(),
+                        [](py::handle obj) { return obj.is_none(); }))
+          throw py::value_error("expected one owner per concat buffer");
+        auto token = std::make_shared<py::tuple>(owners);
+        std::optional<std::string> error;
+        {
+          py::gil_scoped_release release;
+          error = layout.execute(inputs, output,
+                                 reinterpret_cast<void *>(stream), token);
+        }
+        if (error)
+          throw BindException(*error);
+      });
   py::class_<reloc::WindowProgram>(m, "WindowProgram")
+      .def("bind_concat",
+           [](const reloc::WindowProgram &program, int64_t axis,
+              const std::vector<int64_t> &offsets) {
+             auto bound = program.bindConcat(axis, offsets);
+             if (auto *error = std::get_if<reloc::BindError>(&bound))
+               throw BindException(error->message);
+             return std::get<reloc::ConcatLayout>(std::move(bound));
+           })
       .def_property_readonly("inputs",
                              [](const reloc::WindowProgram &program) {
                                py::list entries;
