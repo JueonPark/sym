@@ -1,0 +1,54 @@
+//===- Window.h - Static multi-result host window programs ------*- C++ -*-===//
+#ifndef RELOC_WINDOW_H
+#define RELOC_WINDOW_H
+
+#include "reloc/Decode.h"
+#include "reloc/TypedExecute.h"
+
+namespace reloc {
+
+struct WindowTensor {
+  std::vector<int64_t> shape;
+  uint32_t width = 0; // IEEE f16 or f32 in bytes
+  int64_t bytes = 0;
+};
+
+struct WindowResult {
+  WindowTensor tensor;
+  uint32_t input;
+  int64_t base; // elements of the original input
+  bool typed;
+};
+
+/// Immutable, fully bound v3 region. No pointer or invocation state is cached.
+class WindowProgram {
+public:
+  static std::variant<WindowProgram, DecodeError, BindError>
+  load(const uint8_t *data, size_t size);
+  const std::vector<WindowTensor> &inputs() const { return sources; }
+  const std::vector<WindowResult> &results() const { return destinations; }
+
+  struct Input {
+    const void *data;
+    size_t bytes;
+  };
+  struct Output {
+    void *data;
+    size_t bytes;
+  };
+  /// Dense host buffers in signature order. Validate all sizes and aliases
+  /// before writing. Callers must retain the buffers until this returns.
+  std::optional<std::string> execute(const std::vector<Input> &inputs,
+                                     const std::vector<Output> &outputs) const;
+
+private:
+  WindowProgram() = default;
+  std::optional<std::string> append(WindowResult result,
+                                    const RelocationPlan &layout,
+                                    const TypedRelocationPlan *typedPlan);
+  std::vector<WindowTensor> sources;
+  std::vector<WindowResult> destinations;
+  std::vector<std::variant<BoundPlan, typed::Program>> programs;
+};
+} // namespace reloc
+#endif

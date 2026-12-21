@@ -11,6 +11,8 @@ sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --typed
 # Row selection with optional cast: wire v2, manifest schema 3.
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --indexed --typed
+# Static windows over one or more host inputs, wire v3, manifest schema 4
+sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --windows --typed
 # Attribution mode: the raw fold output without plan canonicalization.
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --no-canonicalize
 ```
@@ -95,7 +97,15 @@ guards preserve the original chain with `reloc.fallback_reason =
 Dense recipes retain the existing wire formats. Portable artifacts written
 before the new function attribute remain readable.
 
-## Supported chains
+## Static window regions
+
+With `--windows`, one or more static window chains may share block arguments.
+Return order determines result order. Each result requires a distinct chain
+and an independent output buffer. See [window execution](reloc-windows.md)
+for the supported operations, capabilities and API, and the
+[wire v3 specification](reloc-plan-format.md#wire-format-v3) for framing.
+
+## Supported chains without `--windows`
 
 The input module must contain exactly one defined, single-block `func.func`
 with one `!sym.tensor` source and one `!sym.tensor` result. Indexed chains take

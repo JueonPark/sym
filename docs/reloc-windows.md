@@ -39,7 +39,36 @@ canonicalization and compare the resulting maps against nested indexing.
 
 ## Execution boundary
 
-This is a compiler IR operation. The v0, v1 and v2 exporter returns
-`window_unsupported` without writing a plan. It cannot represent the extra
-base displacement. A consumer must retain the original FX region until a
-compatible artifact can be exported, bound and executed.
+Use `sym-reloc-export --windows` for wire v3. Add `--typed` for ordered
+casts. Without `--windows`, the exporter still returns `window_unsupported`
+and writes no plan. Each chain must contain a window and may also use
+transpose, reshape, pad and supported FP16/FP32 casts. The inputs must be
+live, dense, static FP16/FP32 tensors of rank 1 through 64. Intermediate
+results cannot escape or have multiple users. Each chain must fold fully.
+
+Save the example above as `sample.mlir`. With the built Python bindings
+on `PYTHONPATH` and `SYM_RELOC_EXPORT` pointing to the exporter, run
+
+```python
+from pathlib import Path
+import numpy as np
+from reloc_torch.compiler import CompilerClient
+
+client = CompilerClient.from_environment()
+artifact = client.compile_windows(Path("sample.mlir").read_bytes())
+x = np.arange(66, dtype=np.float32).reshape(11, 6)
+out = np.empty((6, 4), dtype=np.float32)
+artifact.execute([x], [out])
+np.testing.assert_array_equal(out, x[1:-2:2].T)
+```
+
+Execution is synchronous on the host. Pass C-contiguous, naturally aligned
+native float buffers in argument and return order. Results must be writable
+and disjoint from every input and one another. The program checks all
+buffers before it writes. It never saves pointers between calls.
+`compile_windows` uses a separate 16-entry in-memory cache per client,
+keyed by MLIR bytes and exporter content identity including canonicalization.
+Reload a saved pair with `reloc_torch.window_artifact.admit_windows(mlir,
+plan, manifest)` using the original MLIR bytes, plan bytes and parsed JSON.
+This API does not rewrite FX, create views, offload work to CUDA or handle
+dynamic sizes and explicit binding guards.
