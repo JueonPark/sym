@@ -164,7 +164,10 @@ class AutomaticPreparedExecution:
             self._counts['attempts'] += 1
             opts = adapter._transfer_options
             bypass = None
-            if adapter.placement is not None or implementation:
+            if compiled.recipe.size_inputs:
+                # Source-only templates cannot bind external shape witnesses.
+                bypass = 'size_inputs'
+            elif adapter.placement is not None or implementation:
                 bypass = 'placement'
             elif not adapter._owns_resources and adapter._resources is None:
                 bypass = 'per_call_resources'

@@ -123,8 +123,15 @@ class CompiledRecipe:
         # parameter values or executable request is retained. Every previously
         # unseen descriptor runs all guards, including intermediate overflow.
         @lru_cache(maxsize=32)
-        def bind(concrete):
-            bindings = bind_recipe(self.recipe, self.symbol_sources, concrete)
+        def bind(concrete, sizes=()):
+            if len(sizes) != len(self.recipe.size_inputs):
+                raise GuardError("missing_symbol")
+            if sizes:
+                sources = tuple(s for s in self.symbol_sources if s.operand == 'source')
+                bindings = bind_recipe(self.recipe, sources, concrete,
+                                       bindings=dict(zip(self.recipe.size_inputs, sizes)))
+            else:
+                bindings = bind_recipe(self.recipe, self.symbol_sources, concrete)
             for constraint in self.constraints:
                 try:
                     dividend = constraint.expr.evaluate(bindings, checked=True)
@@ -146,13 +153,16 @@ class CompiledRecipe:
             return tuple(bind_values(self, source, indices).items())
         return bind
 
-    def bind_values(self, value, indices=None):
+    def bind_values(self, value, indices=None, *, sizes=()):
         """Guard current source metadata; return a fresh wire-symbol mapping."""
         if self.indexed:
             if indices is None:
                 raise GuardError('index_operand_required')
             return dict(self._indexed_metadata_binder(_tensor_spec(value), _tensor_spec(indices)))
-        return dict(self._metadata_binder(_tensor_spec(value)))
+        sizes = tuple(sizes)
+        if any(type(n) is not int or not 0 < n < 2**63 for n in sizes):
+            raise GuardError("positive_extent")
+        return dict(self._metadata_binder(_tensor_spec(value), sizes))
 
     @cached_property
     def decoded_plan(self):
@@ -732,7 +742,11 @@ def _admit(recipe, mlir, plan, manifest):
     )
     if typed:
         expected_fields += ("stages", "fills", "parameters")
+    if recipe.size_inputs:
+        expected_fields += ("size_inputs",)
     _exact_keys(manifest, expected_fields, "success")
+    if recipe.size_inputs and manifest["size_inputs"] != list(recipe.size_inputs):
+        raise RuntimeError("compiler manifest shape inputs do not match the recipe")
     compiler = _validate_base(manifest, schema)
     if manifest["status"] != "ok" or _integer(manifest["plan_count"], "plan_count") != 1:
         raise RuntimeError("compiler manifest does not describe exactly one successful plan")
@@ -764,6 +778,10 @@ def _admit(recipe, mlir, plan, manifest):
         raise RuntimeError("compiler manifest input digest mismatch")
     sources = symbol_sources(recipe.source.shape)
     source_by_name = {source.name: source for source in sources}
+    for axis, name in enumerate(recipe.size_inputs):
+        source_by_name[name] = SymbolSource(name, axis, operand="size")
+    if set(source_by_name) != set(symbols):
+        raise RuntimeError("compiler manifest does not bind every input dimension")
     return CompiledRecipe(
         recipe,
         plan,
@@ -872,6 +890,7 @@ def _encode_recipe(recipe):
         "destination": _encode_descriptor(recipe.destination),
         "direction": recipe.direction,
         "operations": operations,
+        **({"size_inputs": list(recipe.size_inputs)} if recipe.size_inputs else {}),
         "source": _encode_descriptor(recipe.source),
     }
 
@@ -912,7 +931,13 @@ def _decode_param(value, where):
 def _decode_recipe(value):
     from .recipe import Fill
 
-    _exact_keys(value, ("source", "operations", "destination", "direction"), "recipe")
+    if type(value) is not dict:
+        raise RuntimeError("compiled recipe must be an object")
+    sizes = value.get("size_inputs", [])
+    if type(sizes) is not list or any(type(name) is not str for name in sizes):
+        raise RuntimeError("compiled recipe has invalid size inputs")
+    fields = ("source", "operations", "destination", "direction")
+    _exact_keys(value, (*fields, "size_inputs") if sizes else fields, "recipe")
     if type(value["operations"]) is not list:
         raise RuntimeError("compiled recipe operations must be an array")
     direction = _string(value["direction"], "recipe.direction")
@@ -980,5 +1005,5 @@ def _decode_recipe(value):
         _decode_descriptor(value["source"], "recipe.source"),
         tuple(operations),
         _decode_descriptor(value["destination"], "recipe.destination"),
-        direction,
+        direction, tuple(sizes),
     )

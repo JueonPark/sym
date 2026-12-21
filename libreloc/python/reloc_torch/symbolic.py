@@ -172,6 +172,34 @@ def product(shape):
     return reduce(mul, shape, Const(1))
 
 
+def same_padded_shape(expected, actual):
+    """Account for Torch collecting terms such as width + (target - width).
+
+    Retain the original expression in the plan so checked binding still
+    evaluates the intermediate operations and both signed widths.
+    """
+    def coefficients(value):
+        terms = {}
+
+        def collect(expr, scale):
+            match expression(expr):
+                case Add(left, right):
+                    collect(left, scale)
+                    collect(right, scale)
+                case Mul(Const(k), arg) | Mul(arg, Const(k)):
+                    collect(arg, scale * k)
+                case Const(k):
+                    terms[None] = terms.get(None, 0) + scale * k
+                case atom:
+                    terms[atom] = terms.get(atom, 0) + scale
+
+        collect(value, 1)
+        return {k: v for k, v in terms.items() if v}
+
+    return len(expected) == len(actual) and all(
+        coefficients(lhs) == coefficients(rhs) for lhs, rhs in zip(expected, actual))
+
+
 def dense_strides(shape):
     strides, running = [], Const(1)
     for dim in reversed(shape):
@@ -222,7 +250,16 @@ def operation_shape(shape, operation):
             if not 0 <= axis < len(shape):
                 raise UnsupportedSymbolicExpr('invalid padding axis')
             result = list(shape)
-            result[axis] = add(add(shape[axis], lo), hi)
+            if isinstance(lo, Const) and isinstance(hi, Const):
+                result[axis] = add(add(shape[axis], lo), hi)
+            else:
+                # Match PadOp's (extent + lo) + hi grouping. Flattening a
+                # subtraction across the extent can cancel a guarded symbol.
+                extent = expression(shape[axis])
+                for width in (lo, hi):
+                    if width != Const(0):
+                        extent = Add(extent, expression(width))
+                result[axis] = extent
             return tuple(result)
     raise UnsupportedSymbolicExpr('unknown operation')
 

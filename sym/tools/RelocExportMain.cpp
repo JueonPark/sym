@@ -523,7 +523,33 @@ int main(int argc, char **argv) {
     return unsupported(
         "unsupported_signature",
         "expected one block, one result, and one source with optional indices");
-  bool indexedSignature = function.getNumArguments() == 2;
+  // A shape-only operand witnesses named sizes in the binding contract.
+  // It has no payload and must never be consumed as an index or data tensor.
+  bool shapeInput = function.getNumArguments() == 2 &&
+                    function.getArgAttrOfType<UnitAttr>(1, "reloc.shape_input");
+  SmallVector<StringRef> sizeNames;
+  if (shapeInput) {
+    auto sizes =
+        dyn_cast<sym::SymbolicTensorType>(function.getArgument(1).getType());
+    if (!sizes || !sizes.getElementType().isInteger(64) ||
+        sizes.getShape().empty() ||
+        !llvm::all_of(sizes.getShape(),
+                      [](Attribute extent) {
+                        return isa<sym::SymbolExprAttr>(extent);
+                      }) ||
+        !function.getArgument(1).use_empty() ||
+        !function->getAttrOfType<reloc::ContractAttr>("reloc.contract"))
+      return unsupported(
+          "unsupported_signature",
+          "expected unused contracted shape input with named dimensions");
+    for (Attribute dim : sizes.getShape()) {
+      StringRef name = cast<sym::SymbolExprAttr>(dim).getName();
+      if (llvm::is_contained(sizeNames, name))
+        return unsupported("unsupported_signature", "duplicate shape input");
+      sizeNames.push_back(name);
+    }
+  }
+  bool indexedSignature = function.getNumArguments() == 2 && !shapeInput;
   if (indexedSignature && !indexedPlans)
     return unsupported("indexed_unsupported",
                        "index selection needs --indexed");
@@ -534,6 +560,11 @@ int main(int argc, char **argv) {
   if (!source || !destination)
     return unsupported("unsupported_signature",
                        "input and result must be symbolic tensors");
+  for (Attribute dim : source.getShape())
+    if (auto symbol = dyn_cast<sym::SymbolExprAttr>(dim);
+        symbol && llvm::is_contained(sizeNames, symbol.getName()))
+      return unsupported("unsupported_signature",
+                         "shape input repeats a source dimension");
   // Validate every intermediate too, before PlanBuilder can assert on rank 0.
   auto validateType = [&](Type type) -> StringRef {
     auto tensor = dyn_cast<sym::SymbolicTensorType>(type);
@@ -736,6 +767,15 @@ int main(int argc, char **argv) {
   for (const auto &name : symbolNames)
     symbols.push_back(name);
   auto meta = typedResult ? baseManifest("ok", 2, 1) : baseManifest("ok");
+  if (shapeInput) {
+    json::Array sizeInputs;
+    for (StringRef name : sizeNames) {
+      if (!llvm::is_contained(symbolNames, name))
+        return unsupported("unsupported_signature", "unused shape input");
+      sizeInputs.push_back(name);
+    }
+    meta["size_inputs"] = std::move(sizeInputs);
+  }
   meta["plan_count"] = 1;
   meta["symbols"] = std::move(symbols);
   meta["logical_source"] = std::move(logicalSource);
