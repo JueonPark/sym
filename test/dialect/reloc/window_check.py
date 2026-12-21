@@ -53,3 +53,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run.returncode == 2, run.stderr
     assert json.loads(manifest.read_text())['reason'] == 'window_unsupported'
     assert not plan.exists()
+
+    # The opt-in exporter must encode the displacement of the same IR.
+    manifest.unlink()
+    subprocess.run([sys.argv[1], ir, '--output', plan, '--manifest', manifest,
+                    '--windows'], check=True)
+    meta = json.loads(manifest.read_text())
+    assert plan.read_bytes()[:12] == b'RPLN\x03' + bytes(7)
+    assert (meta['schema_version'], meta['wire_version']) == (4, 3)
+    assert meta['results'] == [dict(input=0, base=expected[-1][0], typed=False,
+                                    dtype='float32', shape=[2, 4])]

@@ -3,6 +3,7 @@
 #include "reloc/Decode.h"
 #include "reloc/TypedValue.h"
 #include "reloc/Version.h"
+#include "reloc/Window.h"
 
 #include <cmath>
 #include <cstring>
@@ -1009,6 +1010,67 @@ IndexedDecodeResult decodeIndexedPlan(const uint8_t *data, size_t size) {
     return reader.error();
   }
   return plan;
+}
+
+std::variant<WindowProgram, DecodeError, BindError>
+WindowProgram::load(const uint8_t *data, size_t size) {
+  ByteReader reader(data, size);
+  std::vector<std::string> symbols;
+  uint32_t inputs, count;
+  if (!parseHeader(reader, data, kWindowWireFormatVersion, symbols) ||
+      !reader.readCount(inputs, "input count") ||
+      !reader.readCount(count, "window count"))
+    return reader.error();
+  // Each record needs a slot, base, rank, at least one extent, length
+  // and an embedded header. All source slots must be used.
+  if (!symbols.empty() || !inputs || inputs > count ||
+      count > reader.remaining() / 40)
+    return DecodeError{reader.offset(), "invalid static window signature"};
+  WindowProgram program;
+  program.sources.resize(inputs);
+  for (uint32_t i = 0; i < count; ++i) {
+    WindowResult result{};
+    uint32_t rank, length;
+    if (!reader.readU32(result.input) || !reader.readI64(result.base) ||
+        !reader.readCount(rank, "window rank"))
+      return reader.error();
+    if (result.input >= inputs || result.base < 0 || !rank || rank > 64)
+      return DecodeError{reader.offset(), "invalid window input, base or rank"};
+    result.tensor.shape.resize(rank);
+    for (auto &extent : result.tensor.shape)
+      if (!reader.readI64(extent))
+        return reader.error();
+    if (!reader.readCount(length, "window plan length"))
+      return reader.error();
+    const auto start = reader.offset();
+    const auto version = peekWireVersion(data + start, length);
+    std::optional<std::string> error;
+    if (version == kWireFormatVersion) {
+      auto decoded = decodePlan(data + start, length);
+      if (auto *e = std::get_if<DecodeError>(&decoded))
+        return DecodeError{start + e->offset, e->message};
+      error = program.append(std::move(result),
+                             std::get<RelocationPlan>(decoded), nullptr);
+    } else if (version == kTypedWireFormatVersion) {
+      auto decoded = decodeTypedPlan(data + start, length);
+      if (auto *e = std::get_if<DecodeError>(&decoded))
+        return DecodeError{start + e->offset, e->message};
+      auto &plan = std::get<TypedRelocationPlan>(decoded);
+      result.typed = true;
+      error = program.append(std::move(result), plan.layout, &plan);
+    } else
+      return DecodeError{start, "expected embedded layout or typed plan"};
+    if (error)
+      return BindError{*error};
+    if (!reader.skip(length))
+      return reader.error();
+  }
+  if (reader.remaining())
+    return DecodeError{reader.offset(), "trailing window data"};
+  for (const auto &source : program.sources)
+    if (!source.width)
+      return BindError{"unused window input"};
+  return program;
 }
 
 } // namespace reloc

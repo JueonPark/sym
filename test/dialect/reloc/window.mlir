@@ -15,6 +15,17 @@ func.func @step_transpose(%x: !sym.tensor<[11, 6], f32>) -> !sym.tensor<[6, 4], 
   return %1 : !sym.tensor<[6, 4], f32>
 }
 
+// Python x[1::2, 2::3] selects the two axes independently.
+// CHECK-LABEL: func.func @slice_two_axes
+// CHECK: reloc.window_plan_result %{{.*}} base 8
+// CHECK-SAME: extent = 5, src_stride = 12, dst_stride = 2
+// CHECK-SAME: extent = 2, src_stride = 3, dst_stride = 1
+func.func @slice_two_axes(%x: !sym.tensor<[11, 6], f32>) -> !sym.tensor<[5, 2], f32> {
+  %0 = reloc.window %x axis 0 start 1 count 5 step 2 : !sym.tensor<[11, 6], f32> -> !sym.tensor<[5, 6], f32>
+  %1 = reloc.window %0 axis 1 start 2 count 2 step 3 : !sym.tensor<[5, 6], f32> -> !sym.tensor<[5, 2], f32>
+  return %1 : !sym.tensor<[5, 2], f32>
+}
+
 // CHECK-LABEL: func.func @nested
 // CHECK: reloc.window_plan_result %{{.*}} base 3
 // CHECK-SAME: extent = 2, src_stride = 6, dst_stride = 1

@@ -24,6 +24,7 @@ FRONTEND_IDENTITY = "reloc_torch/1"
 WIRE_VERSION = 0
 TYPED_WIRE_VERSION = 1
 INDEXED_WIRE_VERSION = 2
+WINDOW_WIRE_VERSION = 3
 DEFAULT_CAPACITY = 128
 
 
@@ -53,7 +54,9 @@ def artifact_key(
     # Each artifact kind includes its wire version in the cache identity.
     typed = recipe.typed
     if wire_version is None:
-        wire_version = INDEXED_WIRE_VERSION if recipe.indexed else (TYPED_WIRE_VERSION if typed else WIRE_VERSION)
+        wire_version = (WINDOW_WIRE_VERSION if recipe.windowed else
+                        INDEXED_WIRE_VERSION if recipe.indexed else
+                        TYPED_WIRE_VERSION if typed else WIRE_VERSION)
     return ArtifactKey(
         recipe.canonical_identity,
         str(frontend_identity),
@@ -63,7 +66,7 @@ def artifact_key(
         "dense",
         recipe.direction,
         bool(blocking),
-        "indexed" if recipe.indexed else ("typed" if typed else "layout_only"),
+        "window" if recipe.windowed else "indexed" if recipe.indexed else ("typed" if typed else "layout_only"),
         str(runtime_capability),
     )
 
