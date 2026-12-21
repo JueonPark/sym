@@ -17,7 +17,7 @@ import threading
 import weakref
 
 from . import compat
-from .artifact import UnsupportedRecipe
+from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
 from .recipe import Recipe, TensorSpec
@@ -293,7 +293,28 @@ class RelocBackend:
             compiler_identity=self.compiler.identity,
             runtime_capability=self.runtime.capability_identity,
         )
-        return self._cache.get_or_compile(key, lambda: self.compiler.compile(recipe), self.diagnostics)
+
+        def compile_checked():
+            from .compiler import CompilerClient
+
+            compiled = self.compiler.compile(recipe)
+            if not isinstance(compiled, CompiledRecipe) or not compiled.plan_bytes:
+                raise UnsupportedRecipe("missing_artifact", "no compiled plan for this recipe")
+            if compiled.recipe != recipe or compiled.wire_version != key.wire_version:
+                raise UnsupportedRecipe("invalid_artifact", "compiled recipe or wire version mismatch")
+            # CompilerClient admits both fresh and disk-backed artifacts. Apply
+            # the same decoder and manifest checks to injected compiler results
+            # before caching them or registering a handle.
+            if type(self.compiler) is not CompilerClient:
+                try:
+                    checked = CompiledRecipe.from_bytes(compiled.to_bytes())
+                except (RuntimeError, ValueError, TypeError, KeyError) as error:
+                    raise UnsupportedRecipe("invalid_artifact", str(error)) from error
+                if checked != compiled:
+                    raise UnsupportedRecipe("invalid_artifact", "compiled metadata mismatch")
+            return compiled
+
+        return self._cache.get_or_compile(key, compile_checked, self.diagnostics)
 
     def eager_entry(self, src, device, original, direction=None):
         """Identity entry for an eligible eager transfer of the current source descriptor."""
@@ -365,6 +386,10 @@ class RelocBackend:
         registrations = []
         replaced = 0
         for candidate in candidates:
+            self.diagnostics.increment("fx_matches")
+            if not isinstance(getattr(candidate, "recipe", None), Recipe):
+                self.diagnostics.record_fold_failure("missing_recipe")
+                continue
             # Cheap structural checks first, on the untouched graph; compile
             # and copy only for a region that can actually be replaced.
             reason = _region_reason(originals, candidate)
@@ -374,7 +399,7 @@ class RelocBackend:
             try:
                 compiled = self.compile_recipe(candidate.recipe)
             except UnsupportedRecipe as error:
-                self.diagnostics.record_exclusion(error.reason)
+                self.diagnostics.record_fold_failure(error.reason)
                 continue
             if graph is None:
                 graph = copy.deepcopy(gm.graph)
@@ -403,6 +428,7 @@ class RelocBackend:
                 closed_event=self._execution_closed,
                 indexed=candidate.index is not None,
             )
+            entry.fx_region = True
             with self._lock:
                 self._require_open()
                 registration = self._registry.register(entry)

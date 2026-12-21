@@ -174,6 +174,9 @@ class AutomaticPreparedExecution:
             elif (opts.get('gather_pool') is not None or opts.get('min_pinned_bytes') is not None
                   or opts.get('n_streams', 1) != 1 or opts.get('gather_threads', 8) == 0):
                 bypass = 'transfer_options'
+            elif compiled.recipe.windowed:
+                # Prepared layout templates do not carry a displaced source.
+                bypass = 'window_source'
             elif compiled.recipe.direction != 'h2d':
                 bypass = 'direction'
             if bypass is not None:

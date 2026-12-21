@@ -54,6 +54,10 @@ llvm::cl::opt<bool>
     indexedPlans("indexed",
                  llvm::cl::desc("Admit dimension-0 index selection with "
                                 "optional cast (wire v2, schema 3)."));
+llvm::cl::opt<bool> windowPlans(
+    "windows",
+    llvm::cl::desc(
+        "Export complete static window regions (wire v3, schema 4)."));
 // Attribution mode (bench/beat_torch): export the raw fold output without
 // plan canonicalization. Same transfer, same wire format and manifest; the
 // manifest does not record the mode, so consumers that must tell the two
@@ -371,6 +375,96 @@ json::Array parameterDeclarations(reloc::TypedPlanAttr plan) {
   }
   return out;
 }
+// Validate the entire original region before folding. Block arguments can
+// feed multiple chains, but intermediates and results have exactly one use.
+int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
+                  StringRef inputHash,
+                  llvm::function_ref<int(StringRef, StringRef)> unsupported) {
+  if (function.isExternal() || !llvm::hasSingleElement(function.getBody()) ||
+      !function.getNumArguments() || !function.getNumResults())
+    return unsupported("window_signature",
+                       "expected a nonempty single-block window region");
+  auto supported = [](Type t) {
+    auto tensor = dyn_cast<sym::SymbolicTensorType>(t);
+    return tensor && tensor.getShape().size() <= 64 &&
+           (tensor.getElementType().isF32() ||
+            tensor.getElementType().isF16()) &&
+           reloc::staticElementCount(tensor).has_value();
+  };
+  for (auto arg : function.getArguments())
+    if (!supported(arg.getType()) || arg.use_empty())
+      return unsupported("window_input",
+                         "expected live static f16/f32 input tensors");
+  auto &block = function.front();
+  auto ret = dyn_cast<func::ReturnOp>(block.getTerminator());
+  if (!ret)
+    return unsupported("window_signature", "expected func.return");
+  for (auto &op : block.without_terminator()) {
+    if (!isa<reloc::WindowOp, reloc::TransposeOp, reloc::ReshapeOp,
+             reloc::PadOp, reloc::CastOp>(op))
+      return unsupported(
+          "window_operation",
+          "expected original window, layout and cast operations");
+    if (isa<reloc::CastOp>(op) && !typedPlans)
+      return unsupported("typed_unsupported", "window casts require --typed");
+    if (!supported(op.getResult(0).getType()) || op.hasAttr("reloc.fallback") ||
+        !op.getResult(0).hasOneUse())
+      return unsupported(
+          "window_chain",
+          "expected independent bounded chains without fallback markers");
+  }
+  PassManager passes(module.getContext());
+  reloc::RelocFoldPassOptions options;
+  options.canonicalize = !noCanonicalize;
+  passes.addPass(reloc::createRelocFoldPass(options));
+  if (failed(passes.run(module)) || failed(verify(module)))
+    return 1;
+  for (Operation &op : block.without_terminator())
+    if (!isa<reloc::WindowPlanResultOp>(op)) {
+      auto reason = op.getAttrOfType<StringAttr>("reloc.fallback_reason");
+      return unsupported(reason ? reason.getValue() : StringRef("window_chain"),
+                         "every result must fold to a complete window");
+    }
+  auto describe = [](Type t) {
+    auto tensor = cast<sym::SymbolicTensorType>(t);
+    json::Array dims;
+    for (auto dim : tensor.getShape())
+      dims.push_back(cast<sym::ConstantExprAttr>(dim).getValue());
+    return json::Object{{"shape", std::move(dims)},
+                        {"dtype", dtype(tensor.getElementType())}};
+  };
+  json::Array inputs, results;
+  for (auto arg : function.getArguments())
+    inputs.push_back(describe(arg.getType()));
+  SmallVector<reloc::WindowPlanResultOp> plans;
+  for (Value result : ret.getOperands()) {
+    auto op = result.getDefiningOp<reloc::WindowPlanResultOp>();
+    if (!op || !isa<BlockArgument>(op.getInput()) || !result.hasOneUse())
+      return unsupported("window_chain",
+                         "each return must be a distinct window rooted at a "
+                         "function argument");
+    auto entry = describe(result.getType());
+    entry["input"] =
+        static_cast<int64_t>(cast<BlockArgument>(op.getInput()).getArgNumber());
+    entry["base"] = op.getBase();
+    entry["typed"] = isa<reloc::TypedPlanAttr>(op.getPlan());
+    results.push_back(std::move(entry));
+    plans.push_back(op);
+  }
+  auto encoded = reloc::encodeWindowPlans(function.getNumArguments(), plans,
+                                          function.getLoc());
+  if (failed(encoded))
+    return 1;
+  StringRef blob(reinterpret_cast<const char *>(encoded->data()),
+                 encoded->size());
+  auto meta = baseManifest("ok", 4, 3);
+  meta["inputs"] = std::move(inputs);
+  meta["results"] = std::move(results);
+  meta["plan_count"] = static_cast<int64_t>(plans.size());
+  meta["plan_sha256"] = digest(blob);
+  meta["input_sha256"] = inputHash;
+  return outputs.publish(std::move(meta), blob) ? 0 : 1;
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -420,7 +514,9 @@ int main(int argc, char **argv) {
       contract && !contract.hasImplicitLayoutsAndNoGuards())
     return unsupported(
         "binding_contract",
-        "wire v0-v2 require implicit dense layouts and no additional guards");
+        "wire formats require implicit dense layouts and no additional guards");
+  if (windowPlans)
+    return exportWindows(*module, function, outputs, inputHash, unsupported);
   if (function.isExternal() || !llvm::hasSingleElement(function.getBody()) ||
       (function.getNumArguments() != 1 && function.getNumArguments() != 2) ||
       function.getNumResults() != 1)

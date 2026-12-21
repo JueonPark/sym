@@ -10,10 +10,11 @@ checked against the recipe's value transforms and against the plan the
 runtime decoded. The portable serialization carries `format_version` 1 for
 layout-only, 2 for typed artifacts and 3 for indexed artifacts (manifest
 schema 3 / wire v2). Indexed admission also verifies both operand descriptors
-against the decoded plan. A loader accepts all three formats.
+against the decoded plan. Format 4 admits static window transfers through
+the wire v3 decoder and checks the composed address map.
 """
 from functools import cached_property, lru_cache
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import base64
 import hashlib
 import json
@@ -33,6 +34,7 @@ from .recipe import (
     Reshape,
     TensorSpec,
     Transpose,
+    Window,
 )
 from .symbolic import (
     Add,
@@ -102,6 +104,8 @@ class CompiledRecipe:
     logical_destination: TensorSpec
     manifest: dict
     parameters: tuple[ParameterDeclaration, ...] = ()
+    # Per-load provenance only. Never serialized or part of recipe identity.
+    _disk_hit: bool = field(default=False, compare=False, repr=False)
 
     @property
     def typed(self):
@@ -164,6 +168,8 @@ class CompiledRecipe:
     def decoded_plan(self):
         """Immutable decoded wire metadata, owned for this artifact's lifetime."""
         import pyreloc
+        if self.wire_version == 3:
+            return pyreloc.load_window_program(self.plan_bytes)
         if self.indexed:
             return pyreloc.load_indexed_plan(self.plan_bytes)
         return (pyreloc.load_typed_plan if self.typed else pyreloc.load_plan)(self.plan_bytes)
@@ -184,6 +190,8 @@ class CompiledRecipe:
     def bind_layout(self, bindings):
         import pyreloc
 
+        if self.wire_version == 3:
+            raise UnsupportedRecipe("window_source_required", "bind the checked window and its source together")
         key = ("layout", tuple(sorted(bindings.items())))
         bound = self._execution_templates.get(key)
         if bound is None:
@@ -229,7 +237,7 @@ class CompiledRecipe:
     def to_bytes(self):
         """Serialize portable metadata and plan bytes without live FX/Torch state."""
         payload = {
-            "format_version": 3 if self.indexed else (2 if self.typed else 1),
+            "format_version": self.wire_version + 1,
             "manifest": self.manifest,
             "plan_base64": base64.b64encode(self.plan_bytes).decode("ascii"),
             "recipe": _encode_recipe(self.recipe),
@@ -244,7 +252,7 @@ class CompiledRecipe:
             raise RuntimeError("malformed compiled recipe serialization") from error
         _exact_keys(payload, ("format_version", "manifest", "plan_base64", "recipe"), "artifact")
         version = _integer(payload["format_version"], "artifact format_version")
-        if version not in (1, 2, 3):
+        if version not in (1, 2, 3, 4):
             raise RuntimeError("compiled recipe format version mismatch")
         if type(payload["plan_base64"]) is not str:
             raise RuntimeError("compiled recipe plan_base64 must be a string")
@@ -253,15 +261,15 @@ class CompiledRecipe:
         except (ValueError, base64.binascii.Error) as error:
             raise RuntimeError("compiled recipe has invalid plan bytes") from error
         recipe = _decode_recipe(payload["recipe"])
-        # Format 1 is layout-only, 2 typed, 3 indexed; the kind must match.
-        if version != (3 if recipe.indexed else (2 if recipe.typed else 1)):
+        # Format 1 is layout-only, 2 typed, 3 indexed, 4 windowed.
+        if version != (4 if recipe.windowed else 3 if recipe.indexed else 2 if recipe.typed else 1):
             raise RuntimeError("compiled recipe format version does not match its recipe")
         mlir = emit_mlir(recipe).encode("utf-8")
         # v0-v2 artifacts written before contract attributes hash the old
         # function header. Reproduce that exact spelling only on load. Both
         # spellings still pass through the same manifest and wire checks.
         manifest = payload["manifest"]
-        if isinstance(manifest, dict) and manifest.get("input_sha256") != hashlib.sha256(mlir).hexdigest():
+        if not recipe.windowed and isinstance(manifest, dict) and manifest.get("input_sha256") != hashlib.sha256(mlir).hexdigest():
             mlir = emit_mlir(recipe, include_contract=False).encode("utf-8")
         return _admit(recipe, mlir, plan, manifest)
 
@@ -720,6 +728,9 @@ def _validate_typed_sections(recipe, manifest, symbols, decoded):
 
 
 def _admit(recipe, mlir, plan, manifest):
+    if recipe.windowed:
+        from .window_artifact import admit_transfer
+        return admit_transfer(recipe, mlir, plan, manifest)
     if recipe.indexed:
         from .indexed_artifact import admit
         return admit(recipe, mlir, plan, manifest)
@@ -840,7 +851,10 @@ def _encode_param(param):
 def _encode_recipe(recipe):
     operations = []
     for operation in recipe.operations:
-        if isinstance(operation, IndexSelect):
+        if isinstance(operation, Window):
+            operations.append(dict(kind="window", axis=operation.axis, start=operation.start,
+                                   count=operation.count, step=operation.step))
+        elif isinstance(operation, IndexSelect):
             operations.append({'kind': 'index_select', 'axis': operation.axis,
                                'indices': _encode_descriptor(operation.indices)})
         elif isinstance(operation, Transpose):
@@ -935,7 +949,10 @@ def _decode_recipe(value):
             raise RuntimeError("compiled recipe has invalid operation")
         kind = item["kind"]
         try:
-            if kind == 'index_select':
+            if kind == "window":
+                _exact_keys(item, ("kind", "axis", "start", "count", "step"), "window")
+                operations.append(Window(item["axis"], item["start"], item["count"], item["step"]))
+            elif kind == 'index_select':
                 _exact_keys(item, ('kind', 'axis', 'indices'), 'index_select')
                 operations.append(IndexSelect(_parse_descriptor(item['indices'], 'indices', index=True),
                                               _integer(item['axis'], 'index_select axis')))

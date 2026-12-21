@@ -35,6 +35,7 @@ from ._pyreloc import (  # noqa: F401
     IndexedPlanHandle,
     IndexedBoundPlan,
     load_indexed_plan,
+    load_window_program,
     bind_indexed,
     bind_indexed_from_pointer,
     prepare_typed_program,

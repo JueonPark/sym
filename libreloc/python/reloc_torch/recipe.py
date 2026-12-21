@@ -63,6 +63,21 @@ class BindingContract:
 
 
 @dataclass(frozen=True)
+class Window:
+    """Normalized positive-step selection in current logical coordinates."""
+    axis: int
+    start: int
+    count: int
+    step: int
+
+    def __post_init__(self):
+        values = (self.axis, self.start, self.count, self.step)
+        if (any(type(n) is not int or not 0 <= n < 2**63 for n in values)
+                or not self.count or not self.step):
+            raise ValueError("expected a normalized nonempty positive-step window")
+
+
+@dataclass(frozen=True)
 class Transpose:
     perm: tuple[int, ...]
 
@@ -186,13 +201,13 @@ class Dequantize:
 
 
 TYPED_OPERATIONS = (Cast, Quantize, Dequantize)
-LAYOUT_OPERATIONS = (Transpose, Reshape, Pad)
+LAYOUT_OPERATIONS = (Transpose, Reshape, Pad, Window)
 
 
 @dataclass(frozen=True)
 class Recipe:
     source: TensorSpec
-    operations: tuple[Transpose | Reshape | Pad | Cast | Quantize | Dequantize | IndexSelect, ...]
+    operations: tuple[Transpose | Reshape | Pad | Cast | Quantize | Dequantize | IndexSelect | Window, ...]
     destination: TensorSpec
     direction: str
     # Named dimensions supplied by the graph, without an additional data read.
@@ -225,6 +240,10 @@ class Recipe:
     @property
     def indexed(self):
         return any(isinstance(op, IndexSelect) for op in self.operations)
+
+    @property
+    def windowed(self):
+        return any(isinstance(op, Window) for op in self.operations)
 
     @property
     def parameter_bindings(self):

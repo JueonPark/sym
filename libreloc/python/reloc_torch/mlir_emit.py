@@ -1,6 +1,6 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
 from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, IndexSelect, Pad, Quantize, Reshape,
-                     Transpose)
+                     Transpose, Window)
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
 
@@ -134,6 +134,8 @@ def emit_mlir(recipe, *, include_contract=True):
         if target_dtype not in _DTYPES:
             raise UnsupportedSymbolicExpr('unsupported dtype')
         match op:
+            case Window(axis, start, count, step):
+                text = f'reloc.window {value} axis {axis} start {start} count {count} step {step}'
             case IndexSelect(_, axis):
                 text = f'reloc.index_select {value}, %indices axis {axis}'
             case Transpose(perm):
