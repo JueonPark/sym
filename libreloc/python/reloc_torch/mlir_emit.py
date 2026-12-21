@@ -118,6 +118,11 @@ def emit_mlir(recipe, *, include_contract=True):
             raise UnsupportedSymbolicExpr('index operand must describe a dense snapshot')
         index_type = _type(index.shape, {'int32': 'i32', 'int64': 'i64'}[index.dtype])
     extra = '' if index_type is None else f', %indices: {index_type}'
+    if recipe.size_inputs:
+        if not include_contract:
+            raise UnsupportedSymbolicExpr("shape input requires a binding contract")
+        sizes = recipe.contract.inputs[1]
+        extra = f', %sizes: {_type(sizes.shape, "i64")} {{reloc.shape_input}}'
     # The pre-contract spelling is used only to revalidate saved inputs.
     attrs = f' attributes {{reloc.contract = {emit_contract(recipe.contract)}}}' if include_contract else ''
     lines = [f'func.func @torch_relocation(%x: {source_type}{extra}) -> {result_type}{attrs} {{']

@@ -453,8 +453,13 @@ def _insert_transfer(graph, root, tail, compiled, handle, device, parameters=(),
     import torch
     from .ops import OP, TYPED_OP, INDEX_SELECT_OP
 
+    size_count = len(compiled.recipe.size_inputs)
+    sizes, parameters = parameters[:size_count], parameters[size_count:]
     symbol_nodes = {}
     for source in compiled.symbol_sources:
+        if source.operand == 'size':
+            symbol_nodes[source.name] = sizes[source.axis]
+            continue
         operand = index if source.operand == 'indices' else root
         symbol_nodes[source.name] = graph.call_function(torch.ops.aten.sym_size.int, (operand, source.axis))
 

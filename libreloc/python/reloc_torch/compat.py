@@ -308,6 +308,7 @@ class SymbolicContext:
     def __init__(self):
         self._symbols = {}
         self.sources = ()
+        self.size_nodes = {}
 
     @classmethod
     def from_tensor(cls, tensor):
@@ -342,6 +343,39 @@ class SymbolicContext:
                 sources.append(SymbolSource(f's{index}', axis, (), operand))
         context.sources = tuple(sources)
         return context
+
+    def add_pad_sizes(self, node):
+        """Bind external dimensions only at a scalar FX input or a size read."""
+        import torch
+        import sympy
+        from .symbolic import Symbol, SymbolSource
+
+        seen = set()
+
+        def visit(arg):
+            if arg in seen:
+                return
+            seen.add(arg)
+            value = graph_value(arg)
+            if not isinstance(value, torch.SymInt):
+                return
+            if arg.op != "placeholder" and arg.target is not torch.ops.aten.sym_size.int:
+                if fx_kind(arg) == "scalar":
+                    for child in arg.all_input_nodes:
+                        visit(child)
+                return
+            env, expr = value.node.shape_env, value.node.expr
+            if (env is None or not isinstance(expr, sympy.Symbol)
+                    or expr not in env.backed_var_to_val or (env, expr) in self._symbols):
+                return
+            number = len(self.sources)
+            name = f"s{number}"
+            self._symbols[env, expr] = number
+            self.sources += (SymbolSource(name, len(self.size_nodes), operand="size"),)
+            self.size_nodes[arg.name] = Symbol(name)
+
+        for arg in node.all_input_nodes:
+            visit(arg)
 
     def expression(self, value, *, positive=()):
         import sympy

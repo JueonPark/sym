@@ -51,9 +51,9 @@ class Candidate:
     # fake metadata so a rewrite never depends on metadata being present on
     # the caller's original graph nodes.
     device: object = None
-    # C4: graph nodes (placeholders or attributes) whose tensor values are the
-    # recipe's runtime parameters, in the recipe's declaration order; the
-    # original callable takes them after the scalar placeholders.
+    # Graph operands in declaration order. Size witnesses are scalar FX
+    # nodes, followed by the typed recipe's tensor parameters. The saved
+    # original also gets the witnesses through its symbolic bindings.
     parameters: tuple = ()
     # A CPU int32/int64 row index operand declared by the recipe's IndexSelect.
     index: str | None = None
@@ -446,11 +446,14 @@ def _recipe(root, members):
                     strides = None
         elif kind == 'pad':
             _require(compat.dtype_name(value.dtype) == current_dtype, 'typed_transform_unavailable')
+            context.add_pad_sizes(node)
             widths = opts['pad']
-            _require(len(widths) % 2 == 0 and len(widths) <= 2 * len(shape) and all(type(w) is int and w >= 0 for w in widths), 'unsupported_padding')
+            _require(len(widths) % 2 == 0 and len(widths) <= 2 * len(shape), 'unsupported_padding')
+            widths = tuple(context.expression(w) for w in widths)
+            _require(all(not isinstance(w, Const) or w.value >= 0 for w in widths), 'unsupported_padding')
             fill = _fill(current_dtype, opts.get('value', 0))
             for i in range(len(widths) // 2):
-                op = Pad(len(shape) - 1 - i, Const(widths[2*i]), Const(widths[2*i+1]), fill)
+                op = Pad(len(shape) - 1 - i, widths[2*i], widths[2*i+1], fill)
                 operations.append(op)
                 shape = operation_shape(shape, op)
             strides, offset = dense_strides(shape), Const(0)
@@ -480,11 +483,18 @@ def _recipe(root, members):
     # rewrite a positive extent N into Max(1,N) in dense strides; positivity is
     # an explicit bind_recipe guard, not a shape hint read here.
     actual = context.tensor_spec(compat.graph_value(members[-1]), require_dense=False, positive_shape=shape)
-    _require(actual.shape == shape, 'unsupported_symbolic_expr')
-    _require(actual.strides == strides and actual.offset == offset, 'destination_layout')
+    if actual.shape != shape and any(isinstance(op, Pad) for op in operations):
+        from .symbolic import same_padded_shape
+        _require(same_padded_shape(shape, actual.shape), 'unsupported_symbolic_expr')
+        _require(actual.strides == dense_strides(actual.shape) and actual.offset == offset,
+                 'destination_layout')
+    else:
+        _require(actual.shape == shape, 'unsupported_symbolic_expr')
+        _require(actual.strides == strides and actual.offset == offset, 'destination_layout')
     _require(actual.dtype == current_dtype, 'typed_transform_unavailable')
     destination = TensorSpec(shape, strides, offset, current_dtype)
-    recipe = Recipe(src, tuple(operations), destination, direction)
+    recipe = Recipe(src, tuple(operations), destination, direction,
+                    tuple(size.name for size in context.size_nodes.values()))
     ordered = tuple(parameters[binding.name] for binding in recipe.parameter_bindings)
     return recipe, context, tuple(dict.fromkeys(extent_guards)), ordered
 
@@ -502,6 +512,9 @@ def _extract(gm, root, members, context, parameters):
     external, dependencies = [], set()
     def visit(node):
         if node in mapping or node in dependencies or node in parameter_set:
+            return
+        if node.name in context.size_nodes:
+            external.append((node, context.size_nodes[node.name]))
             return
         if node.op == 'placeholder':
             value = compat.graph_value(node)
@@ -618,7 +631,7 @@ def import_graph(gm, example_inputs=None):
                                           [originals[p.name] for p in parameters])
             candidates.append(Candidate(root.name, members[-1].name, tuple(n.name for n in members), recipe, context.sources, bindings, original, extent_guards,
                                         compat.graph_value(members[-1]).device,
-                                        () if indexed else tuple(p.name for p in parameters),
+                                        () if indexed else (*context.size_nodes, *(p.name for p in parameters)),
                                         parameters[0].name if indexed else None))
         except (_Reject, UnsupportedSymbolicExpr) as error:
             exclusions.append(Exclusion(transfer.name, error.reason))

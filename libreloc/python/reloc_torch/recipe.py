@@ -195,16 +195,26 @@ class Recipe:
     operations: tuple[Transpose | Reshape | Pad | Cast | Quantize | Dequantize | IndexSelect, ...]
     destination: TensorSpec
     direction: str
+    # Named dimensions supplied by the graph, without an additional data read.
+    size_inputs: tuple[str, ...] = ()
 
     @property
     def contract(self):
         indices = tuple(op.indices for op in self.operations if isinstance(op, IndexSelect))
+        if self.size_inputs:
+            from .symbolic import Const, Symbol, dense_strides
+            shape = tuple(Symbol(name) for name in self.size_inputs)
+            if indices or len(set(shape)) != len(shape) or set(shape).intersection(self.source.shape):
+                raise ValueError("expected independent size inputs")
+            sizes = TensorSpec(shape, dense_strides(shape), Const(0), "int64")
+            return BindingContract((self.source, sizes), (self.destination,))
         return BindingContract((self.source, *indices), (self.destination,))
 
     @property
     def canonical_identity(self):
         """Hashable identity; construct expressions with canonical source symbols."""
-        return self.source, self.operations, self.destination, self.direction
+        identity = self.source, self.operations, self.destination, self.direction
+        return (*identity, self.size_inputs) if self.size_inputs else identity
 
     @property
     def typed(self):

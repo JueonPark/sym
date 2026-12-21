@@ -559,7 +559,7 @@ def _derived_symbols(entry, src):
     values = []
     for name in entry.compiled.symbols:
         source = next((s for s in entry.compiled.symbol_sources if s.name == name), None)
-        if source is None or source.axis >= src.dim():
+        if source is None or source.operand == 'size' or source.axis >= src.dim():
             return None
         values.append(int(src.shape[source.axis]))
     return values
@@ -619,6 +619,12 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
             if entry.indexed:
                 from .index_select import bind_index_select
                 bindings = bind_index_select(entry.compiled, src, parameters[0])
+            elif entry.compiled.recipe.size_inputs:
+                if symbols is None or len(symbols) != len(entry.compiled.symbols):
+                    raise RuntimeError("symbolic padding requires all size inputs")
+                supplied = dict(zip(entry.compiled.symbols, symbols))
+                sizes = tuple(int(supplied[name]) for name in entry.compiled.recipe.size_inputs)
+                bindings = entry.compiled.bind_values(src, sizes=sizes)
             else:
                 bindings = bind_symbols(entry.compiled, src)
             destination = destination_descriptor(entry.compiled, bindings, device)
