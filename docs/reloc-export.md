@@ -57,6 +57,19 @@ arguments and results. The verifier checks arity, shape and element type
 against the signature. A missing stride list denotes canonical row-major
 storage. Offsets default to zero. Both use elements as their unit.
 
+A second argument marked `{reloc.shape_input}` supplies sizes only. For
+example, a pad can compute `target - w` from a source dimension `w` and
+`%sizes: !sym.tensor<["target"], i64> {reloc.shape_input}`. Its contract
+must declare the matching descriptor. The argument has no SSA uses and
+requires no storage or transfer. Its dimensions must be distinct symbols
+that occur in the plan and are independent of the source dimensions.
+
+For these functions the manifest also carries `size_inputs` in descriptor
+order. The frontend binds these positive dimensions from the graph's scalar
+size reads on each call. Wire symbol order is still given by `symbols`.
+`reloc.pad` keeps the signed width expressions in the plan. A negative width
+returns to the original Torch region before any output allocation or launch.
+
 ```mlir
 func.func private @example(!sym.tensor<[N, 4], f32>, !sym.tensor<[K], i64>)
     -> (!sym.tensor<[K], i64>, !sym.tensor<[4, N], f32>) attributes {

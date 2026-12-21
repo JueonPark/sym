@@ -104,13 +104,13 @@ def test_unsupported_pad_stays_in_fx(fn):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("after_transfer", [False, True])
-def test_dynamic_pad_one_capture_and_crop_fallback(cuda_device, after_transfer):
+@pytest.mark.parametrize("after_transfer, prepared", [(False, False), (True, False), (True, True)])
+def test_dynamic_pad_one_capture_and_crop_fallback(cuda_device, after_transfer, prepared):
     def run(x, target):
         if after_transfer:
             return pad(x.to("cuda:0"), widths(x, target), value=3.5)
         return pad(x, widths(x, target), value=3.5).to("cuda:0")
-    backend = RelocBackend(compute_backend="inductor")
+    backend = RelocBackend(compute_backend="inductor", prepared_execution=prepared)
     try:
         with torch.no_grad(), torch.cuda.stream(torch.cuda.Stream()):
             compiled = torch.compile(run, backend=backend, fullgraph=True, dynamic=True)
@@ -124,6 +124,8 @@ def test_dynamic_pad_one_capture_and_crop_fallback(cuda_device, after_transfer):
             assert stats["dynamo_compiles"] == stats["plan_compiles"] == stats["replaced_regions"] == 1
             assert stats["runtime_executions"] == 4
             assert stats["fallbacks"] == {"padding": 1}
+            if prepared:
+                assert stats["prepared_execution"]["legacy_bypasses"]["size_inputs"] == 4
     finally:
         backend.close()
 

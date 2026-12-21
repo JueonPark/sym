@@ -28,6 +28,15 @@ def inputs(h, w, height, width):
 def reuse():
     backend = RelocBackend(compute_backend="inductor")
 
+    reports = []
+    record = backend.diagnostics.record_staging
+
+    def record_staging(rows):
+        reports.extend(rows)
+        record(rows)
+
+    backend.diagnostics.record_staging = record_staging
+
     def capture(gm, args):
         region, = import_graph(gm, args).candidates
         print(json.dumps({"mlir": emit_mlir(region.recipe)}))
@@ -39,13 +48,14 @@ def reuse():
             run = torch.compile(transfer, backend=capture, fullgraph=True, dynamic=True)
             for dims in [(721, 1279, 800, 1344), (989, 655, 1024, 672), (743, 1189, 743, 1189),
                          (721, 1279, 720, 1344)]:
+                reports.clear()
                 args = inputs(*dims)
                 out = run(*args)
                 torch.testing.assert_close(out, transfer(*args), rtol=0, atol=0, check_stride=True)
                 keys = ("dynamo_compiles", "plan_compiles", "replaced_regions", "runtime_executions",
                         "fallbacks", "staging_decisions")
                 stats = backend.stats()
-                print(json.dumps(dict(dims=dims, input_bytes=args[0].nbytes, output_bytes=out.nbytes,
+                print(json.dumps(dict(dims=dims, staging=reports, input_bytes=args[0].nbytes, output_bytes=out.nbytes,
                                       **{k: stats[k] for k in keys})))
     finally:
         backend.close()
