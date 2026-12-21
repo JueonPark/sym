@@ -133,6 +133,7 @@ def normalize_graph(gm, example_inputs=None):
                     'select_bounds', 'select_symbolic', 'rank_zero',
                     'unrecognized_fx_target', 'metadata_unavailable', 'unsupported_padding',
                     'unsupported_view_dimension', 'unsupported_indexing', 'unsupported_slice_step',
+                    'narrow_argument', 'narrow_bounds', 'symbolic_window',
                 } else 'normalization_failed'
                 value = None
         if value is not None:

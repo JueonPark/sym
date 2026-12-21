@@ -13,6 +13,16 @@ COUNTERS = (
     "inductor_compiles",
     "inductor_compile_failures",
     "inductor_executions",
+    "fx_matches",
+    "artifact_cache_hits",
+    "disk_cache_hits",
+    "rejection_cache_hits",
+    "folded_executions",
+    "native_executions",
+    "python_executions",
+    "triton_executions",
+    "custom_executions",
+    "torch_executions",
     "plan_compiles",
     "symbol_binds",
     "cache_hits",
@@ -31,6 +41,7 @@ class Diagnostics:
     def __init__(self):
         self._lock = threading.Lock()
         self._counters = dict.fromkeys(COUNTERS, 0)
+        self.fold_failures = Counter()
         self.fallbacks = Counter()
         self.exclusions = Counter()
         self.redispatches = Counter()
@@ -50,6 +61,31 @@ class Diagnostics:
             if name not in self._counters:
                 raise KeyError(name)
             self._counters[name] += amount
+
+    def record_fold_failure(self, reason):
+        with self._lock:
+            self.fold_failures[str(reason)] += 1
+            self.exclusions[str(reason)] += 1
+
+    def record_execution(self, kind, *, fx_region):
+        """Count verified results. Only a native FX launch is a folded execution."""
+        if kind not in ("native", "python", "triton", "torch"):
+            kind = "custom"
+        with self._lock:
+            self._counters[kind + "_executions"] += 1
+            if fx_region and kind == "native":
+                self._counters["folded_executions"] += 1
+
+    def record_cache_hit(self, source):
+        with self._lock:
+            if source != "disk":
+                self._counters["cache_hits"] += 1  # historical in-memory lookups
+            if source == "rejection":
+                self._counters["rejection_cache_hits"] += 1
+            else:
+                self._counters["artifact_cache_hits"] += 1
+                if source == "disk":
+                    self._counters["disk_cache_hits"] += 1
 
     def record_fallback(self, reason):
         with self._lock:
@@ -74,6 +110,7 @@ class Diagnostics:
     def snapshot(self):
         with self._lock:
             result = dict(self._counters)
+            result["fold_failures"] = dict(self.fold_failures)
             result["fallbacks"] = dict(self.fallbacks)
             result["exclusions"] = dict(self.exclusions)
             result["redispatches"] = dict(self.redispatches)

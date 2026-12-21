@@ -492,10 +492,13 @@ def test_compiled_transfer_rewrites_and_falls_back_correctly_through_the_product
     assert stats["dynamo_compiles"] >= 1
     assert stats["plan_compiles"] == 1
     assert stats["replaced_regions"] >= 1
+    assert stats["fx_matches"] >= stats["replaced_regions"]
+    assert stats["folded_executions"] == stats["native_executions"]
     if production_backend.runtime.available:
-        assert stats["runtime_executions"] >= 2
+        assert stats["folded_executions"] == stats["runtime_executions"] >= 2
     else:
         assert stats["runtime_executions"] == 0
+        assert stats["folded_executions"] == 0
         assert stats["fallbacks"]["runtime_unavailable"] >= 2
 
 
@@ -641,3 +644,114 @@ def test_parameters_are_eligible_only_under_no_grad(cpu_backend):
 
         assert source_reason(source) is None
     assert source_reason(source) == "requires_grad"
+
+
+def attribution_case(compiler, runtime):
+    def original(x):
+        return x.transpose(0, 1).contiguous()
+    gm = capture(original)
+    recipe, sources = transpose_recipe()
+    importer = cpu_candidate(gm, original, recipe, sources, ("transpose", "clone"))
+    owner = backend_module().RelocBackend(compiler=compiler, runtime=runtime, importer=importer)
+    return owner, gm
+
+
+@pytest.mark.parametrize("failure", ["missing_artifact", "invalid_artifact", "fold_unsupported"])
+def test_fold_failure_preserves_fx_without_launch(compiler, counting_runtime, failure):
+    from dataclasses import replace
+    from reloc_torch import UnsupportedRecipe
+
+    class Broken:
+        identity = "test-compiler"
+
+        def compile(self, recipe):
+            if failure == "missing_artifact":
+                return None
+            if failure == "fold_unsupported":
+                raise UnsupportedRecipe(failure, "test rejection")
+            return replace(compiler.compile(recipe), plan_bytes=b"truncated")
+
+    backend, gm = attribution_case(Broken(), counting_runtime)
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    for _ in range(2):
+        fn = backend(gm, None)
+        assert fn.rewritten is gm
+        assert torch.equal(fn(x), x.T.contiguous())
+    stats = backend.stats()
+    assert stats["fx_matches"] == 2
+    assert stats["fold_failures"] == {failure: 2}
+    assert stats["artifact_cache_hits"] == stats["replaced_regions"] == 0
+    assert stats["folded_executions"] == stats["live_handles"] == 0
+    assert stats["rejection_cache_hits"] == int(failure == "fold_unsupported")
+    assert counting_runtime.executions == counting_runtime.preflights == 0
+    backend.close()
+
+
+def test_attribution_memory_and_persistent_hits(compiler, counting_runtime, tmp_path, monkeypatch):
+    from reloc_torch import CompilerClient
+
+    first = CompilerClient(compiler.executable, cache_dir=tmp_path)
+    cold, gm = attribution_case(first, counting_runtime)
+    cold(gm, None)
+    assert cold.stats()["plan_compiles"] == 1
+    cold.close()
+    warm = CompilerClient(compiler.executable, cache_dir=tmp_path)
+    monkeypatch.setattr(warm, "_compile", lambda _: pytest.fail("unexpected compiler launch"))
+    backend, gm = attribution_case(warm, counting_runtime)
+    fn = backend(gm, None)
+    backend(gm, None)
+    stats = backend.stats()
+    assert stats["plan_compiles"] == stats["folded_executions"] == 0
+    assert stats["artifact_cache_hits"] == stats["replaced_regions"] == 2
+    assert stats["disk_cache_hits"] == stats["cache_hits"] == 1
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    assert torch.equal(fn(x), x.T.contiguous())
+    assert torch.equal(fn(x[:, ::2]), x[:, ::2].T.contiguous())
+    stats = backend.stats()
+    assert stats["native_executions"] == stats["folded_executions"] == 1
+    assert stats["fallbacks"] == {"unsupported_layout": 1}
+    backend.close()
+
+
+@pytest.mark.parametrize("kind", ["python", "triton", "custom"])
+def test_adapter_attribution_does_not_claim_native_execution(compiler, kind):
+    class OtherRuntime(CountingRuntime):
+        execution_kind = kind
+
+        def execute(self, call):
+            return call.src.T.contiguous()
+
+    backend, gm = attribution_case(compiler, OtherRuntime())
+    backend(gm, None)(torch.ones(3, 4))
+    stats = backend.stats()
+    assert stats[kind + "_executions"] == 1
+    assert stats["folded_executions"] == stats["native_executions"] == 0
+    backend.close()
+
+
+def test_callback_without_recipe_is_never_registered(compiler, counting_runtime):
+    from types import SimpleNamespace
+    from reloc_torch.fx_import import ImportReport
+
+    gm = capture(lambda x: x.T.contiguous())
+    callback = SimpleNamespace(original=lambda x: pytest.fail("unexpected callback"))
+    backend = backend_module().RelocBackend(
+        compiler=compiler, runtime=counting_runtime,
+        importer=lambda graph, inputs: ImportReport((callback,), ()))
+    fn = backend(gm, None)
+    assert fn.rewritten is gm
+    stats = backend.stats()
+    assert stats["fold_failures"] == {"missing_recipe": 1}
+    assert stats["plan_compiles"] == stats["live_handles"] == 0
+    backend.close()
+
+
+def test_failed_adapter_launch_does_not_count_as_folded(compiler):
+    runtime = CountingRuntime(fail_execution=RuntimeError("test launch failure"))
+    backend, gm = attribution_case(compiler, runtime)
+    with pytest.raises(RuntimeError, match="test launch failure"):
+        backend(gm, None)(torch.ones(3, 4))
+    stats = backend.stats()
+    assert stats["runtime_executions"] == 1
+    assert stats["folded_executions"] == stats["native_executions"] == 0
+    backend.close()
