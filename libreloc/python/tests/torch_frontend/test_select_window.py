@@ -77,6 +77,15 @@ def test_select_errors_are_not_clipped(fn):
         backend.close()
 
 
+def test_odd_inner_stride_after_select(compiler):
+    x = torch.ones(4, 2, 5)
+    _, report = capture(lambda x: x[::2, -1, ::2].to("cuda"), x)
+    region, = report.candidates
+    artifact = compiler.compile(region.recipe)
+    assert artifact.manifest["results"][0]["base"] == 5
+    assert artifact.decoded_plan.transfer_axes == ([2, 3], [20, 2])
+
+
 def test_mutation_of_another_selected_alias_blocks_folding():
     def mutated(x):
         other = x[:, 0]
@@ -106,14 +115,17 @@ def test_scalar_advanced_and_escaping_indices():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("fn", [plane, lambda x: x[:, 1].to("cuda:0"), lambda x: x[-1].to("cuda:0")])
+@pytest.mark.parametrize("fn", [
+    plane, lambda x: x[:, 1].to("cuda:0"), lambda x: x[-1].to("cuda:0"),
+    lambda x: x[::2, -1, ::2].to("cuda:0"),
+])
 def test_selected_plane_h2d(fn, cuda_device):
     backend = RelocBackend(compute_backend="inductor")
     try:
         with torch.no_grad(), torch.cuda.stream(torch.cuda.Stream()):
             run = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
             for delta in (0, 17):
-                x = torch.arange(120, dtype=torch.float32).reshape(5, 4, 6) + delta
+                x = torch.arange(100, dtype=torch.float32).reshape(5, 4, 5) + delta
                 torch.testing.assert_close(run(x), fn(x), rtol=0, atol=0, check_stride=True)
         stats = backend.stats()
         assert stats["plan_compiles"] == stats["replaced_regions"] == 1

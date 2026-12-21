@@ -403,9 +403,16 @@ LogicalResult mlir::reloc::foldReshape(PlanBuilder &plan,
       for (size_t p = i; p < iEnd; ++p)
         if (plan.findPad(static_cast<int64_t>(p)))
           return failure(); // pad folded into a merged axis: inexpressible
-      for (size_t p = i; p + 1 < iEnd; ++p)
-        if (!contiguousCompatible(old[p], old[p + 1], ctx))
-          return failure();
+      // [1, N] -> [N] drops a coordinate that can only be zero. Its
+      // stride need not equal N times the inner stride (e.g. x[-1, ::2]
+      // from an odd-width row). Keep the contiguity proof for other merges.
+      bool dropsUnit = numOld == 2 && numNew == 1 &&
+                       proveEqual(old[i].extent, one) == Proof::Proven;
+      if (!dropsUnit) {
+        for (size_t p = i; p + 1 < iEnd; ++p)
+          if (!contiguousCompatible(old[p], old[p + 1], ctx))
+            return failure();
+      }
       Attribute mergedStride = old[iEnd - 1].srcStride;
       if (numNew == 1)
         newAxes.push_back({"", targetShape[j], mergedStride});
