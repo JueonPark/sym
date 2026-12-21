@@ -56,6 +56,48 @@ std::optional<int64_t> constantSize(Attribute expr) {
 }
 } // namespace
 
+static LogicalResult verifyBatch(Operation *op) {
+  auto batch = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  auto dims = batch.getShape();
+  if (op->getNumOperands() == 0 || !staticElementCount(batch) ||
+      dims.size() < 2 || constantSize(dims.front()) != op->getNumOperands())
+    return op->emitOpError("expected bounded batch with one slot per input");
+  for (auto value : op->getOperands()) {
+    auto input = cast<sym::SymbolicTensorType>(value.getType());
+    if (input.getShape() != dims.drop_front() ||
+        input.getElementType() != batch.getElementType())
+      return op->emitOpError("slot shape or dtype differs from the batch");
+  }
+  return success();
+}
+
+LogicalResult StackOp::verify() {
+  if (getAxis() != 0)
+    return emitOpError("requires normalized leading axis");
+  return verifyBatch(*this);
+}
+
+LogicalResult StackPlanOp::verify() {
+  if (failed(verifyBatch(*this)))
+    return failure();
+  if (getOffsets().size() != getNumOperands())
+    return emitOpError("expected one byte offset per slot");
+  auto batch = cast<sym::SymbolicTensorType>(getResult().getType());
+  int64_t bytes = *staticElementCount(batch) *
+                  (batch.getElementType().getIntOrFloatBitWidth() / 8);
+  int64_t width = bytes / getNumOperands();
+  for (auto [i, input] : llvm::enumerate(getInputs())) {
+    auto plan = input.getDefiningOp<WindowPlanResultOp>();
+    if (!plan || !input.hasOneUse() || plan.getBase() != 0 ||
+        !isa<PlanAttr>(plan.getPlan()))
+      return emitOpError("expected non-escaping, undisplaced layout plans");
+    if (getOffsets()[i] != static_cast<int64_t>(i) * width)
+      return emitOpError(
+          "slots must cover the batch in order without gaps or overlap");
+  }
+  return success();
+}
+
 LogicalResult WindowPlanResultOp::verify() {
   auto typed = dyn_cast<TypedPlanAttr>(getPlan());
   auto layout = typed ? typed.getLayout() : dyn_cast<PlanAttr>(getPlan());

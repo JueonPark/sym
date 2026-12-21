@@ -676,6 +676,14 @@ PYBIND11_MODULE(_pyreloc, m) {
                   "window is not a single layout-only transfer");
             return py::make_tuple(layout->extents, layout->srcStrides);
           })
+      .def("stack_layouts",
+           [](const reloc::WindowProgram &program,
+              const std::vector<int64_t> &offsets) {
+             auto bound = program.stackLayouts(offsets);
+             if (auto *error = std::get_if<reloc::BindError>(&bound))
+               throw BindException(error->message);
+             return std::get<std::vector<reloc::BoundPlan>>(std::move(bound));
+           })
       .def("bind_source",
            [](const reloc::WindowProgram &program,
               const reloc::BufferView &source) {
@@ -700,6 +708,14 @@ PYBIND11_MODULE(_pyreloc, m) {
   });
 
   py::class_<reloc::BoundPlan>(m, "BoundPlan")
+      .def_property_readonly(
+          "pad_regions",
+          [](const reloc::BoundPlan &b) {
+            py::list pads;
+            for (const auto &p : b.padRegions)
+              pads.append(py::make_tuple(p.axis, p.lo, p.hi, p.fillBits));
+            return pads;
+          })
       .def_property_readonly(
           "extents", [](const reloc::BoundPlan &b) { return b.extents; })
       .def_property_readonly(

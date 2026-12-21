@@ -212,4 +212,55 @@ def execute_transfer(request, *, n_buffers=4, n_streams=2, gather_threads=1,
         request._execution_lock.release()
 
 
+def execute_stack(entry, sources, out_shape, device):
+    """Validate every slot before submitting the first blocking H2D."""
+    import torch
+    from .runtime import _fallback, suspend_interception
+
+    if entry.closed:
+        raise RuntimeError("execution entry is closed")
+    artifact = entry.compiled
+    recipe = artifact.recipe
+    spec = recipe.destination
+    shape = tuple(d.value for d in spec.shape)
+    if (len(sources) != len(recipe.slots) or tuple(out_shape) != shape or
+            device.type != "cuda"):
+        raise RuntimeError("stack signature mismatch")
+    promised = ConcreteDescriptor(shape, tuple(s.value for s in spec.strides), spec.dtype, device)
+    with suspend_interception():
+        for source, slot in zip(sources, recipe.slots):
+            reason = source_reason(source)
+            if (reason or source.device.type != "cpu" or compat.dtype_name(source.dtype) != spec.dtype
+                    or tuple(source.shape) != tuple(d.value for d in slot.source.shape)
+                    or source.is_neg() or source.is_conj()):
+                return _fallback(entry, sources[0], (), reason or "stack_source",
+                                 promised, parameters=sources[1:])
+
+        runtime = entry.runtime
+        owner = runtime._prepared_resources()
+        out = torch.empty(shape, dtype=sources[0].dtype, device=device)
+        requests = []
+        for source, bound, offset in zip(sources, artifact.layouts, artifact.offsets, strict=True):
+            view = pyreloc.BufferView(
+                base=out.data_ptr(), capacity_bytes=out.nbytes, offset_bytes=offset,
+                extents=shape[1:], strides=out.stride()[1:], element_size=out.element_size(),
+                kind="cuda", device=out.device.index,
+            )
+            requests.append(pyreloc.make_transfer(
+                bound, _storage_view(source, "host", -1), view, "h2d"))
+
+        # Never replay Torch after a native launch, including on late failure.
+        stream = compat.cuda_stream_handle(out.device)
+        entry.diagnostics.increment("runtime_executions")
+        for source, request in zip(sources, requests):
+            pyreloc.execute_transfer(
+                request, caller_stream=stream, owners=(source, out),
+                resources=owner.native if owner is not None else None,
+                **runtime._transfer_options,
+            )
+            entry.diagnostics.record_staging(request.staging)
+        entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
+        return out
+
+
 __all__ = ("CAPABILITY_IDENTITY", "PreparedTransfer", "execute_transfer", "prepare_transfer")

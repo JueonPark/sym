@@ -79,6 +79,31 @@ def Reloc_WindowPlanResultOp : Reloc_Op<"window_plan_result", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_StackOp : Reloc_Op<"stack", [Pure]> {
+  let summary = "Stack equal static tensors into a fresh leading batch axis";
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, I64Attr:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `axis` $axis attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_StackPlanOp : Reloc_Op<"stack_plan", [Pure]> {
+  let summary = "Place ordered window results at disjoint byte offsets in one batch";
+  let description = [{
+    Window plans describe writes relative to the start of their slots.
+    The offsets partition the fresh dense result in operand order. No
+    intermediate tensor allocation or additional stack copy is implied.
+  }];
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, DenseI64ArrayAttr:$offsets);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `offsets` $offsets attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
 def Reloc_IndexSelectOp : Reloc_Op<"index_select", [Pure]> {
   let summary = "Select rows using a runtime signed integer index tensor";
   let description = [{
