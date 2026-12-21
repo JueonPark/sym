@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from .artifact import _exact_keys, _integer, _validate_base
+from .recipe import StackRecipe
 
 
 @dataclass(frozen=True)
@@ -31,14 +32,15 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def admit_windows(mlir, plan, manifest):
+def admit_windows(mlir, plan, manifest, *, stacked=False):
     """Check both digests and cross-check metadata against the native decoder."""
     import pyreloc
 
     _exact_keys(manifest, ("schema_version", "wire_version", "compiler", "status",
-                           "plan_count", "inputs", "results", "input_sha256", "plan_sha256"),
+                           "plan_count", "inputs", "results", "input_sha256", "plan_sha256",
+                           *(("batch", "offsets") if stacked else ())),
                 "window manifest")
-    _validate_base(manifest, (4, 3))
+    _validate_base(manifest, (5 if stacked else 4, 3))
     if (manifest["status"] != "ok" or
             manifest["input_sha256"] != hashlib.sha256(mlir).hexdigest() or
             manifest["plan_sha256"] != hashlib.sha256(plan).hexdigest()):
@@ -50,6 +52,66 @@ def admit_windows(mlir, plan, manifest):
             _canonical(manifest["results"]) != _canonical(program.results)):
         raise RuntimeError("window manifest does not match decoded program")
     return WindowArtifact(plan, _canonical(manifest), program)
+
+
+@dataclass(frozen=True)
+class StackArtifact:
+    recipe: StackRecipe
+    window: WindowArtifact
+    layouts: tuple
+    offsets: tuple
+
+
+def _check_slot(slot, bound):
+    # Native binding merges adjacent unpadded axes. Reconstruct the ordered
+    # source and destination strides and compare every fill bit at that rank.
+    pads = {op.axis: (op.lo.value, op.hi.value, op.fill.bits) for op in slot.operations
+            if op.lo.value or op.hi.value}
+    extents, src, dst, regions = [], [], [], []
+    run = 1
+    for axis, dim in enumerate(slot.source.shape):
+        run *= dim.value
+        if axis in pads:
+            regions.append((len(extents), *pads[axis]))
+        elif axis + 1 < len(slot.source.shape) and axis + 1 not in pads:
+            continue
+        extents.append(run)
+        src.append(slot.source.strides[axis].value)
+        dst.append(slot.destination.strides[axis].value)
+        run = 1
+    if (bound.extents != extents or bound.src_strides != src or
+            bound.dst_strides != dst or bound.pad_regions != regions):
+        raise RuntimeError("compiled stack map disagrees with the recipe")
+
+
+def admit_stack(recipe, mlir, plan, manifest):
+    import pyreloc
+    from .artifact import UnsupportedRecipe
+
+    try:
+        return _decode_stack(recipe, mlir, plan, manifest)
+    except (RuntimeError, ValueError, TypeError, KeyError,
+            pyreloc.BindError, pyreloc.DecodeError) as error:
+        raise UnsupportedRecipe("invalid_artifact", str(error)) from error
+
+
+def _decode_stack(recipe, mlir, plan, manifest):
+    window = admit_windows(mlir, plan, manifest, stacked=True)
+
+    def describe(spec):
+        return dict(shape=[d.value for d in spec.shape], dtype=spec.dtype)
+
+    expected = [dict(**describe(slot.destination), input=i, typed=False, base=0)
+                for i, slot in enumerate(recipe.slots)]
+    if (_canonical(manifest["batch"]) != _canonical(describe(recipe.destination)) or
+            manifest["inputs"] != [describe(slot.source) for slot in recipe.slots] or
+            manifest["results"] != expected):
+        raise RuntimeError("compiled stack descriptors disagree with the recipe")
+    offsets = tuple(_integer(n, "offset") for n in manifest["offsets"])
+    layouts = tuple(window._program.stack_layouts(offsets))
+    for slot, bound in zip(recipe.slots, layouts, strict=True):
+        _check_slot(slot, bound)
+    return StackArtifact(recipe, window, layouts, offsets)
 
 
 def _axes(shape, strides):

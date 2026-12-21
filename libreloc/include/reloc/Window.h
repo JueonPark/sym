@@ -29,6 +29,10 @@ public:
   const std::vector<WindowTensor> &inputs() const { return sources; }
   const std::vector<WindowResult> &results() const { return destinations; }
 
+  /// Return only ordered, undisplaced layouts covering one dense batch.
+  std::variant<std::vector<BoundPlan>, BindError>
+  stackLayouts(const std::vector<int64_t> &offsets) const;
+
   /// A blocking transfer consumes a single untyped, unpadded result.
   /// Always pair its layout with the displaced view returned by bindSource.
   const BoundPlan *transferLayout() const;

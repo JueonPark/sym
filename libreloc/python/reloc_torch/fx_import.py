@@ -20,7 +20,7 @@ import struct
 
 from . import compat
 from .recipe import (BindingParam, Cast, Dequantize, Fill, InlineParam, IndexSelect, Pad, Recipe, Reshape,
-                     TensorSpec, Transpose, Window)
+                     StackRecipe, TensorSpec, Transpose, Window)
 from .symbolic import (Const, SymbolSource, UnsupportedSymbolicExpr, dense_strides,
                        add, expression, infer_reshape, mul, operation_shape, product)
 
@@ -36,7 +36,7 @@ class Candidate:
     source: str
     tail: str
     members: tuple[str, ...]
-    recipe: Recipe
+    recipe: Recipe | StackRecipe
     symbol_sources: tuple[SymbolSource, ...]
     # External scalar placeholders required by the exact original callable.
     # Each (FX node name, Expr) is evaluable from symbol_sources.
@@ -55,6 +55,7 @@ class Candidate:
     # nodes, followed by the typed recipe's tensor parameters. The saved
     # original also gets the witnesses through its symbolic bindings.
     parameters: tuple = ()
+    # Stack candidates use parameters for the remaining ordered CPU roots.
     # A CPU int32/int64 row index operand declared by the recipe's IndexSelect.
     index: str | None = None
 
@@ -634,7 +635,60 @@ def _indexed_recipe(root, members):
     return Recipe(spec, (IndexSelect(index_spec), *recipe.operations), destination, 'h2d'), ctx, guards, (index,)
 
 
-def import_graph(gm, example_inputs=None):
+def _stack_candidate(gm, nodes, originals, stack, tails):
+    from torch.fx import Graph, GraphModule
+
+    opts = _options(stack)
+    inputs = opts.get('tensors')
+    _require(isinstance(inputs, (list, tuple)) and len(inputs) >= 2 and
+             all(getattr(n, 'name', None) in tails for n in inputs),
+             'stack_inputs')
+    _require(len(set(inputs)) == len(inputs) and all(len(n.users) == 1 for n in inputs),
+             'escaping_intermediate')
+    parts = [tails[n.name] for n in inputs]
+    first = parts[0]
+    spec = first.recipe.destination
+    rank = len(spec.shape) + 1
+    dim = opts.get('dim', 0)
+    _require(type(dim) is int and dim in (0, -rank), 'stack_axis')
+    _require(rank <= 64, 'stack_rank')
+    by_name = {n.name: n for n in nodes}
+    roots = [by_name[p.source] for p in parts]
+    _require(len(set(roots)) == len(roots), 'stack_inputs')
+    for part in parts:
+        slot = part.recipe
+        kinds = [compat.fx_kind(by_name[name]) for name in part.members]
+        _require(slot.direction == 'h2d' and part.device == first.device and
+                 slot.destination == spec and spec.dtype in ('float16', 'float32') and
+                 kinds in (['transfer'], ['transfer', 'pad']) and
+                 all(isinstance(op, Pad) for op in slot.operations), 'stack_layout')
+        _require(not (part.parameters or part.symbol_sources or part.symbolic_bindings or
+                      part.extent_guards or slot.size_inputs) and
+                 all(isinstance(d, Const) and d.value > 0 for d in (*slot.source.shape, *spec.shape)),
+                 'stack_dynamic')
+    names = {name for p in parts for name in p.members}
+    members = [n for n in nodes if n.name in names] + [stack]
+    for root in roots:
+        _safety(nodes, root, members)
+
+    # Save the exact region in stack operand order, even when FX scheduled
+    # transfers in another order. Only the CPU roots cross its boundary.
+    graph = Graph()
+    mapping = {originals[n.name]: graph.placeholder(f'src{i}') for i, n in enumerate(roots)}
+    for member in members:
+        old = originals[member.name]
+        _require(all(n in mapping for n in old.all_input_nodes), 'stack_inputs')
+        mapping[old] = graph.node_copy(old, lambda n: mapping[n])
+    graph.output(mapping[originals[stack.name]])
+    shape = (Const(len(parts)), *spec.shape)
+    target = TensorSpec(shape, dense_strides(shape), Const(0), spec.dtype)
+    recipe = StackRecipe(tuple(p.recipe for p in parts), target)
+    return Candidate(first.source, stack.name, tuple(n.name for n in members), recipe, (), (),
+                     GraphModule(gm, graph), device=first.device,
+                     parameters=tuple(p.source for p in parts[1:]))
+
+
+def import_graph(gm, example_inputs=None, *, fold_stacks=True):
     """Discover safe pure regions without changing gm; compilation is still required."""
     normalized = normalize_graph(gm, example_inputs)
     nodes = list(normalized.graph.nodes)
@@ -688,4 +742,16 @@ def import_graph(gm, example_inputs=None):
                                         parameters[0].name if indexed else None))
         except (_Reject, UnsupportedSymbolicExpr) as error:
             exclusions.append(Exclusion(transfer.name, error.reason))
+    if fold_stacks:
+        tails = {c.tail: c for c in candidates}
+        for stack in nodes:
+            if compat.fx_kind(stack) != 'stack' or 'reloc_reason' in stack.meta:
+                continue
+            try:
+                batch = _stack_candidate(gm, nodes, originals, stack, tails)
+            except _Reject as error:
+                exclusions.append(Exclusion(stack.name, error.reason))
+                continue
+            candidates = [c for c in candidates if c.tail not in batch.members]
+            candidates.append(batch)
     return ImportReport(tuple(candidates), tuple(dict.fromkeys(exclusions)))

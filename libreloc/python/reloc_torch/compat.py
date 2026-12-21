@@ -677,6 +677,7 @@ def fx_kind(node):
         aten.squeeze.default: 'squeeze', aten.squeeze.dim: 'squeeze',
         aten.squeeze.dims: 'squeeze', aten.unsqueeze.default: 'unsqueeze',
         aten.flatten.using_ints: 'flatten',
+        torch.stack: 'stack', aten.stack.default: 'stack',
         aten.index_select.default: 'index_select', torch.index_select: 'index_select',
         aten.clone.default: 'materialize', aten.contiguous.default: 'materialize',
         aten.constant_pad_nd.default: 'pad', aten.sym_size.int: 'scalar',
@@ -755,6 +756,10 @@ def fx_canonical_call(node, source_value):
     overload = quantized_overload(node)
     if overload is not None:
         return overload, node.args, dict(node.kwargs)
+    if kind == 'stack':
+        if 'out' in node.kwargs:
+            raise ValueError('unrecognized_fx_target')
+        return aten.stack.default, node.args, dict(node.kwargs)
     if kind == 'index_select':
         args, kwargs = node.args, dict(node.kwargs)
         if 'out' in kwargs:

@@ -399,9 +399,16 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
   auto ret = dyn_cast<func::ReturnOp>(block.getTerminator());
   if (!ret)
     return unsupported("window_signature", "expected func.return");
+  auto stack = ret.getNumOperands() == 1
+                   ? ret.getOperand(0).getDefiningOp<reloc::StackOp>()
+                   : reloc::StackOp{};
+  bool stacked = static_cast<bool>(stack);
   for (auto &op : block.without_terminator()) {
-    if (!isa<reloc::WindowOp, reloc::TransposeOp, reloc::ReshapeOp,
-             reloc::PadOp, reloc::CastOp>(op))
+    if (stacked) {
+      if (&op != stack.getOperation() && !isa<reloc::PadOp>(op))
+        return unsupported("stack_chain", "expected only pads before stack");
+    } else if (!isa<reloc::WindowOp, reloc::TransposeOp, reloc::ReshapeOp,
+                    reloc::PadOp, reloc::CastOp>(op))
       return unsupported(
           "window_operation",
           "expected original window, layout and cast operations");
@@ -419,8 +426,12 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
   passes.addPass(reloc::createRelocFoldPass(options));
   if (failed(passes.run(module)) || failed(verify(module)))
     return 1;
+  auto batch = stacked ? ret.getOperand(0).getDefiningOp<reloc::StackPlanOp>()
+                       : reloc::StackPlanOp{};
+  if (stacked && !batch)
+    return unsupported("stack_chain", "expected complete batch placement");
   for (Operation &op : block.without_terminator())
-    if (!isa<reloc::WindowPlanResultOp>(op)) {
+    if (!isa<reloc::WindowPlanResultOp, reloc::StackPlanOp>(op)) {
       auto reason = op.getAttrOfType<StringAttr>("reloc.fallback_reason");
       return unsupported(reason ? reason.getValue() : StringRef("window_chain"),
                          "every result must fold to a complete window");
@@ -437,7 +448,7 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
   for (auto arg : function.getArguments())
     inputs.push_back(describe(arg.getType()));
   SmallVector<reloc::WindowPlanResultOp> plans;
-  for (Value result : ret.getOperands()) {
+  for (Value result : batch ? batch.getInputs() : ret.getOperands()) {
     auto op = result.getDefiningOp<reloc::WindowPlanResultOp>();
     if (!op || !isa<BlockArgument>(op.getInput()) || !result.hasOneUse())
       return unsupported("window_chain",
@@ -457,7 +468,14 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
     return 1;
   StringRef blob(reinterpret_cast<const char *>(encoded->data()),
                  encoded->size());
-  auto meta = baseManifest("ok", 4, 3);
+  auto meta = baseManifest("ok", stacked ? 5 : 4, 3);
+  if (batch) {
+    meta["batch"] = describe(batch.getResult().getType());
+    json::Array offsets;
+    for (int64_t offset : batch.getOffsets())
+      offsets.push_back(offset);
+    meta["offsets"] = std::move(offsets);
+  }
   meta["inputs"] = std::move(inputs);
   meta["results"] = std::move(results);
   meta["plan_count"] = static_cast<int64_t>(plans.size());

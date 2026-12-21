@@ -38,6 +38,14 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   using RelocFoldPassBase::RelocFoldPassBase;
 
   void runOnOperation() override {
+    // A stack owns its pad chains. Prove the whole placement before
+    // ordinary single-result folding can consume any of its operands.
+    SmallVector<StackOp> stacks;
+    getOperation().walk([&](StackOp op) { stacks.push_back(op); });
+    for (StackOp op : stacks)
+      if (failed(processStack(op)))
+        return signalPassFailure();
+
     // Collect tails first: rewriting invalidates walk iteration.
     SmallVector<Operation *> tails;
     getOperation().walk([&](Operation *op) {
@@ -58,7 +66,7 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   /// recorded yet, so re-marking never rewrites the first run's reason).
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
     bool typed = llvm::any_of(chain, [](Operation *op) {
-      return isTypedValueTransformOp(op) || isa<WindowOp>(op);
+      return isTypedValueTransformOp(op) || isa<WindowOp, StackOp>(op);
     });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
@@ -67,6 +75,70 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
         op->setAttr(kFallbackReasonAttrName,
                     StringAttr::get(&getContext(), reason));
     }
+    return success();
+  }
+
+  LogicalResult processStack(StackOp stack) {
+    auto reject = [&] { return markFallback({stack}, "stack_chain"); };
+    if (stack->hasAttr(kFallbackAttrName))
+      return reject();
+    for (auto *parent = stack->getParentOp(); parent;
+         parent = parent->getParentOp()) {
+      auto contract = parent->getAttrOfType<ContractAttr>("reloc.contract");
+      if (contract && !contract.hasImplicitLayoutsAndNoGuards())
+        return reject();
+    }
+
+    SmallVector<Operation *> pads;
+    SmallVector<std::pair<Value, PlanAttr>> plans;
+    for (Value input : stack.getInputs()) {
+      size_t start = pads.size();
+      Value root = input;
+      while (auto pad = root.getDefiningOp<PadOp>()) {
+        if (!root.hasOneUse() || pad->hasAttr(kFallbackAttrName) ||
+            !isa<sym::ConstantExprAttr>(pad.getLo()) ||
+            !isa<sym::ConstantExprAttr>(pad.getHi()))
+          return reject();
+        pads.push_back(pad);
+        root = pad.getInput();
+        if (!staticElementCount(cast<sym::SymbolicTensorType>(root.getType())))
+          return reject();
+      }
+      if (!isa<BlockArgument>(root))
+        return reject();
+      PlanBuilder builder(cast<sym::SymbolicTensorType>(root.getType()));
+      for (Operation *op : llvm::reverse(ArrayRef(pads).drop_front(start)))
+        if (failed(foldChainOp(builder, op)))
+          return reject();
+      for (const PlanPad &pad : builder.pads)
+        if (pad.value != builder.pads.front().value)
+          return reject();
+      PlanAttr plan = builder.finalize(stack.getLoc());
+      if (!plan)
+        return failure();
+      plans.emplace_back(root, plan);
+    }
+
+    // StackOp verification bounds the entire dense byte footprint.
+    auto batch = cast<sym::SymbolicTensorType>(stack.getResult().getType());
+    int64_t bytes = *staticElementCount(batch) *
+                    (batch.getElementType().getIntOrFloatBitWidth() / 8);
+    int64_t slotBytes = bytes / stack.getNumOperands();
+    OpBuilder rewriter(stack);
+    SmallVector<Value> slots;
+    SmallVector<int64_t> offsets;
+    for (auto [i, plan] : llvm::enumerate(plans)) {
+      slots.push_back(rewriter.create<WindowPlanResultOp>(
+          stack.getLoc(), stack.getOperand(i).getType(), plan.first,
+          rewriter.getI64IntegerAttr(0), plan.second));
+      offsets.push_back(i * slotBytes);
+    }
+    auto result = rewriter.create<StackPlanOp>(
+        stack.getLoc(), batch, slots, rewriter.getDenseI64ArrayAttr(offsets));
+    stack.getResult().replaceAllUsesWith(result.getResult());
+    stack.erase();
+    for (Operation *pad : pads)
+      pad->erase();
     return success();
   }
 

@@ -121,6 +121,28 @@ WindowProgram::append(WindowResult result, const RelocationPlan &layout,
   return std::nullopt;
 }
 
+std::variant<std::vector<BoundPlan>, BindError>
+WindowProgram::stackLayouts(const std::vector<int64_t> &offsets) const {
+  if (offsets.empty() || offsets.size() != destinations.size() ||
+      offsets.size() != sources.size())
+    return BindError{"expected one offset per stack input"};
+  const auto &slot = destinations.front().tensor;
+  std::vector<BoundPlan> layouts;
+  int64_t next = 0;
+  for (size_t i = 0; i < offsets.size(); ++i) {
+    const auto &result = destinations[i];
+    auto *layout = std::get_if<BoundPlan>(&programs[i]);
+    if (!layout || result.input != i || result.base != 0 ||
+        result.tensor.shape != slot.shape ||
+        result.tensor.width != slot.width || offsets[i] != next ||
+        layout->totalBytes != slot.bytes || next > INT64_MAX - slot.bytes)
+      return BindError{"invalid stack layout or byte offset"};
+    next += slot.bytes;
+    layouts.push_back(*layout);
+  }
+  return layouts;
+}
+
 const BoundPlan *WindowProgram::transferLayout() const {
   if (programs.size() != 1 || sources.size() != 1)
     return nullptr;
