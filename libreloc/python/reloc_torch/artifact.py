@@ -14,7 +14,7 @@ against the decoded plan. Format 4 admits static window transfers through
 the wire v3 decoder and checks the composed address map.
 """
 from functools import cached_property, lru_cache
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import base64
 import hashlib
 import json
@@ -104,6 +104,8 @@ class CompiledRecipe:
     logical_destination: TensorSpec
     manifest: dict
     parameters: tuple[ParameterDeclaration, ...] = ()
+    # Per-load provenance only. Never serialized or part of recipe identity.
+    _disk_hit: bool = field(default=False, compare=False, repr=False)
 
     @property
     def typed(self):
