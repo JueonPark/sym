@@ -56,6 +56,64 @@ std::optional<int64_t> constantSize(Attribute expr) {
 }
 } // namespace
 
+static LogicalResult verifyConcat(Operation *op, int64_t axis,
+                                  SmallVectorImpl<int64_t> &offsets) {
+  auto result = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  auto shape = result.getShape();
+  if (axis < 0 || static_cast<size_t>(axis) >= shape.size())
+    return op->emitOpError("expected a normalized concat axis");
+  if (op->getNumOperands() < 2 || !staticElementCount(result))
+    return op->emitOpError(
+        "expected bounded static concat with multiple inputs");
+  // The checked output footprint bounds the suffix product and each prefix.
+  int64_t unit = result.getElementType().getIntOrFloatBitWidth() / 8;
+  for (auto dim : shape.drop_front(axis + 1))
+    unit *= *constantSize(dim);
+  int64_t extent = *constantSize(shape[axis]), prefix = 0;
+  for (Value input : op->getOperands()) {
+    auto type = cast<sym::SymbolicTensorType>(input.getType());
+    auto dims = type.getShape();
+    if (!staticElementCount(type) ||
+        type.getElementType() != result.getElementType() ||
+        dims.size() != shape.size() ||
+        dims.take_front(axis) != shape.take_front(axis) ||
+        dims.drop_front(axis + 1) != shape.drop_front(axis + 1))
+      return op->emitOpError("incompatible concat shape or element type");
+    int64_t length = *constantSize(dims[axis]);
+    if (length > extent - prefix)
+      return op->emitOpError("concat segment exceeds the output");
+    offsets.push_back(prefix * unit);
+    prefix += length;
+  }
+  if (prefix != extent)
+    return op->emitOpError("concat segments must cover every row");
+  return success();
+}
+
+LogicalResult ConcatOp::verify() {
+  SmallVector<int64_t> offsets;
+  return getRowOffsets(offsets);
+}
+
+LogicalResult ConcatOp::getRowOffsets(SmallVectorImpl<int64_t> &offsets) {
+  return verifyConcat(*this, getAxis(), offsets);
+}
+
+LogicalResult ConcatPlanOp::verify() {
+  SmallVector<int64_t> offsets;
+  if (failed(verifyConcat(*this, getAxis(), offsets)))
+    return failure();
+  if (getOffsets() != ArrayRef(offsets))
+    return emitOpError("concat byte offsets must partition each row in order");
+  for (Value input : getInputs()) {
+    auto plan = input.getDefiningOp<WindowPlanResultOp>();
+    if (!plan || !input.hasOneUse() || plan.getBase() != 0 ||
+        !isa<PlanAttr>(plan.getPlan()))
+      return emitOpError("expected non-escaping, undisplaced layout plans");
+  }
+  return success();
+}
+
 static LogicalResult verifyBatch(Operation *op) {
   auto batch = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
   auto dims = batch.getShape();

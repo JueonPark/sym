@@ -38,6 +38,12 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   using RelocFoldPassBase::RelocFoldPassBase;
 
   void runOnOperation() override {
+    SmallVector<ConcatOp> concats;
+    getOperation().walk([&](ConcatOp op) { concats.push_back(op); });
+    for (ConcatOp op : concats)
+      if (failed(processConcat(op)))
+        return signalPassFailure();
+
     // A stack owns its pad chains. Prove the whole placement before
     // ordinary single-result folding can consume any of its operands.
     SmallVector<StackOp> stacks;
@@ -66,7 +72,8 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   /// recorded yet, so re-marking never rewrites the first run's reason).
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
     bool typed = llvm::any_of(chain, [](Operation *op) {
-      return isTypedValueTransformOp(op) || isa<WindowOp, StackOp>(op);
+      return isTypedValueTransformOp(op) ||
+             isa<WindowOp, StackOp, ConcatOp>(op);
     });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
@@ -75,6 +82,41 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
         op->setAttr(kFallbackReasonAttrName,
                     StringAttr::get(&getContext(), reason));
     }
+    return success();
+  }
+
+  LogicalResult processConcat(ConcatOp concat) {
+    // This path requires one independent dense input per interval. Leave
+    // producers with more general address maps to their own folding rules.
+    if (concat->hasAttr(kFallbackAttrName) ||
+        llvm::any_of(concat.getInputs(),
+                     [](Value v) { return !isa<BlockArgument>(v); }))
+      return markFallback({concat}, "concat_input");
+    for (auto *parent = concat->getParentOp(); parent;
+         parent = parent->getParentOp()) {
+      auto contract = parent->getAttrOfType<ContractAttr>("reloc.contract");
+      if (contract && !contract.hasImplicitLayoutsAndNoGuards())
+        return markFallback({concat}, "binding_contract");
+    }
+    SmallVector<int64_t> offsets;
+    if (failed(concat.getRowOffsets(offsets)))
+      return failure();
+    OpBuilder builder(concat);
+    SmallVector<Value> segments;
+    for (Value input : concat.getInputs()) {
+      PlanBuilder identity(cast<sym::SymbolicTensorType>(input.getType()));
+      PlanAttr plan = identity.finalize(concat.getLoc());
+      if (!plan)
+        return failure();
+      segments.push_back(builder.create<WindowPlanResultOp>(
+          concat.getLoc(), input.getType(), input, builder.getI64IntegerAttr(0),
+          plan));
+    }
+    auto result = builder.create<ConcatPlanOp>(
+        concat.getLoc(), concat.getResult().getType(), segments,
+        concat.getAxisAttr(), builder.getDenseI64ArrayAttr(offsets));
+    concat.getResult().replaceAllUsesWith(result.getResult());
+    concat.erase();
     return success();
   }
 

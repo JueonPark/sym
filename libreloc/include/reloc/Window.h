@@ -5,6 +5,7 @@
 #include "reloc/Decode.h"
 #include "reloc/Transfer.h"
 #include "reloc/TypedExecute.h"
+#include <memory>
 
 namespace reloc {
 
@@ -21,6 +22,31 @@ struct WindowResult {
   bool typed;
 };
 
+/// Checked row intervals for a fresh, dense concatenation. Widths, offsets
+/// and pitch are in bytes. No invocation pointers are retained.
+class ConcatLayout {
+public:
+  int64_t rows() const { return rowCount; }
+  int64_t pitch() const { return rowPitch; }
+  const std::vector<int64_t> &offsets() const { return prefixes; }
+  std::optional<std::string> execute(const std::vector<BufferView> &inputs,
+                                     const BufferView &output, void *stream,
+                                     std::shared_ptr<void> owners) const;
+
+private:
+  friend class WindowProgram;
+  ConcatLayout() = default;
+#ifdef RELOC_ENABLE_CUDA
+  std::optional<std::string> executeCuda(const std::vector<BufferView> &inputs,
+                                         const BufferView &output, void *stream,
+                                         std::shared_ptr<void> owners) const;
+#endif
+  std::vector<WindowTensor> sources;
+  WindowTensor destination;
+  std::vector<int64_t> prefixes;
+  int64_t rowCount = 1, rowPitch = 0;
+};
+
 /// Immutable, fully bound v3 region. No pointer or invocation state is cached.
 class WindowProgram {
 public:
@@ -28,6 +54,9 @@ public:
   load(const uint8_t *data, size_t size);
   const std::vector<WindowTensor> &inputs() const { return sources; }
   const std::vector<WindowResult> &results() const { return destinations; }
+
+  std::variant<ConcatLayout, BindError>
+  bindConcat(int64_t axis, const std::vector<int64_t> &offsets) const;
 
   /// Return only ordered, undisplaced layouts covering one dense batch.
   std::variant<std::vector<BoundPlan>, BindError>

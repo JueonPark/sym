@@ -4,7 +4,7 @@ import hashlib
 import json
 
 from .artifact import _exact_keys, _integer, _validate_base
-from .recipe import StackRecipe
+from .recipe import ConcatRecipe, PlacementRecipe
 
 
 @dataclass(frozen=True)
@@ -32,15 +32,16 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def admit_windows(mlir, plan, manifest, *, stacked=False):
+def admit_windows(mlir, plan, manifest, *, schema=4):
     """Check both digests and cross-check metadata against the native decoder."""
     import pyreloc
 
     _exact_keys(manifest, ("schema_version", "wire_version", "compiler", "status",
                            "plan_count", "inputs", "results", "input_sha256", "plan_sha256",
-                           *(("batch", "offsets") if stacked else ())),
+                           *(("batch", "offsets") if schema in (5, 6) else ()),
+                           *(("axis",) if schema == 6 else ())),
                 "window manifest")
-    _validate_base(manifest, (5 if stacked else 4, 3))
+    _validate_base(manifest, (schema, 3))
     if (manifest["status"] != "ok" or
             manifest["input_sha256"] != hashlib.sha256(mlir).hexdigest() or
             manifest["plan_sha256"] != hashlib.sha256(plan).hexdigest()):
@@ -55,11 +56,12 @@ def admit_windows(mlir, plan, manifest, *, stacked=False):
 
 
 @dataclass(frozen=True)
-class StackArtifact:
-    recipe: StackRecipe
+class PlacementArtifact:
+    recipe: PlacementRecipe
     window: WindowArtifact
     layouts: tuple
     offsets: tuple
+    concat: object = None
 
 
 def _check_slot(slot, bound):
@@ -84,19 +86,20 @@ def _check_slot(slot, bound):
         raise RuntimeError("compiled stack map disagrees with the recipe")
 
 
-def admit_stack(recipe, mlir, plan, manifest):
+def admit_placement(recipe, mlir, plan, manifest):
     import pyreloc
     from .artifact import UnsupportedRecipe
 
     try:
-        return _decode_stack(recipe, mlir, plan, manifest)
+        return _decode_placement(recipe, mlir, plan, manifest)
     except (RuntimeError, ValueError, TypeError, KeyError,
             pyreloc.BindError, pyreloc.DecodeError) as error:
         raise UnsupportedRecipe("invalid_artifact", str(error)) from error
 
 
-def _decode_stack(recipe, mlir, plan, manifest):
-    window = admit_windows(mlir, plan, manifest, stacked=True)
+def _decode_placement(recipe, mlir, plan, manifest):
+    concat = isinstance(recipe, ConcatRecipe)
+    window = admit_windows(mlir, plan, manifest, schema=6 if concat else 5)
 
     def describe(spec):
         return dict(shape=[d.value for d in spec.shape], dtype=spec.dtype)
@@ -106,12 +109,17 @@ def _decode_stack(recipe, mlir, plan, manifest):
     if (_canonical(manifest["batch"]) != _canonical(describe(recipe.destination)) or
             manifest["inputs"] != [describe(slot.source) for slot in recipe.slots] or
             manifest["results"] != expected):
-        raise RuntimeError("compiled stack descriptors disagree with the recipe")
+        raise RuntimeError("compiled placement descriptors disagree with the recipe")
     offsets = tuple(_integer(n, "offset") for n in manifest["offsets"])
+    if concat:
+        if _integer(manifest["axis"], "axis") != recipe.axis:
+            raise RuntimeError("concat axis disagrees with the recipe")
+        layout = window._program.bind_concat(recipe.axis, offsets)
+        return PlacementArtifact(recipe, window, (), offsets, layout)
     layouts = tuple(window._program.stack_layouts(offsets))
     for slot, bound in zip(recipe.slots, layouts, strict=True):
         _check_slot(slot, bound)
-    return StackArtifact(recipe, window, layouts, offsets)
+    return PlacementArtifact(recipe, window, layouts, offsets)
 
 
 def _axes(shape, strides):

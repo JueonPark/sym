@@ -399,13 +399,16 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
   auto ret = dyn_cast<func::ReturnOp>(block.getTerminator());
   if (!ret)
     return unsupported("window_signature", "expected func.return");
-  auto stack = ret.getNumOperands() == 1
-                   ? ret.getOperand(0).getDefiningOp<reloc::StackOp>()
-                   : reloc::StackOp{};
-  bool stacked = static_cast<bool>(stack);
+  Operation *root =
+      ret.getNumOperands() == 1 ? ret.getOperand(0).getDefiningOp() : nullptr;
+  bool stacked = isa_and_nonnull<reloc::StackOp>(root);
+  bool concatenated = isa_and_nonnull<reloc::ConcatOp>(root);
   for (auto &op : block.without_terminator()) {
-    if (stacked) {
-      if (&op != stack.getOperation() && !isa<reloc::PadOp>(op))
+    if (concatenated) {
+      if (&op != root)
+        return unsupported("concat_input", "expected dense concat arguments");
+    } else if (stacked) {
+      if (&op != root && !isa<reloc::PadOp>(op))
         return unsupported("stack_chain", "expected only pads before stack");
     } else if (!isa<reloc::WindowOp, reloc::TransposeOp, reloc::ReshapeOp,
                     reloc::PadOp, reloc::CastOp>(op))
@@ -428,10 +431,16 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
     return 1;
   auto batch = stacked ? ret.getOperand(0).getDefiningOp<reloc::StackPlanOp>()
                        : reloc::StackPlanOp{};
+  auto concat = concatenated
+                    ? ret.getOperand(0).getDefiningOp<reloc::ConcatPlanOp>()
+                    : reloc::ConcatPlanOp{};
+  if (concatenated && !concat)
+    return unsupported("concat_input", "expected complete concat placement");
   if (stacked && !batch)
     return unsupported("stack_chain", "expected complete batch placement");
   for (Operation &op : block.without_terminator())
-    if (!isa<reloc::WindowPlanResultOp, reloc::StackPlanOp>(op)) {
+    if (!isa<reloc::WindowPlanResultOp, reloc::StackPlanOp,
+             reloc::ConcatPlanOp>(op)) {
       auto reason = op.getAttrOfType<StringAttr>("reloc.fallback_reason");
       return unsupported(reason ? reason.getValue() : StringRef("window_chain"),
                          "every result must fold to a complete window");
@@ -448,7 +457,10 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
   for (auto arg : function.getArguments())
     inputs.push_back(describe(arg.getType()));
   SmallVector<reloc::WindowPlanResultOp> plans;
-  for (Value result : batch ? batch.getInputs() : ret.getOperands()) {
+  auto values = concat  ? concat.getInputs()
+                : batch ? batch.getInputs()
+                        : ret.getOperands();
+  for (Value result : values) {
     auto op = result.getDefiningOp<reloc::WindowPlanResultOp>();
     if (!op || !isa<BlockArgument>(op.getInput()) || !result.hasOneUse())
       return unsupported("window_chain",
@@ -468,11 +480,13 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
     return 1;
   StringRef blob(reinterpret_cast<const char *>(encoded->data()),
                  encoded->size());
-  auto meta = baseManifest("ok", stacked ? 5 : 4, 3);
-  if (batch) {
-    meta["batch"] = describe(batch.getResult().getType());
+  auto meta = baseManifest("ok", concatenated ? 6 : stacked ? 5 : 4, 3);
+  if (batch || concat) {
+    meta["batch"] = describe(ret.getOperand(0).getType());
+    if (concat)
+      meta["axis"] = static_cast<int64_t>(concat.getAxis());
     json::Array offsets;
-    for (int64_t offset : batch.getOffsets())
+    for (int64_t offset : concat ? concat.getOffsets() : batch.getOffsets())
       offsets.push_back(offset);
     meta["offsets"] = std::move(offsets);
   }

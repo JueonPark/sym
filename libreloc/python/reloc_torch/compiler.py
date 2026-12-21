@@ -93,12 +93,12 @@ class CompilerClient:
         return self._binary_digest if self.canonicalize else self._binary_digest + "+no-canonicalize"
 
     def compile(self, recipe):
-        from .recipe import StackRecipe
-        if isinstance(recipe, StackRecipe):
-            from .window_artifact import admit_stack
+        from .recipe import PlacementRecipe
+        if isinstance(recipe, PlacementRecipe):
+            from .window_artifact import admit_placement
             mlir = emit_mlir(recipe).encode()
             plan, manifest = self._export(mlir, ["--windows"])
-            return admit_stack(recipe, mlir, plan, manifest)
+            return admit_placement(recipe, mlir, plan, manifest)
         if self._store is None:
             return self._compile(recipe)
         identity = self._content_identity()

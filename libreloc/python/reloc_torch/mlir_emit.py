@@ -1,6 +1,6 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
 from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, IndexSelect, Pad, Quantize, Reshape,
-                     StackRecipe, Transpose, Window)
+                     ConcatRecipe, PlacementRecipe, Transpose, Window)
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
 
@@ -90,7 +90,7 @@ def emit_contract(contract):
     return f'#reloc.contract<inputs = [{inputs}], outputs = [{outputs}], guards = [{guards}]>'
 
 
-def _emit_stack(recipe):
+def _emit_placement(recipe):
     dtype = _DTYPES[recipe.destination.dtype]
     args = ', '.join(f'%x{i}: {_type(slot.source.shape, dtype)}'
                      for i, slot in enumerate(recipe.slots))
@@ -108,7 +108,8 @@ def _emit_stack(recipe):
             shape, value = target, f'%v{i}_{j}'
         values.append(value)
         types.append(_type(shape, dtype))
-    lines.append(f'  %batch = reloc.stack {", ".join(values)} axis 0 : ({", ".join(types)}) -> {result}')
+    name, axis = ('concat', recipe.axis) if isinstance(recipe, ConcatRecipe) else ('stack', 0)
+    lines.append(f'  %batch = reloc.{name} {", ".join(values)} axis {axis} : ({", ".join(types)}) -> {result}')
     lines.extend([f'  return %batch : {result}', '}'])
     return '\n'.join(lines) + '\n'
 
@@ -119,8 +120,8 @@ def emit_mlir(recipe, *, include_contract=True):
     Layout-only recipes keep one dtype throughout; a typed recipe's dtype
     changes exactly at its value transforms and must end at the destination's.
     """
-    if isinstance(recipe, StackRecipe):
-        return _emit_stack(recipe)
+    if isinstance(recipe, PlacementRecipe):
+        return _emit_placement(recipe)
     if recipe.source.dtype not in _DTYPES or recipe.destination.dtype not in _DTYPES:
         raise UnsupportedSymbolicExpr('unsupported dtype')
     if not recipe.typed and recipe.source.dtype != recipe.destination.dtype:

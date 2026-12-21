@@ -9,7 +9,8 @@ are exact bit patterns (``InlineParam``) or runtime bindings declared by
 name, dtype and extents (``BindingParam``); a recipe never holds a pointer.
 IndexSelect recipes use wire v2, with the physical source and a separate
 index operand descriptor. Index values are supplied at binding, never cached.
-Stack recipes reuse ordered wire-v3 windows with schema-5 batch offsets.
+Stack and concat recipes reuse ordered wire-v3 windows. Schema 5 describes
+leading stack offsets and schema 6 describes per-row concat prefixes.
 """
 from dataclasses import dataclass, field
 from .symbolic import DimensionSource, Expr, contract_sources
@@ -206,8 +207,8 @@ LAYOUT_OPERATIONS = (Transpose, Reshape, Pad, Window)
 
 
 @dataclass(frozen=True)
-class StackRecipe:
-    """A static leading batch of independently padded H2D slots."""
+class PlacementRecipe:
+    """Ordered H2D inputs and one fresh dense destination."""
     slots: tuple["Recipe", ...]
     destination: TensorSpec
     direction = "h2d"
@@ -215,6 +216,17 @@ class StackRecipe:
     @property
     def contract(self):
         return BindingContract(tuple(slot.source for slot in self.slots), (self.destination,))
+
+
+@dataclass(frozen=True)
+class StackRecipe(PlacementRecipe):
+    """A static leading batch of independently padded slots."""
+
+
+@dataclass(frozen=True)
+class ConcatRecipe(PlacementRecipe):
+    """A static concatenation along one normalized axis."""
+    axis: int
 
 
 @dataclass(frozen=True)

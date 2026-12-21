@@ -143,8 +143,7 @@ def _define_index_select():
     return index_select_transfer
 
 
-def _define_stack():
-    name = 'reloc_torch::stack_transfer'
+def _define_placement(name):
     existing = compat.existing_custom_op(name)
     if existing is not None:
         return existing
@@ -152,19 +151,21 @@ def _define_stack():
     @library.custom_op(name, mutates_args=(), schema=(
         '(Tensor[] sources, str handle, SymInt[] out_shape, Device device) -> Tensor'
     ))
-    def stack_transfer(sources, handle, out_shape, device):
-        from .transport import execute_stack
-        return execute_stack(lookup_handle(handle), sources, out_shape, torch.device(device))
+    def placement(sources, handle, out_shape, device):
+        from .transport import execute_placement
+        return execute_placement(lookup_handle(handle), sources, out_shape, torch.device(device))
 
-    @stack_transfer.register_fake
-    def stack_fake(sources, handle, out_shape, device):
+    @placement.register_fake
+    def placement_fake(sources, handle, out_shape, device):
         return torch.empty(out_shape, dtype=sources[0].dtype, device=device)
 
-    stack_transfer.register_autograd(_no_backward, setup_context=_reject_autograd)
-    return stack_transfer
+    placement.register_autograd(_no_backward, setup_context=_reject_autograd)
+    return placement
 
 
-stack_transfer = _define_stack()
+stack_transfer = _define_placement('reloc_torch::stack_transfer')
+concat_transfer = _define_placement('reloc_torch::concat_transfer')
+CONCAT_OP = torch.ops.reloc_torch.concat_transfer.default
 STACK_OP = torch.ops.reloc_torch.stack_transfer.default
 index_select_transfer = _define_index_select()
 INDEX_SELECT_OP = torch.ops.reloc_torch.index_select_transfer.default
@@ -174,4 +175,4 @@ TYPED_OP = torch.ops.reloc_torch.typed_transfer.default
 
 __all__ = ("OP", "QUALIFIED_NAME", "SCHEMA", "TYPED_OP", "TYPED_QUALIFIED_NAME", "TYPED_SCHEMA",
            "transfer", "typed_transfer", "INDEX_SELECT_OP", "index_select_transfer",
-           "STACK_OP", "stack_transfer")
+           "STACK_OP", "stack_transfer", "CONCAT_OP", "concat_transfer")

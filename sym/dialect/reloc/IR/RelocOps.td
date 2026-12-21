@@ -79,6 +79,34 @@ def Reloc_WindowPlanResultOp : Reloc_Op<"window_plan_result", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_ConcatOp : Reloc_Op<"concat", [Pure]> {
+  let summary = "Concatenate ordered dense tensors along a normalized axis";
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, I64Attr:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `axis` $axis attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult getRowOffsets(::llvm::SmallVectorImpl<int64_t> &offsets);
+  }];
+}
+
+def Reloc_ConcatPlanOp : Reloc_Op<"concat_plan", [Pure]> {
+  let summary = "Place each source in a disjoint interval of every output row";
+  let description = [{
+    Flatten dimensions before axis into rows. The remaining dimensions make
+    a contiguous row. Offsets are byte prefixes within a row in input order.
+  }];
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, I64Attr:$axis,
+                       DenseI64ArrayAttr:$offsets);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `axis` $axis `offsets` $offsets attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
 def Reloc_StackOp : Reloc_Op<"stack", [Pure]> {
   let summary = "Stack equal static tensors into a fresh leading batch axis";
   let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, I64Attr:$axis);

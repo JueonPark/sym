@@ -20,7 +20,7 @@ import struct
 
 from . import compat
 from .recipe import (BindingParam, Cast, Dequantize, Fill, InlineParam, IndexSelect, Pad, Recipe, Reshape,
-                     StackRecipe, TensorSpec, Transpose, Window)
+                     ConcatRecipe, PlacementRecipe, StackRecipe, TensorSpec, Transpose, Window)
 from .symbolic import (Const, SymbolSource, UnsupportedSymbolicExpr, dense_strides,
                        add, expression, infer_reshape, mul, operation_shape, product)
 
@@ -36,7 +36,7 @@ class Candidate:
     source: str
     tail: str
     members: tuple[str, ...]
-    recipe: Recipe | StackRecipe
+    recipe: Recipe | PlacementRecipe
     symbol_sources: tuple[SymbolSource, ...]
     # External scalar placeholders required by the exact original callable.
     # Each (FX node name, Expr) is evaluable from symbol_sources.
@@ -55,7 +55,7 @@ class Candidate:
     # nodes, followed by the typed recipe's tensor parameters. The saved
     # original also gets the witnesses through its symbolic bindings.
     parameters: tuple = ()
-    # Stack candidates use parameters for the remaining ordered CPU roots.
+    # Placement candidates use parameters for the remaining ordered CPU roots.
     # A CPU int32/int64 row index operand declared by the recipe's IndexSelect.
     index: str | None = None
 
@@ -131,7 +131,7 @@ def normalize_graph(gm, example_inputs=None):
                 # unsupported call look like an unknown target.
                 reason = str(error)
                 node.meta['reloc_reason'] = reason if reason in {
-                    'select_bounds', 'select_symbolic', 'rank_zero',
+                    'select_bounds', 'select_symbolic', 'rank_zero', 'concat_out', 'concat_axis',
                     'unrecognized_fx_target', 'metadata_unavailable', 'unsupported_padding',
                     'unsupported_view_dimension', 'unsupported_indexing', 'unsupported_slice_step',
                     'narrow_argument', 'narrow_bounds', 'symbolic_window',
@@ -635,60 +635,86 @@ def _indexed_recipe(root, members):
     return Recipe(spec, (IndexSelect(index_spec), *recipe.operations), destination, 'h2d'), ctx, guards, (index,)
 
 
-def _stack_candidate(gm, nodes, originals, stack, tails):
+def _placement_candidate(gm, nodes, originals, join, tails):
     from torch.fx import Graph, GraphModule
 
-    opts = _options(stack)
+    kind = compat.fx_kind(join)
+    concat = kind == 'concat'
+    opts = _options(join)
     inputs = opts.get('tensors')
-    _require(isinstance(inputs, (list, tuple)) and len(inputs) >= 2 and
-             all(getattr(n, 'name', None) in tails for n in inputs),
-             'stack_inputs')
+    _require(isinstance(inputs, (list, tuple)) and len(inputs) >= 2, kind + '_inputs')
+    if concat:
+        # Normalization deliberately drops metadata on unknown producers.
+        # Captured metadata is sufficient to classify a retained GPU cat,
+        # but never authorizes a transfer rewrite.
+        values = [compat.graph_value(originals[n.name]) if 'reloc_reason' in n.meta
+                  else compat.graph_value(n) for n in inputs if hasattr(n, 'meta')]
+        if len(values) == len(inputs) and all(compat.is_tensor(v) for v in values):
+            _require(not any(type(d) is int and d == 0 for v in values for d in v.shape),
+                     'concat_empty')
+            _require(not (all(v.device.type == 'cuda' for v in values) and
+                          all(n.name not in tails and not _moves_device(n) for n in inputs)),
+                     'concat_gpu_only')
+    _require(all(getattr(n, 'name', None) in tails for n in inputs), kind + '_inputs')
     _require(len(set(inputs)) == len(inputs) and all(len(n.users) == 1 for n in inputs),
              'escaping_intermediate')
     parts = [tails[n.name] for n in inputs]
     first = parts[0]
     spec = first.recipe.destination
-    rank = len(spec.shape) + 1
+    rank = len(spec.shape) if concat else len(spec.shape) + 1
     dim = opts.get('dim', 0)
-    _require(type(dim) is int and dim in (0, -rank), 'stack_axis')
-    _require(rank <= 64, 'stack_rank')
+    _require(type(dim) is int and -rank <= dim < rank, kind + '_axis')
+    axis = dim % rank
+    _require(concat or axis == 0, 'stack_axis')
+    _require(rank <= 64, kind + '_rank')
     by_name = {n.name: n for n in nodes}
     roots = [by_name[p.source] for p in parts]
-    _require(len(set(roots)) == len(roots), 'stack_inputs')
+    _require(len(set(roots)) == len(roots), kind + '_inputs')
     for part in parts:
         slot = part.recipe
         kinds = [compat.fx_kind(by_name[name]) for name in part.members]
         _require(slot.direction == 'h2d' and part.device == first.device and
-                 slot.destination == spec and spec.dtype in ('float16', 'float32') and
-                 kinds in (['transfer'], ['transfer', 'pad']) and
-                 all(isinstance(op, Pad) for op in slot.operations), 'stack_layout')
+                 slot.destination.dtype == spec.dtype and spec.dtype in ('float16', 'float32'),
+                 kind + '_layout')
+        if concat:
+            shape = slot.destination.shape
+            _require(kinds == ['transfer'] and not slot.operations and
+                     shape[:axis] == spec.shape[:axis] and shape[axis + 1:] == spec.shape[axis + 1:]
+                     and len(shape) == rank, 'concat_layout')
+        else:
+            _require(slot.destination == spec and kinds in (['transfer'], ['transfer', 'pad']) and
+                     all(isinstance(op, Pad) for op in slot.operations), 'stack_layout')
         _require(not (part.parameters or part.symbol_sources or part.symbolic_bindings or
                       part.extent_guards or slot.size_inputs) and
-                 all(isinstance(d, Const) and d.value > 0 for d in (*slot.source.shape, *spec.shape)),
-                 'stack_dynamic')
+                 all(isinstance(d, Const) and d.value > 0
+                     for d in (*slot.source.shape, *slot.destination.shape)), kind + '_dynamic')
     names = {name for p in parts for name in p.members}
-    members = [n for n in nodes if n.name in names] + [stack]
+    members = [n for n in nodes if n.name in names] + [join]
     for root in roots:
         _safety(nodes, root, members)
 
-    # Save the exact region in stack operand order, even when FX scheduled
-    # transfers in another order. Only the CPU roots cross its boundary.
+    # Preserve operand order even when FX scheduled transfers in another order.
     graph = Graph()
     mapping = {originals[n.name]: graph.placeholder(f'src{i}') for i, n in enumerate(roots)}
     for member in members:
         old = originals[member.name]
-        _require(all(n in mapping for n in old.all_input_nodes), 'stack_inputs')
+        _require(all(n in mapping for n in old.all_input_nodes), kind + '_inputs')
         mapping[old] = graph.node_copy(old, lambda n: mapping[n])
-    graph.output(mapping[originals[stack.name]])
-    shape = (Const(len(parts)), *spec.shape)
+    graph.output(mapping[originals[join.name]])
+    slots = tuple(p.recipe for p in parts)
+    if concat:
+        length = sum(slot.destination.shape[axis].value for slot in slots)
+        shape = (*spec.shape[:axis], Const(length), *spec.shape[axis + 1:])
+    else:
+        shape = (Const(len(parts)), *spec.shape)
     target = TensorSpec(shape, dense_strides(shape), Const(0), spec.dtype)
-    recipe = StackRecipe(tuple(p.recipe for p in parts), target)
-    return Candidate(first.source, stack.name, tuple(n.name for n in members), recipe, (), (),
+    recipe = ConcatRecipe(slots, target, axis) if concat else StackRecipe(slots, target)
+    return Candidate(first.source, join.name, tuple(n.name for n in members), recipe, (), (),
                      GraphModule(gm, graph), device=first.device,
                      parameters=tuple(p.source for p in parts[1:]))
 
 
-def import_graph(gm, example_inputs=None, *, fold_stacks=True):
+def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True):
     """Discover safe pure regions without changing gm; compilation is still required."""
     normalized = normalize_graph(gm, example_inputs)
     nodes = list(normalized.graph.nodes)
@@ -742,16 +768,16 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True):
                                         parameters[0].name if indexed else None))
         except (_Reject, UnsupportedSymbolicExpr) as error:
             exclusions.append(Exclusion(transfer.name, error.reason))
-    if fold_stacks:
-        tails = {c.tail: c for c in candidates}
-        for stack in nodes:
-            if compat.fx_kind(stack) != 'stack' or 'reloc_reason' in stack.meta:
-                continue
-            try:
-                batch = _stack_candidate(gm, nodes, originals, stack, tails)
-            except _Reject as error:
-                exclusions.append(Exclusion(stack.name, error.reason))
-                continue
-            candidates = [c for c in candidates if c.tail not in batch.members]
-            candidates.append(batch)
+    tails = {c.tail: c for c in candidates}
+    enabled = {'stack': fold_stacks, 'concat': fold_concats}
+    for join in nodes:
+        if not enabled.get(compat.fx_kind(join)) or 'reloc_reason' in join.meta:
+            continue
+        try:
+            batch = _placement_candidate(gm, nodes, originals, join, tails)
+        except _Reject as error:
+            exclusions.append(Exclusion(join.name, error.reason))
+            continue
+        candidates = [c for c in candidates if c.tail not in batch.members]
+        candidates.append(batch)
     return ImportReport(tuple(candidates), tuple(dict.fromkeys(exclusions)))

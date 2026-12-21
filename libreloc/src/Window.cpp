@@ -2,6 +2,7 @@
 #include "reloc/Window.h"
 #include "reloc/Execute.h"
 #include "reloc/TypedValue.h"
+#include <cstring>
 
 namespace reloc {
 namespace {
@@ -118,6 +119,96 @@ WindowProgram::append(WindowResult result, const RelocationPlan &layout,
     programs.emplace_back(std::get<BoundPlan>(std::move(binding)));
   }
   destinations.push_back(std::move(result));
+  return std::nullopt;
+}
+
+std::variant<ConcatLayout, BindError>
+WindowProgram::bindConcat(int64_t axis,
+                          const std::vector<int64_t> &offsets) const {
+  if (offsets.size() < 2 || offsets.size() != sources.size() ||
+      offsets.size() != destinations.size() || axis < 0 ||
+      static_cast<size_t>(axis) >= sources.front().shape.size())
+    return BindError{"invalid concat axis or input count"};
+  ConcatLayout result;
+  result.sources = sources;
+  result.destination = sources.front();
+  auto &shape = result.destination.shape;
+  for (int64_t k = 0; k < axis; ++k)
+    result.rowCount *= shape[k]; // bounded by the checked first input
+  shape[axis] = 0;
+  for (size_t i = 0; i < sources.size(); ++i) {
+    const auto &src = sources[i];
+    const auto &dst = destinations[i];
+    auto *map = std::get_if<BoundPlan>(&programs[i]);
+    // A dense identity map coalesces to one contiguous run. Never treat a
+    // transpose, pad, displaced window or typed program as a flat source.
+    if (!map || dst.input != i || dst.base || dst.tensor.shape != src.shape ||
+        !map->padRegions.empty() || map->extents.size() != 1 ||
+        map->srcStrides[0] != 1 || map->dstStrides[0] != 1 ||
+        map->totalBytes != src.bytes || src.width != result.destination.width ||
+        src.shape.size() != shape.size())
+      return BindError{"concat requires ordered identity maps"};
+    for (size_t k = 0; k < shape.size(); ++k)
+      if (k != static_cast<size_t>(axis) && shape[k] != src.shape[k])
+        return BindError{"incompatible concat dimensions"};
+    if (offsets[i] != result.rowPitch ||
+        __builtin_add_overflow(shape[axis], src.shape[axis], &shape[axis]) ||
+        __builtin_add_overflow(result.rowPitch, src.bytes / result.rowCount,
+                               &result.rowPitch))
+      return BindError{"invalid concat byte offset or row size"};
+  }
+  if (!footprint(result.destination))
+    return BindError{"concat byte footprint overflow"};
+  result.prefixes = offsets;
+  return result;
+}
+
+std::optional<std::string>
+ConcatLayout::execute(const std::vector<BufferView> &inputs,
+                      const BufferView &output, void *stream,
+                      std::shared_ptr<void> owners) const {
+  auto matches = [](const BufferView &view, const WindowTensor &tensor) {
+    if (view.offsetBytes || view.extents != tensor.shape ||
+        view.elementSize != tensor.width ||
+        !validBuffer(reinterpret_cast<const void *>(view.base), tensor.bytes,
+                     tensor) ||
+        std::holds_alternative<TransferError>(viewSpanBytes(view, "concat")))
+      return false;
+    int64_t stride = 1;
+    for (size_t i = tensor.shape.size(); i-- > 0;) {
+      if (tensor.shape[i] > 1 && view.strides[i] != stride)
+        return false;
+      stride *= tensor.shape[i];
+    }
+    return true;
+  };
+  if (inputs.size() != sources.size() || !matches(output, destination))
+    return "concat destination or source count mismatch";
+  WindowProgram::Output out{reinterpret_cast<void *>(output.base),
+                            static_cast<size_t>(destination.bytes)};
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto &input = inputs[i];
+    if (input.kind != MemoryKind::Host || !matches(input, sources[i]))
+      return "concat source descriptor mismatch";
+    if (overlaps(out, reinterpret_cast<void *>(input.base), sources[i].bytes))
+      return "concat destination overlaps a source";
+  }
+  if (output.kind == MemoryKind::Cuda) {
+#ifdef RELOC_ENABLE_CUDA
+    return executeCuda(inputs, output, stream, std::move(owners));
+#else
+    (void)stream;
+    (void)owners;
+    return "concat requires a CUDA build";
+#endif
+  }
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    int64_t width = sources[i].bytes / rowCount;
+    for (int64_t row = 0; row < rowCount; ++row)
+      std::memcpy(
+          reinterpret_cast<void *>(output.base + row * rowPitch + prefixes[i]),
+          reinterpret_cast<void *>(inputs[i].base + row * width), width);
+  }
   return std::nullopt;
 }
 

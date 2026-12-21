@@ -9,7 +9,7 @@ from reloc_torch import RelocBackend, UnsupportedRecipe
 from reloc_torch.fx_import import import_graph
 from reloc_torch.mlir_emit import emit_mlir
 from reloc_torch.recipe import StackRecipe
-from reloc_torch.window_artifact import admit_stack
+from reloc_torch.window_artifact import admit_placement
 
 
 def inputs(dtype=torch.float32):
@@ -61,14 +61,14 @@ def test_reject_tampered_slot_maps(compiler):
     mlir = emit_mlir(recipe).encode()
     for offsets in ([0, 0], [0, 37], [36, 0], [0]):
         with pytest.raises(UnsupportedRecipe, match="offset"):
-            admit_stack(recipe, mlir, window.plan, dict(window.manifest, offsets=offsets))
+            admit_placement(recipe, mlir, window.plan, dict(window.manifest, offsets=offsets))
     with pytest.raises(UnsupportedRecipe, match="descriptors"):
-        admit_stack(recipe, mlir, window.plan, dict(window.manifest, batch={}))
+        admit_placement(recipe, mlir, window.plan, dict(window.manifest, batch={}))
     slot = recipe.slots[0]
     op, = slot.operations
     changed = replace(slot, operations=(replace(op, fill=replace(op.fill, bits=0)),))
     with pytest.raises(UnsupportedRecipe, match="map disagrees"):
-        admit_stack(replace(recipe, slots=(changed, recipe.slots[1])), mlir, window.plan, window.manifest)
+        admit_placement(replace(recipe, slots=(changed, recipe.slots[1])), mlir, window.plan, window.manifest)
 
 
 def test_corrupt_manifest_cannot_register(compiler, monkeypatch):
