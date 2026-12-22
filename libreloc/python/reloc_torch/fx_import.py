@@ -132,6 +132,7 @@ def normalize_graph(gm, example_inputs=None):
                 # unsupported call look like an unknown target.
                 reason = str(error)
                 node.meta['reloc_reason'] = reason if reason in {
+                    'chunk_count', 'chunk_empty', 'chunk_arity', 'symbolic_chunk',
                     'split_sizes', 'split_arguments', 'split_axis', 'symbolic_split', 'split_count',
                     'select_bounds', 'select_symbolic', 'rank_zero', 'concat_out', 'concat_axis',
                     'unrecognized_fx_target', 'metadata_unavailable', 'unsupported_padding',

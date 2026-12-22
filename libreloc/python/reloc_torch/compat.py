@@ -665,6 +665,7 @@ def fx_kind(node):
             hasattr(node.args[0], 'meta') and is_tensor(graph_value(node.args[0]))):
         return 'slice'
     kinds = {
+        torch.chunk: 'split', aten.chunk.default: 'split',
         torch.split: 'split', torch.split_with_sizes: 'split',
         aten.split.Tensor: 'split', aten.split.sizes: 'split', aten.split.default: 'split',
         aten.split_with_sizes.default: 'split',
@@ -710,7 +711,8 @@ def fx_kind(node):
         target = quantized_overload(node)
         return kinds.get(target if target is not None else node.target)
     if node.op == 'call_method':
-        return {'split': 'split', 'split_with_sizes': 'split', 'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
+        return {'chunk': 'split', 'split': 'split', 'split_with_sizes': 'split',
+                'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
                 'half': 'transfer', 'float': 'transfer', 'bfloat16': 'transfer',
                 'permute': 'permute', 'transpose': 'transpose', 't': 'transpose', 'view': 'reshape',
                 'reshape': 'reshape', 'contiguous': 'materialize', 'select': 'slice',
@@ -723,12 +725,17 @@ def fx_kind(node):
 def _split_call(node, source):
     import torch
     aten = torch.ops.aten
+    chunk = node.target in ('chunk', torch.chunk, aten.chunk.default)
     kwargs = dict(node.kwargs)
+    if chunk and node.target is not aten.chunk.default and 'axis' in kwargs and 'dim' not in kwargs:
+        kwargs['dim'] = kwargs.pop('axis')
     args = list(node.args)
     if not args:
         args.append(kwargs.pop('input' if 'input' in kwargs else 'self', None))
     if len(args) == 1:
-        if node.target is torch.split:
+        if chunk:
+            key = 'chunks'
+        elif node.target is torch.split:
             key = 'split_size_or_sections'
         elif node.target in ('split', aten.split.Tensor, aten.split.sizes):
             key = 'split_size'
@@ -742,18 +749,37 @@ def _split_call(node, source):
         raise ValueError('split_arguments')
     root, sizes, axis = args
     if type(axis) is not int or any(type(d) is not int for d in source.shape):
-        raise ValueError('symbolic_split')
+        raise ValueError('symbolic_chunk' if chunk else 'symbolic_split')
     if not -source.ndim <= axis < source.ndim:
         raise ValueError('split_axis')
     axis %= source.ndim
     extent = source.shape[axis]
+    if chunk:
+        if type(sizes) is not int:
+            raise ValueError('symbolic_chunk')
+        # Preserve Torch's error when its signed ceil-division numerator
+        # would overflow, even though Python integers can represent it.
+        if sizes <= 0 or sizes > sys.maxsize - max(extent - 1, 0):
+            raise ValueError('chunk_count')
+        if not extent:
+            # Torch returns the requested number of empty views.
+            raise ValueError('chunk_empty')
+        # Chunk chooses a uniform split width. The actual tuple can be
+        # shorter than requested, even when extent >= chunks.
+        sizes = 1 + (extent - 1) // sizes
     if type(sizes) is int:
-        if node.target not in ('split', torch.split, aten.split.Tensor) or sizes <= 0:
+        if not chunk and (node.target not in ('split', torch.split, aten.split.Tensor) or sizes <= 0):
             raise ValueError('split_sizes')
         full, tail = divmod(extent, sizes)
         # Bound the number of fake views before expanding a uniform split.
-        if full + bool(tail) > 65536:
+        arity = full + bool(tail)
+        if arity > 65536:
             raise ValueError('split_count')
+        if chunk:
+            captured = graph_value(node)
+            if captured is not None and (not isinstance(captured, (list, tuple))
+                                         or len(captured) != arity):
+                raise ValueError('chunk_arity')
         sizes = [sizes] * full + ([tail] if tail else [])
     elif node.target is aten.split.Tensor and isinstance(sizes, (list, tuple)):
         raise ValueError('split_arguments')
