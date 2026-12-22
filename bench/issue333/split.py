@@ -1,4 +1,4 @@
-"""Partial split transfers, alone and feeding two branches of GPU compute."""
+"""Partial split and chunk transfers, alone and feeding two branches of GPU compute."""
 import argparse
 import json
 
@@ -14,14 +14,18 @@ def transfer(x):
     return pieces[-1].to("cuda:0"), pieces[0].to("cuda:0")
 
 
-def request(x, weight):
-    tail, head = transfer(x)
+def chunk_transfer(x):
+    pieces = torch.chunk(x, 6, dim=-3)
+    return pieces[-1].to("cuda:0"), pieces[0].to("cuda:0")
+
+
+def request(x, weight, move):
+    tail, head = move(x)
     return (tail @ weight).relu(), tail.square(), head @ weight
 
 
-def compare(fn, args, profile):
+def compare(fn, args, profile, payload):
     expected = fn(*args)
-    payload = sum(t.nbytes for t in transfer(args[0]))
     for arm in ("eager", "inductor", "sym"):
         torch._dynamo.reset()
         backend = RelocBackend(compute_backend="inductor")
@@ -62,13 +66,28 @@ def compare(fn, args, profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--chunk", action="store_true", help="Request six chunks and consume two of five")
     args = parser.parse_args()
     torch.manual_seed(343)
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
-        x = torch.randn(8, 4096, 128, dtype=torch.float16)
-        weight = torch.randn(128, 64, device="cuda:0", dtype=x.dtype)
-        compare(transfer, (x,), args.profile)
-        compare(request, (x, weight), args.profile)
+        if args.chunk:
+            x = torch.randn(8, 13, 128, 256, dtype=torch.float16)
+            parts = x.chunk(6, dim=1)
+            assert tuple(p.size(1) for p in parts) == (3, 3, 3, 3, 1)
+            assert all(p.untyped_storage().data_ptr() == x.data_ptr() for p in parts)
+            move = chunk_transfer
+        else:
+            x = torch.randn(8, 4096, 128, dtype=torch.float16)
+            parts = x.split(1536, dim=1)
+            move = transfer
+        weight = torch.randn(x.size(-1), 64, device="cuda:0", dtype=x.dtype)
+        tail, head = move(x)
+        assert tail.data_ptr() != head.data_ptr()
+        torch.testing.assert_close((tail.cpu(), head.cpu()), (parts[-1], parts[0]), rtol=0, atol=0)
+        payload = parts[-1].nbytes + parts[0].nbytes
+        del tail, head
+        compare(move, (x,), args.profile, payload)
+        compare(request, (x, weight, move), args.profile, payload)
 
 
 if __name__ == "__main__":
