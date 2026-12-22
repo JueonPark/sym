@@ -17,6 +17,41 @@
 using namespace mlir;
 using namespace mlir::reloc;
 
+LogicalResult SplitOp::verify() {
+  auto input = cast<sym::SymbolicTensorType>(getInput().getType());
+  auto shape = input.getShape();
+  if (!staticElementCount(input) || getAxis() >= shape.size())
+    return emitOpError("expected a bounded static input and valid split axis");
+  int64_t remaining = cast<sym::ConstantExprAttr>(shape[getAxis()]).getValue();
+  for (int64_t size : getSizes()) {
+    if (size < 0 || size > remaining)
+      return emitOpError("split size outside remaining extent");
+    remaining -= size;
+  }
+  if (remaining)
+    return emitOpError("split sizes must cover the axis");
+  if (getPieces().empty() || getPieces().size() != getOutputs().size())
+    return emitOpError("expected one result per selected piece");
+  for (auto [piece, output] : llvm::zip_equal(getPieces(), getOutputs())) {
+    if (piece < 0 || static_cast<size_t>(piece) >= getSizes().size() ||
+        !getSizes()[piece])
+      return emitOpError("expected a valid nonempty split piece");
+    auto result = cast<sym::SymbolicTensorType>(output.getType());
+    if (result.getElementType() != input.getElementType() ||
+        result.getShape().size() != shape.size())
+      return emitOpError("split must preserve rank and element type");
+    for (auto [i, dim] : llvm::enumerate(shape)) {
+      Attribute expected =
+          i == getAxis()
+              ? sym::ConstantExprAttr::get(getContext(), getSizes()[piece])
+              : dim;
+      if (expected != result.getShape()[i])
+        return emitOpError("split result shape mismatch");
+    }
+  }
+  return success();
+}
+
 LogicalResult WindowOp::verify() {
   auto input = cast<sym::SymbolicTensorType>(getInput().getType());
   auto result = cast<sym::SymbolicTensorType>(getResult().getType());

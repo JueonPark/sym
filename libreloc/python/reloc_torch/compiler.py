@@ -93,8 +93,8 @@ class CompilerClient:
         return self._binary_digest if self.canonicalize else self._binary_digest + "+no-canonicalize"
 
     def compile(self, recipe):
-        from .recipe import PlacementRecipe
-        if isinstance(recipe, PlacementRecipe):
+        from .recipe import PlacementRecipe, SplitRecipe
+        if isinstance(recipe, (PlacementRecipe, SplitRecipe)):
             from .window_artifact import admit_placement
             mlir = emit_mlir(recipe).encode()
             plan, manifest = self._export(mlir, ["--windows"])

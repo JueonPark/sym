@@ -143,6 +143,32 @@ def _define_index_select():
     return index_select_transfer
 
 
+def _define_split():
+    name = 'reloc_torch::split_transfer'
+    existing = compat.existing_custom_op(name)
+    if existing is not None:
+        return existing
+
+    @library.custom_op(name, mutates_args=(), schema=(
+        '(Tensor src, str handle, int axis, int[] sizes, Device device) -> Tensor[]'
+    ))
+    def split(src, handle, axis, sizes, device):
+        from .transport import execute_split
+        return execute_split(lookup_handle(handle), src, axis, sizes, torch.device(device))
+
+    @split.register_fake
+    def split_fake(src, handle, axis, sizes, device):
+        shape = list(src.shape)
+        outputs = []
+        for size in sizes:
+            shape[axis] = size
+            outputs.append(torch.empty(shape, dtype=src.dtype, device=device))
+        return outputs
+
+    split.register_autograd(_no_backward, setup_context=_reject_autograd)
+    return split
+
+
 def _define_placement(name):
     existing = compat.existing_custom_op(name)
     if existing is not None:
@@ -180,6 +206,8 @@ if not hasattr(torch.ops.reloc_torch, 'copy_regions_'):
 
 copy_regions = torch.ops.reloc_torch.copy_regions_
 COPY_OP = torch.ops.reloc_torch.copy_regions_.default
+split_transfer = _define_split()
+SPLIT_OP = torch.ops.reloc_torch.split_transfer.default
 stack_transfer = _define_placement('reloc_torch::stack_transfer')
 concat_transfer = _define_placement('reloc_torch::concat_transfer')
 CONCAT_OP = torch.ops.reloc_torch.concat_transfer.default
@@ -192,4 +220,4 @@ TYPED_OP = torch.ops.reloc_torch.typed_transfer.default
 
 __all__ = ("OP", "QUALIFIED_NAME", "SCHEMA", "TYPED_OP", "TYPED_QUALIFIED_NAME", "TYPED_SCHEMA",
            "transfer", "typed_transfer", "INDEX_SELECT_OP", "index_select_transfer",
-           "STACK_OP", "stack_transfer", "CONCAT_OP", "concat_transfer", "COPY_OP", "copy_regions")
+           "SPLIT_OP", "split_transfer", "STACK_OP", "stack_transfer", "CONCAT_OP", "concat_transfer", "COPY_OP", "copy_regions")

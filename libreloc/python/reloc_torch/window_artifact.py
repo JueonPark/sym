@@ -4,7 +4,7 @@ import hashlib
 import json
 
 from .artifact import _exact_keys, _integer, _validate_base
-from .recipe import ConcatRecipe, CopyRecipe, PlacementRecipe
+from .recipe import ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe
 
 
 @dataclass(frozen=True)
@@ -87,11 +87,39 @@ def _check_slot(slot, bound):
         raise RuntimeError("compiled stack map disagrees with the recipe")
 
 
+@dataclass(frozen=True)
+class SplitArtifact:
+    recipe: SplitRecipe
+    window: WindowArtifact
+
+
+def _decode_split(recipe, mlir, plan, manifest):
+    window = admit_windows(mlir, plan, manifest)
+    src = recipe.source
+    strides = [s.value for s in src.strides]
+    if manifest["inputs"] != [dict(shape=[d.value for d in src.shape], dtype=src.dtype)]:
+        raise RuntimeError("split input mismatch")
+    starts = []
+    offset = 0
+    for size in recipe.sizes:
+        starts.append(offset)
+        offset += size * strides[recipe.axis]
+    for index, dst, result, axes in zip(recipe.pieces, recipe.destinations,
+                                         manifest["results"], window._program.transfer_maps, strict=True):
+        shape = [d.value for d in dst.shape]
+        expected = dict(shape=shape, dtype=src.dtype, input=0, base=starts[index], typed=False)
+        if result != expected or _axes(shape, strides) != _axes(*axes):
+            raise RuntimeError("compiled split map disagrees with the recipe")
+    return SplitArtifact(recipe, window)
+
+
 def admit_placement(recipe, mlir, plan, manifest):
     import pyreloc
     from .artifact import UnsupportedRecipe
 
     try:
+        if isinstance(recipe, SplitRecipe):
+            return _decode_split(recipe, mlir, plan, manifest)
         return _decode_placement(recipe, mlir, plan, manifest)
     except (RuntimeError, ValueError, TypeError, KeyError,
             pyreloc.BindError, pyreloc.DecodeError) as error:

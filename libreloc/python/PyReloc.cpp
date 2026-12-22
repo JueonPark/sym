@@ -715,6 +715,32 @@ PYBIND11_MODULE(_pyreloc, m) {
                   "window is not a single layout-only transfer");
             return py::make_tuple(layout->extents, layout->srcStrides);
           })
+      .def_property_readonly(
+          "transfer_maps",
+          [](const reloc::WindowProgram &program) {
+            py::list maps;
+            for (size_t i = 0; i < program.results().size(); ++i) {
+              auto *layout = program.transferLayout(i);
+              if (!layout)
+                throw BindException(
+                    "expected layout-only results from one source");
+              maps.append(py::make_tuple(layout->extents, layout->srcStrides));
+            }
+            return maps;
+          })
+      .def("bind_sources",
+           [](const reloc::WindowProgram &program,
+              const reloc::BufferView &source) {
+             py::list views;
+             for (size_t i = 0; i < program.results().size(); ++i) {
+               auto bound = program.bindSource(source, i);
+               if (auto *error = std::get_if<reloc::BindError>(&bound))
+                 throw BindException(error->message);
+               views.append(py::make_tuple(*program.transferLayout(i),
+                                           std::get<reloc::BufferView>(bound)));
+             }
+             return views;
+           })
       .def("stack_layouts",
            [](const reloc::WindowProgram &program,
               const std::vector<int64_t> &offsets) {

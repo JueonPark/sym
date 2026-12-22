@@ -38,6 +38,14 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   using RelocFoldPassBase::RelocFoldPassBase;
 
   void runOnOperation() override {
+    // Expand only the requested pieces. The verifier proves the prefix
+    // sums fit the input axis. Window folding derives each physical map.
+    SmallVector<SplitOp> splits;
+    getOperation().walk([&](SplitOp op) { splits.push_back(op); });
+    for (SplitOp op : splits)
+      if (failed(processSplit(op)))
+        return signalPassFailure();
+
     SmallVector<Operation *> placements;
     getOperation().walk([&](Operation *op) {
       if (isa<ConcatOp, CopyRegionsOp>(op))
@@ -76,7 +84,7 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
     bool typed = llvm::any_of(chain, [](Operation *op) {
       return isTypedValueTransformOp(op) ||
-             isa<WindowOp, StackOp, ConcatOp, CopyRegionsOp>(op);
+             isa<WindowOp, SplitOp, StackOp, ConcatOp, CopyRegionsOp>(op);
     });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
@@ -85,6 +93,35 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
         op->setAttr(kFallbackReasonAttrName,
                     StringAttr::get(&getContext(), reason));
     }
+    return success();
+  }
+
+  LogicalResult processSplit(SplitOp op) {
+    if (op->hasAttr(kFallbackAttrName) || !isa<BlockArgument>(op.getInput()))
+      return markFallback({op}, "split_input");
+    for (auto *parent = op->getParentOp(); parent;
+         parent = parent->getParentOp()) {
+      auto contract = parent->getAttrOfType<ContractAttr>("reloc.contract");
+      if (contract && !contract.hasImplicitLayoutsAndNoGuards())
+        return markFallback({op}, "binding_contract");
+    }
+    SmallVector<int64_t> starts;
+    int64_t offset = 0;
+    for (int64_t size : op.getSizes()) {
+      starts.push_back(offset);
+      offset += size;
+    }
+    OpBuilder builder(op);
+    for (auto [piece, result] :
+         llvm::zip_equal(op.getPieces(), op.getOutputs())) {
+      auto window = builder.create<WindowOp>(
+          op.getLoc(), result.getType(), op.getInput(), op.getAxisAttr(),
+          builder.getI64IntegerAttr(starts[piece]),
+          builder.getI64IntegerAttr(op.getSizes()[piece]),
+          builder.getI64IntegerAttr(1));
+      result.replaceAllUsesWith(window.getResult());
+    }
+    op.erase();
     return success();
   }
 

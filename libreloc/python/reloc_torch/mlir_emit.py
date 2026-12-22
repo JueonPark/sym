@@ -1,6 +1,6 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
 from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, IndexSelect, Pad, Quantize, Reshape,
-                     ConcatRecipe, CopyRecipe, PlacementRecipe, Transpose, Window)
+                     ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, Transpose, Window)
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
 
@@ -90,6 +90,20 @@ def emit_contract(contract):
     return f'#reloc.contract<inputs = [{inputs}], outputs = [{outputs}], guards = [{guards}]>'
 
 
+def _emit_split(recipe):
+    dtype = _DTYPES[recipe.source.dtype]
+    src = _type(recipe.source.shape, dtype)
+    types = ', '.join(_type(spec.shape, dtype) for spec in recipe.destinations)
+    count = len(recipe.pieces)
+    lhs = f'%parts:{count}' if count > 1 else '%parts'
+    values = ', '.join(f'%parts#{i}' for i in range(count)) if count > 1 else lhs
+    return (f'func.func @torch_relocation(%x: {src}) -> ({types}) attributes '
+            f'{{reloc.contract = {emit_contract(recipe.contract)}}} {{\n'
+            f'  {lhs} = reloc.split %x axis {recipe.axis} sizes {list(recipe.sizes)} '
+            f'pieces {list(recipe.pieces)} : ({src}) -> ({types})\n'
+            f'  return {values} : {types}\n}}\n')
+
+
 def _emit_placement(recipe):
     dtype = _DTYPES[recipe.destination.dtype]
     args = ', '.join(f'%x{i}: {_type(slot.source.shape, dtype)}'
@@ -124,6 +138,8 @@ def emit_mlir(recipe, *, include_contract=True):
     Layout-only recipes keep one dtype throughout; a typed recipe's dtype
     changes exactly at its value transforms and must end at the destination's.
     """
+    if isinstance(recipe, SplitRecipe):
+        return _emit_split(recipe)
     if isinstance(recipe, PlacementRecipe):
         return _emit_placement(recipe)
     if recipe.source.dtype not in _DTYPES or recipe.destination.dtype not in _DTYPES:

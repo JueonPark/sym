@@ -78,6 +78,11 @@ public:
   const BoundPlan *transferLayout() const;
   std::variant<BufferView, BindError> bindSource(BufferView source) const;
 
+  /// Results share a single dense source, with separate displacements.
+  const BoundPlan *transferLayout(size_t index) const;
+  std::variant<BufferView, BindError> bindSource(BufferView source,
+                                                 size_t index) const;
+
   struct Input {
     const void *data;
     size_t bytes;
