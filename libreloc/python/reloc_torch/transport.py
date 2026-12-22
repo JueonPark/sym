@@ -245,6 +245,53 @@ def execute_copies(entry, dst, sources):
         entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
 
 
+def execute_split(entry, source, axis, sizes, device):
+    """Bind one live allocation and complete the selected copies as one group."""
+    import torch
+    from .group import prepare_transfer_group, execute_transfer_group
+    from .runtime import _fallback, suspend_interception
+
+    if entry.closed:
+        raise RuntimeError("execution entry is closed")
+    artifact = entry.compiled
+    recipe = artifact.recipe
+    spec = recipe.source
+    if (device.type != "cuda" or axis != recipe.axis or
+            list(sizes) != [recipe.sizes[i] for i in recipe.pieces]):
+        raise RuntimeError("split signature mismatch")
+    with suspend_interception():
+        reason = source_reason(source)
+        if (reason or source.device.type != "cpu" or compat.dtype_name(source.dtype) != spec.dtype
+                or tuple(source.shape) != tuple(d.value for d in spec.shape)
+                or tuple(source.stride()) != tuple(d.value for d in spec.strides)
+                or source.is_neg() or source.is_conj()):
+            return _fallback(entry, source, (), reason or "split_source")
+        if device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        runtime = entry.runtime
+        runtime._require_open()
+        views = artifact.window._program.bind_sources(_storage_view(source, "host", -1))
+        requests = []
+        for dst, (plan, view) in zip(recipe.destinations, views, strict=True):
+            descriptor = ConcreteDescriptor(tuple(d.value for d in dst.shape),
+                                            tuple(s.value for s in dst.strides), dst.dtype, device)
+            span = pyreloc.validate_transfer_source(plan, view, "h2d")
+            requests.append(PreparedTransfer(artifact, source, {}, plan, descriptor,
+                                             "h2d", device, view, span))
+        group = prepare_transfer_group(requests)
+        options = {k: v for k, v in runtime._transfer_options.items()
+                   if k in ("gather_threads", "gather_pool", "pinning", "min_pinned_bytes")}
+        entry.diagnostics.increment("runtime_executions")
+        result = execute_transfer_group(group, resources=runtime._prepared_resources(), **options)
+        report = result.report
+        entry.diagnostics.increment("split_transfers", report["logical_transfers"])
+        entry.diagnostics.increment("split_payload_bytes", report["output_bytes"])
+        entry.diagnostics.increment("split_copy_calls", report["payload_copy_calls"])
+        entry.diagnostics.record_staging(report["staging"])
+        entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
+        return list(result.tensors)
+
+
 def execute_placement(entry, sources, out_shape, device):
     """Validate every slot before submitting the first blocking H2D."""
     import torch

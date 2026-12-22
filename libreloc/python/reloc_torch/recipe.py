@@ -208,6 +208,30 @@ LAYOUT_OPERATIONS = (Transpose, Reshape, Pad, Window)
 
 
 @dataclass(frozen=True)
+class SplitRecipe:
+    """One static source and one fresh output per selected transfer."""
+    source: TensorSpec
+    axis: int
+    sizes: tuple[int, ...]
+    pieces: tuple[int, ...]
+    direction = "h2d"
+
+    @property
+    def destinations(self):
+        from .symbolic import Const, dense_strides
+        result = []
+        for piece in self.pieces:
+            shape = list(self.source.shape)
+            shape[self.axis] = Const(self.sizes[piece])
+            result.append(TensorSpec(tuple(shape), dense_strides(tuple(shape)), Const(0), self.source.dtype))
+        return tuple(result)
+
+    @property
+    def contract(self):
+        return BindingContract((self.source,), self.destinations)
+
+
+@dataclass(frozen=True)
 class PlacementRecipe:
     """Ordered H2D inputs and one fresh dense destination."""
     slots: tuple["Recipe", ...]

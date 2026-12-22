@@ -20,7 +20,7 @@ from . import compat
 from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
-from .recipe import ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, TensorSpec
+from .recipe import ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec
 from .resources import AUTO, _transfer_configuration
 from .runtime import ExecutionEntry, TransportAdapter
 from .symbolic import Add, Const, FloorDiv, Mod, Mul, Symbol, dense_strides, expression
@@ -288,14 +288,15 @@ class RelocBackend:
     def compile_recipe(self, recipe):
         """Compile through the bounded cache; rejections raise ``UnsupportedRecipe``."""
         self._require_open()
-        if isinstance(recipe, PlacementRecipe):
+        if isinstance(recipe, (PlacementRecipe, SplitRecipe)):
             from .compiler import CompilerClient
             from .mlir_emit import emit_mlir
-            from .window_artifact import PlacementArtifact, admit_placement
+            from .window_artifact import PlacementArtifact, SplitArtifact, admit_placement
 
             def compile_placement():
                 compiled = self.compiler.compile(recipe)
-                if not isinstance(compiled, PlacementArtifact) or not compiled.window.plan:
+                expected = SplitArtifact if isinstance(recipe, SplitRecipe) else PlacementArtifact
+                if not isinstance(compiled, expected) or not compiled.window.plan:
                     raise UnsupportedRecipe("missing_artifact", "expected a compiled placement")
                 if compiled.recipe != recipe:
                     raise UnsupportedRecipe("invalid_artifact", "input or placement mismatch")
@@ -406,12 +407,13 @@ class RelocBackend:
         replaced = 0
         for candidate in candidates:
             self.diagnostics.increment("fx_matches")
-            if not isinstance(getattr(candidate, "recipe", None), (Recipe, PlacementRecipe)):
+            if not isinstance(getattr(candidate, "recipe", None), (Recipe, PlacementRecipe, SplitRecipe)):
                 self.diagnostics.record_fold_failure("missing_recipe")
                 continue
-            if isinstance(candidate.recipe, PlacementRecipe) and (
+            if isinstance(candidate.recipe, (PlacementRecipe, SplitRecipe)) and (
                     type(self.runtime) is not TransportAdapter or not self.runtime.available):
-                kind = ("copy" if isinstance(candidate.recipe, CopyRecipe) else
+                kind = ("split" if isinstance(candidate.recipe, SplitRecipe) else
+                        "copy" if isinstance(candidate.recipe, CopyRecipe) else
                         "concat" if isinstance(candidate.recipe, ConcatRecipe) else "stack")
                 self.diagnostics.record_exclusion(kind + "_runtime")
                 continue
@@ -458,6 +460,11 @@ class RelocBackend:
                 self._require_open()
                 registration = self._registry.register(entry)
                 self._live[registration] = entry
+            if isinstance(candidate.recipe, SplitRecipe):
+                _insert_split(graph, root, members, compiled.recipe, registration.handle, device)
+                registrations.append(registration)
+                replaced += 1
+                continue
             with graph.inserting_before(tail):
                 op_node = _insert_transfer(
                     graph, root, tail, compiled, registration.handle, device,
@@ -496,10 +503,29 @@ def _region_reason(nodes, candidate):
         return "graph_mismatch"
     if isinstance(candidate.recipe, CopyRecipe) and members[-1].users:
         return "escaping_copy"
+    if isinstance(candidate.recipe, SplitRecipe):
+        return None if len(members) == len(candidate.recipe.pieces) else "graph_mismatch"
     member_set = set(members)
     if any(user not in member_set for member in members[:-1] for user in member.users):
         return "escaping_intermediate"
     return None
+
+
+def _insert_split(graph, root, members, recipe, handle, device):
+    from .ops import SPLIT_OP
+
+    views = list(dict.fromkeys(member.args[0] for member in members))
+    split = views[0].args[0]
+    sizes = [recipe.sizes[i] for i in recipe.pieces]
+    with graph.inserting_before(members[0]):
+        outputs = graph.call_function(SPLIT_OP, (root, handle, recipe.axis, sizes, device))
+        for i, member in enumerate(members):
+            result = graph.call_function(operator.getitem, (outputs, i))
+            result.meta = dict(member.meta)
+            member.replace_all_uses_with(result)
+    for node in [*members, *views, split]:
+        if not node.users:
+            graph.erase_node(node)
 
 
 def _insert_transfer(graph, root, tail, compiled, handle, device, parameters=(), index=None):

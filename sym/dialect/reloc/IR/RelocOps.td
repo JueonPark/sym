@@ -44,6 +44,23 @@ def Reloc_TransposeOp : Reloc_Op<"transpose", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_SplitOp : Reloc_Op<"split", [Pure]> {
+  let summary = "Project ordered transfer results from a static partition";
+  let description = [{
+    Sizes describe the complete partition, including unused empty pieces.
+    Each index in pieces requests one nonempty result. Repeated indices
+    describe separate copies of the same source interval.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$axis,
+                       DenseI64ArrayAttr:$sizes, DenseI64ArrayAttr:$pieces);
+  let results = (outs Variadic<Reloc_SymTensor>:$outputs);
+  let assemblyFormat = [{
+    $input `axis` $axis `sizes` $sizes `pieces` $pieces attr-dict
+    `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
 def Reloc_WindowOp : Reloc_Op<"window", [Pure]> {
   let summary = "Read count elements along an axis at start + index * step";
   let description = [{

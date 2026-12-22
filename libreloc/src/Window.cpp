@@ -287,17 +287,28 @@ WindowProgram::stackLayouts(const std::vector<int64_t> &offsets) const {
 }
 
 const BoundPlan *WindowProgram::transferLayout() const {
-  if (programs.size() != 1 || sources.size() != 1)
+  return programs.size() == 1 ? transferLayout(0) : nullptr;
+}
+
+const BoundPlan *WindowProgram::transferLayout(size_t index) const {
+  if (index >= programs.size() || sources.size() != 1)
     return nullptr;
-  auto *layout = std::get_if<BoundPlan>(&programs.front());
+  auto *layout = std::get_if<BoundPlan>(&programs[index]);
   return layout && layout->padRegions.empty() ? layout : nullptr;
 }
 
 std::variant<BufferView, BindError>
 WindowProgram::bindSource(BufferView source) const {
-  auto *layout = transferLayout();
-  if (!layout)
+  if (!transferLayout())
     return BindError{"expected one layout-only window without padding"};
+  return bindSource(source, 0);
+}
+
+std::variant<BufferView, BindError>
+WindowProgram::bindSource(BufferView source, size_t index) const {
+  auto *layout = transferLayout(index);
+  if (!layout)
+    return BindError{"expected layout-only window without padding"};
   const auto &input = sources.front();
   if (source.kind != MemoryKind::Host || source.extents != input.shape ||
       source.elementSize != input.width || source.offsetBytes != 0)
@@ -313,7 +324,7 @@ WindowProgram::bindSource(BufferView source) const {
   }
   // validMap proves base and every addressed element lie inside this input.
   // Keep the original allocation and capacity for the transport validator.
-  source.offsetBytes = destinations.front().base * input.width;
+  source.offsetBytes = destinations[index].base * input.width;
   source.extents = layout->extents;
   source.strides = layout->srcStrides;
   auto checked =

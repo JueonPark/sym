@@ -405,6 +405,17 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
   bool concatenated = isa_and_nonnull<reloc::ConcatOp>(root);
   bool copies = isa_and_nonnull<reloc::CopyRegionsOp>(root);
   for (auto &op : block.without_terminator()) {
+    if (auto split = dyn_cast<reloc::SplitOp>(op)) {
+      if (!isa<BlockArgument>(split.getInput()) ||
+          op.hasAttr("reloc.fallback") ||
+          !llvm::equal(split.getOutputs(), ret.getOperands()) ||
+          llvm::any_of(split.getOutputs(), [&](Value v) {
+            return !v.hasOneUse() || !supported(v.getType());
+          }))
+        return unsupported("split_results",
+                           "expected ordered independent split results");
+      continue;
+    }
     if (concatenated || copies) {
       if (&op != root)
         return unsupported(copies ? "copy_input" : "concat_input",

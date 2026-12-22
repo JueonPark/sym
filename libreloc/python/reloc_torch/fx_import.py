@@ -20,7 +20,7 @@ import struct
 
 from . import compat
 from .recipe import (BindingParam, Cast, Dequantize, Fill, InlineParam, IndexSelect, Pad, Recipe, Reshape,
-                     ConcatRecipe, CopyRecipe, PlacementRecipe, StackRecipe, TensorSpec, Transpose, Window)
+                     ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, StackRecipe, TensorSpec, Transpose, Window)
 from .symbolic import (Const, SymbolSource, UnsupportedSymbolicExpr, dense_strides,
                        add, expression, infer_reshape, mul, operation_shape, product)
 
@@ -36,7 +36,7 @@ class Candidate:
     source: str
     tail: str
     members: tuple[str, ...]
-    recipe: Recipe | PlacementRecipe
+    recipe: Recipe | PlacementRecipe | SplitRecipe
     symbol_sources: tuple[SymbolSource, ...]
     # External scalar placeholders required by the exact original callable.
     # Each (FX node name, Expr) is evaluable from symbol_sources.
@@ -113,7 +113,8 @@ def normalize_graph(gm, example_inputs=None):
             # Captured constants already carry metadata; do not invoke getters.
             pass
         elif old.op in ('call_function', 'call_method'):
-            source_value = values.get(node.args[0]) if node.args else None
+            source_node = node.args[0] if node.args else node.kwargs.get('input', node.kwargs.get('self'))
+            source_value = values.get(source_node)
             try:
                 target, args, kwargs = compat.fx_canonical_call(node, source_value)
                 node.op, node.target, node.args, node.kwargs = 'call_function', target, args, kwargs
@@ -131,6 +132,7 @@ def normalize_graph(gm, example_inputs=None):
                 # unsupported call look like an unknown target.
                 reason = str(error)
                 node.meta['reloc_reason'] = reason if reason in {
+                    'split_sizes', 'split_arguments', 'split_axis', 'symbolic_split', 'split_count',
                     'select_bounds', 'select_symbolic', 'rank_zero', 'concat_out', 'concat_axis',
                     'unrecognized_fx_target', 'metadata_unavailable', 'unsupported_padding',
                     'unsupported_view_dimension', 'unsupported_indexing', 'unsupported_slice_step',
@@ -190,7 +192,7 @@ def _require(condition, reason):
         raise _Reject(reason)
 
 
-def _safety(nodes, root, members):
+def _safety(nodes, root, members, *, multiple_results=False):
     """Known aliases form a conservative closure, including external views.
     Parameter inputs need no entry here: a write to one between the root and
     the tail is an unknown side effect in the scan below."""
@@ -208,13 +210,16 @@ def _safety(nodes, root, members):
                 aliases.update(edge)
                 changed = True
     for node in nodes:
-        if compat.graph_mutates(node) and any(n in aliases for n in node.all_input_nodes):
+        if ((compat.graph_mutates(node) or node.kwargs.get('out') is not None)
+                and any(n in aliases for n in node.all_input_nodes)):
             raise _Reject('mutation')
     positions = {node: i for i, node in enumerate(nodes)}
     for node in nodes[positions[root] + 1:positions[members[-1]]]:
         if node not in involved and node.op in ('call_function', 'call_method', 'call_module'):
             if compat.fx_kind(node) is None or 'reloc_reason' in node.meta:
                 raise _Reject('unknown_side_effect')
+    if multiple_results:
+        return
     for member in members[:-1]:
         _require(all(user in involved for user in member.users), 'escaping_intermediate')
 
@@ -837,6 +842,60 @@ def _copy_regions(gm, normalized, candidates, exclusions):
         candidates.append(candidate)
 
 
+def _split_candidate(gm, nodes, originals, split, transfers):
+    import operator
+    import torch
+    from torch.fx import Graph, GraphModule
+
+    _require('reloc_reason' not in split.meta, split.meta.get('reloc_reason'))
+    root, sizes, axis = split.args
+    source = compat.graph_value(root)
+    _require(root.op == 'placeholder' and compat.is_tensor(source) and
+             source.device.type == 'cpu' and source.dtype in (torch.float16, torch.float32),
+             'split_source')
+    _require(not source.requires_grad or not torch.is_grad_enabled(), 'requires_grad')
+    _require(all(d > 0 for d in source.shape), 'empty_tensor')
+    context = compat.SymbolicContext.from_tensor(source)
+    src = context.tensor_spec(source, require_dense=False)
+    _require(src.offset == Const(0) and src.strides == dense_strides(src.shape), 'source_layout')
+    _require(len(transfers) <= 256, 'split_count')
+    indices = {}
+    for view in split.users:
+        _require(view.target is operator.getitem and len(view.args) == 2 and
+                 type(view.args[1]) is int and -len(sizes) <= view.args[1] < len(sizes),
+                 'split_tuple_use')
+        indices[view] = view.args[1] % len(sizes)
+    pieces = tuple(indices[_tensor_input(t)] for t in transfers)
+    _require(all(sizes[i] for i in pieces), 'split_empty')
+    recipe = SplitRecipe(src, axis, tuple(sizes), pieces)
+    device = None
+    for transfer, expected in zip(transfers, recipe.destinations):
+        _require('reloc_reason' not in transfer.meta and len(transfer.all_input_nodes) == 1,
+                 'split_transfer')
+        opts = _options(transfer)
+        _require(opts.get('non_blocking', False) is False, 'nonblocking_unavailable')
+        _require(opts.get('pin_memory') in (None, False) and opts.get('memory_format') in
+                 (None, torch.preserve_format, torch.contiguous_format), 'split_transfer')
+        value = compat.graph_value(transfer)
+        _require(compat.is_tensor(value) and value.device.type == 'cuda' and
+                 device in (None, value.device) and value.dtype == source.dtype and
+                 context.tensor_spec(value, require_dense=False) == expected, 'split_destination')
+        device = value.device
+    _safety(nodes, root, [split, *indices, *transfers], multiple_results=True)
+    # Keep the original tuple and any untransferred views in the caller.
+    # The saved callable replays exactly the selected copies on guard failure.
+    graph = Graph()
+    mapping = {originals[root.name]: graph.placeholder('src')}
+    needed = {split, *(_tensor_input(t) for t in transfers), *transfers}
+    for node in nodes:
+        if node in needed:
+            old = originals[node.name]
+            mapping[old] = graph.node_copy(old, mapping.__getitem__)
+    graph.output([mapping[originals[t.name]] for t in transfers])
+    return Candidate(root.name, transfers[-1].name, tuple(t.name for t in transfers),
+                     recipe, (), (), GraphModule(gm, graph), device=device)
+
+
 def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True):
     """Discover safe pure regions without changing gm; compilation is still required."""
     normalized = normalize_graph(gm, example_inputs)
@@ -844,6 +903,18 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
     originals = {n.name: n for n in gm.graph.nodes}
     exclusions = [Exclusion(n.name, n.meta['reloc_reason']) for n in nodes if 'reloc_reason' in n.meta]
     candidates, seen = [], set()
+    splits = []
+    for split in nodes:
+        if compat.fx_kind(split) != 'split':
+            continue
+        transfers = [n for n in nodes if _transfer(n) and _tensor_input(n) in split.users]
+        if not transfers:
+            continue
+        seen.update(transfers)
+        try:
+            splits.append(_split_candidate(gm, nodes, originals, split, transfers))
+        except (_Reject, UnsupportedSymbolicExpr) as error:
+            exclusions.append(Exclusion(split.name, error.reason))
     for transfer in nodes:
         if not _transfer(transfer) or transfer in seen:
             continue
@@ -904,4 +975,4 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
         candidates = [c for c in candidates if c.tail not in batch.members]
         candidates.append(batch)
     _copy_regions(gm, nodes, candidates, exclusions)
-    return ImportReport(tuple(candidates), tuple(dict.fromkeys(exclusions)))
+    return ImportReport(tuple(candidates + splits), tuple(dict.fromkeys(exclusions)))
