@@ -32,6 +32,8 @@ COUNTERS = (
     "split_transfers",
     "split_payload_bytes",
     "split_copy_calls",
+    "unbind_transfers",
+    "unbind_payload_bytes",
     "weight_preparations",
     "weight_invalidations",
 )

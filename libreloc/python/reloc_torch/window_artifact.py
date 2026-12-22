@@ -1,10 +1,10 @@
-"""Admission and native host execution for static wire-v3 window regions."""
+"""Admission for wire-v3 windows and wire-v0 packed backing transfers."""
 from dataclasses import dataclass
 import hashlib
 import json
 
 from .artifact import _exact_keys, _integer, _validate_base
-from .recipe import ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe
+from .recipe import ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, UnbindRecipe
 
 
 @dataclass(frozen=True)
@@ -88,6 +88,41 @@ def _check_slot(slot, bound):
 
 
 @dataclass(frozen=True)
+class UnbindArtifact:
+    recipe: UnbindRecipe
+    plan: bytes
+    layout: object
+    strides: tuple
+    offsets: tuple
+    manifest: dict
+
+
+def _decode_unbind(recipe, mlir, plan, manifest):
+    import pyreloc
+    from .artifact import _admit
+
+    _validate_base(manifest, (8, 0))
+    layout = dict(manifest)
+    views = layout.pop("views")
+    src = recipe.source
+    strides = [src.strides[d].value for d in recipe.order]
+    step = strides.pop(recipe.axis)
+    offsets = [i * step for i in range(recipe.count)]
+    expected = dict(order=list(recipe.order), axis=recipe.axis, strides=strides, offsets=offsets)
+    if _canonical(views) != _canonical(expected):
+        raise RuntimeError("unbind view map disagrees with the recipe")
+    # The backing is one ordinary wire-v0 layout plan. Check both digests
+    # against the complete unbind input before accepting the alias map.
+    layout["schema_version"] = 1
+    backing = _admit(Recipe(src, (), src, "h2d"), mlir, plan, layout)
+    bound = backing.bind_layout({})
+    if bound.element_size != (4 if src.dtype == "float32" else 2):
+        raise RuntimeError("unbind backing width mismatch")
+    direct = pyreloc.PlacementLayout.bind_backing(bound, [d.value for d in src.shape])
+    return UnbindArtifact(recipe, plan, direct, tuple(views["strides"]), tuple(views["offsets"]), manifest)
+
+
+@dataclass(frozen=True)
 class SplitArtifact:
     recipe: SplitRecipe
     window: WindowArtifact
@@ -104,6 +139,8 @@ def _decode_split(recipe, mlir, plan, manifest):
     for size in recipe.sizes:
         starts.append(offset)
         offset += size * strides[recipe.axis]
+    if recipe.drop_axis:
+        del strides[recipe.axis]
     for index, dst, result, axes in zip(recipe.pieces, recipe.destinations,
                                          manifest["results"], window._program.transfer_maps, strict=True):
         shape = [d.value for d in dst.shape]
@@ -118,6 +155,8 @@ def admit_placement(recipe, mlir, plan, manifest):
     from .artifact import UnsupportedRecipe
 
     try:
+        if isinstance(recipe, UnbindRecipe):
+            return _decode_unbind(recipe, mlir, plan, manifest)
         if isinstance(recipe, SplitRecipe):
             return _decode_split(recipe, mlir, plan, manifest)
         return _decode_placement(recipe, mlir, plan, manifest)

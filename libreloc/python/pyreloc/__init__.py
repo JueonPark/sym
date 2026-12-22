@@ -24,6 +24,7 @@ from ._pyreloc import (  # noqa: F401
     DispatchCompletion,
     GatherPool,
     PlanHandle,
+    PlacementLayout,
     PrefoldError,
     PrefoldHandle,
     TransferError,

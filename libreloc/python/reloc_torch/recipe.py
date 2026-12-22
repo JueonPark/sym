@@ -208,12 +208,30 @@ LAYOUT_OPERATIONS = (Transpose, Reshape, Pad, Window)
 
 
 @dataclass(frozen=True)
+class UnbindRecipe:
+    """Views of one packed H2D result, after an optional permutation."""
+    source: TensorSpec
+    order: tuple[int, ...]
+    axis: int
+    direction = "h2d"
+
+    @property
+    def view_shape(self):
+        return tuple(self.source.shape[d] for i, d in enumerate(self.order) if i != self.axis)
+
+    @property
+    def count(self):
+        return self.source.shape[self.order[self.axis]].value
+
+
+@dataclass(frozen=True)
 class SplitRecipe:
     """One static source and one fresh output per selected transfer."""
     source: TensorSpec
     axis: int
     sizes: tuple[int, ...]
     pieces: tuple[int, ...]
+    drop_axis: bool = False
     direction = "h2d"
 
     @property
@@ -222,7 +240,10 @@ class SplitRecipe:
         result = []
         for piece in self.pieces:
             shape = list(self.source.shape)
-            shape[self.axis] = Const(self.sizes[piece])
+            if self.drop_axis:
+                del shape[self.axis]
+            else:
+                shape[self.axis] = Const(self.sizes[piece])
             result.append(TensorSpec(tuple(shape), dense_strides(tuple(shape)), Const(0), self.source.dtype))
         return tuple(result)
 
