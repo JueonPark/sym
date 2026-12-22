@@ -20,7 +20,7 @@ import struct
 
 from . import compat
 from .recipe import (BindingParam, Cast, Dequantize, Fill, InlineParam, IndexSelect, Pad, Recipe, Reshape,
-                     ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, StackRecipe, TensorSpec, Transpose, Window)
+                     ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe, TensorSpec, Transpose, Window)
 from .symbolic import (Const, SymbolSource, UnsupportedSymbolicExpr, dense_strides,
                        add, expression, infer_reshape, mul, operation_shape, product)
 
@@ -36,7 +36,7 @@ class Candidate:
     source: str
     tail: str
     members: tuple[str, ...]
-    recipe: Recipe | PlacementRecipe | SplitRecipe
+    recipe: Recipe | PlacementRecipe | SplitRecipe | UnbindRecipe
     symbol_sources: tuple[SymbolSource, ...]
     # External scalar placeholders required by the exact original callable.
     # Each (FX node name, Expr) is evaluable from symbol_sources.
@@ -132,6 +132,7 @@ def normalize_graph(gm, example_inputs=None):
                 # unsupported call look like an unknown target.
                 reason = str(error)
                 node.meta['reloc_reason'] = reason if reason in {
+                    'unbind_arguments', 'unbind_axis', 'unbind_count', 'symbolic_unbind', 'empty_tensor',
                     'chunk_count', 'chunk_empty', 'chunk_arity', 'symbolic_chunk',
                     'split_sizes', 'split_arguments', 'split_axis', 'symbolic_split', 'split_count',
                     'select_bounds', 'select_symbolic', 'rank_zero', 'concat_out', 'concat_axis',
@@ -843,13 +844,59 @@ def _copy_regions(gm, normalized, candidates, exclusions):
         candidates.append(candidate)
 
 
+def _packed_unbind(gm, nodes, originals, unbind, chain):
+    """Compile the H2D backing once. Only metadata may change before unbind."""
+    import operator
+
+    transfer = chain[0]
+    root = _tensor_input(transfer)
+    _require(root is not None and root.op == 'placeholder', 'unbind_source')
+    _require('reloc_reason' not in unbind.meta, unbind.meta.get('reloc_reason'))
+    _require(all(len(n.users) == 1 and 'reloc_reason' not in n.meta for n in chain),
+             'unbind_chain')
+    backing, context, _, parameters = _recipe(root, [transfer])
+    _require(backing.direction == 'h2d' and not backing.operations and not parameters
+             and not context.sources and len(transfer.all_input_nodes) == 1
+             and backing.source.dtype in ('float16', 'float32', 'bfloat16'), 'unbind_transfer')
+    rank = len(backing.source.shape)
+    order = list(range(rank))
+    for node in chain[1:]:
+        opts = _options(node)
+        if compat.fx_kind(node) == 'permute':
+            dims = tuple(_view_dim(d, rank) for d in opts['dims'])
+            _require(sorted(dims) == list(range(rank)), 'unsupported_permutation')
+            order = [order[i] for i in dims]
+        else:
+            i, j = (_view_dim(opts[k], rank) for k in ('dim0', 'dim1'))
+            order[i], order[j] = order[j], order[i]
+    recipe = UnbindRecipe(backing.source, tuple(order), unbind.args[1])
+    _require(recipe.count <= 256, 'unbind_count')
+    indices = []
+    for user in unbind.users:
+        if user.op == 'output':
+            continue
+        _require(user.target is operator.getitem and len(user.args) == 2
+                 and type(user.args[1]) is int and -recipe.count <= user.args[1] < recipe.count,
+                 'unbind_tuple_use')
+        indices.append(user)
+    _safety(nodes, root, [*chain, unbind, *indices], multiple_results=True)
+    original, bindings = _extract(gm, originals[root.name], [originals[transfer.name]], context, ())
+    return Candidate(root.name, unbind.name, tuple(n.name for n in [*chain, unbind]),
+                     recipe, (), bindings, original, device=compat.graph_value(transfer).device)
+
+
 def _split_candidate(gm, nodes, originals, split, transfers):
     import operator
     import torch
     from torch.fx import Graph, GraphModule
 
     _require('reloc_reason' not in split.meta, split.meta.get('reloc_reason'))
-    root, sizes, axis = split.args
+    drop_axis = compat.fx_kind(split) == 'unbind'
+    if drop_axis:
+        root, axis = split.args
+        sizes = (1,) * compat.graph_value(root).shape[axis]
+    else:
+        root, sizes, axis = split.args
     source = compat.graph_value(root)
     _require(root.op == 'placeholder' and compat.is_tensor(source) and
              source.device.type == 'cpu' and source.dtype in (torch.float16, torch.float32),
@@ -868,7 +915,7 @@ def _split_candidate(gm, nodes, originals, split, transfers):
         indices[view] = view.args[1] % len(sizes)
     pieces = tuple(indices[_tensor_input(t)] for t in transfers)
     _require(all(sizes[i] for i in pieces), 'split_empty')
-    recipe = SplitRecipe(src, axis, tuple(sizes), pieces)
+    recipe = SplitRecipe(src, axis, tuple(sizes), pieces, drop_axis)
     device = None
     for transfer, expected in zip(transfers, recipe.destinations):
         _require('reloc_reason' not in transfer.meta and len(transfer.all_input_nodes) == 1,
@@ -906,8 +953,22 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
     candidates, seen = [], set()
     splits = []
     for split in nodes:
-        if compat.fx_kind(split) != 'split':
+        kind = compat.fx_kind(split)
+        if kind not in ('split', 'unbind'):
             continue
+        if kind == 'unbind':
+            producer = _tensor_input(split)
+            chain = []
+            while producer is not None and compat.fx_kind(producer) in ('transpose', 'permute'):
+                chain.insert(0, producer)
+                producer = _tensor_input(producer)
+            if producer is not None and _transfer(producer):
+                seen.add(producer)
+                try:
+                    splits.append(_packed_unbind(gm, nodes, originals, split, [producer, *chain]))
+                except (_Reject, UnsupportedSymbolicExpr) as error:
+                    exclusions.append(Exclusion(split.name, error.reason))
+                continue
         transfers = [n for n in nodes if _transfer(n) and _tensor_input(n) in split.users]
         if not transfers:
             continue

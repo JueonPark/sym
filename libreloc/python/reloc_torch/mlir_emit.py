@@ -1,6 +1,6 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
 from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, IndexSelect, Pad, Quantize, Reshape,
-                     ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, Transpose, Window)
+                     ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, Transpose, Window)
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
 
@@ -90,10 +90,39 @@ def emit_contract(contract):
     return f'#reloc.contract<inputs = [{inputs}], outputs = [{outputs}], guards = [{guards}]>'
 
 
+def _emit_unbind(recipe):
+    dtype = _DTYPES[recipe.source.dtype]
+    src = _type(recipe.source.shape, dtype)
+    count = recipe.count
+    types = ', '.join([_type(recipe.view_shape, dtype)] * count)
+    lhs = f'%parts:{count}' if count > 1 else '%parts'
+    values = ', '.join(f'%parts#{i}' for i in range(count)) if count > 1 else lhs
+    return (f'func.func @torch_relocation(%x: {src}) -> ({types}) {{\n'
+            f'  {lhs} = reloc.unbind %x order {list(recipe.order)} axis {recipe.axis} '
+            f': ({src}) -> ({types})\n'
+            f'  return {values} : {types}\n}}\n')
+
+
 def _emit_split(recipe):
     dtype = _DTYPES[recipe.source.dtype]
     src = _type(recipe.source.shape, dtype)
     types = ', '.join(_type(spec.shape, dtype) for spec in recipe.destinations)
+    if recipe.drop_axis:
+        # Independent H2D copies consume a window at a fixed coordinate.
+        singleton = list(recipe.source.shape)
+        singleton[recipe.axis] = Const(1)
+        mid = _type(singleton, dtype)
+        lines = [f'func.func @torch_relocation(%x: {src}) -> ({types}) attributes '
+                 f'{{reloc.contract = {emit_contract(recipe.contract)}}} {{']
+        values = []
+        for i, (piece, dst) in enumerate(zip(recipe.pieces, recipe.destinations)):
+            lines.append(f'  %w{i} = reloc.window %x axis {recipe.axis} start {piece} '
+                         f'count 1 step 1 : {src} -> {mid}')
+            lines.append(f'  %v{i} = reloc.reshape %w{i} to {_shape(dst.shape)} : '
+                         f'{mid} -> {_type(dst.shape, dtype)}')
+            values.append(f'%v{i}')
+        lines.extend([f'  return {", ".join(values)} : {types}', '}'])
+        return '\n'.join(lines) + '\n'
     count = len(recipe.pieces)
     lhs = f'%parts:{count}' if count > 1 else '%parts'
     values = ', '.join(f'%parts#{i}' for i in range(count)) if count > 1 else lhs
@@ -138,6 +167,8 @@ def emit_mlir(recipe, *, include_contract=True):
     Layout-only recipes keep one dtype throughout; a typed recipe's dtype
     changes exactly at its value transforms and must end at the destination's.
     """
+    if isinstance(recipe, UnbindRecipe):
+        return _emit_unbind(recipe)
     if isinstance(recipe, SplitRecipe):
         return _emit_split(recipe)
     if isinstance(recipe, PlacementRecipe):

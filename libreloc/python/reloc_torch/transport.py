@@ -245,7 +245,7 @@ def execute_copies(entry, dst, sources):
         entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
 
 
-def execute_split(entry, source, axis, sizes, device):
+def execute_split(entry, source, axis, sizes, device, drop_axis=False):
     """Bind one live allocation and complete the selected copies as one group."""
     import torch
     from .group import prepare_transfer_group, execute_transfer_group
@@ -256,7 +256,7 @@ def execute_split(entry, source, axis, sizes, device):
     artifact = entry.compiled
     recipe = artifact.recipe
     spec = recipe.source
-    if (device.type != "cuda" or axis != recipe.axis or
+    if (device.type != "cuda" or axis != recipe.axis or drop_axis != recipe.drop_axis or
             list(sizes) != [recipe.sizes[i] for i in recipe.pieces]):
         raise RuntimeError("split signature mismatch")
     with suspend_interception():
@@ -295,38 +295,45 @@ def execute_split(entry, source, axis, sizes, device):
 def execute_placement(entry, sources, out_shape, device):
     """Validate every slot before submitting the first blocking H2D."""
     import torch
+    from .recipe import UnbindRecipe
     from .runtime import _fallback, suspend_interception
 
     if entry.closed:
         raise RuntimeError("execution entry is closed")
     artifact = entry.compiled
     recipe = artifact.recipe
-    spec = recipe.destination
+    packed = isinstance(recipe, UnbindRecipe)
+    spec = recipe.source if packed else recipe.destination
+    inputs = (spec,) if packed else tuple(slot.source for slot in recipe.slots)
+    direct = artifact.layout if packed else artifact.concat
     shape = tuple(d.value for d in spec.shape)
-    if (len(sources) != len(recipe.slots) or tuple(out_shape) != shape or
+    if (len(sources) != len(inputs) or tuple(out_shape) != shape or
             device.type != "cuda"):
         raise RuntimeError("placement signature mismatch")
     promised = ConcreteDescriptor(shape, tuple(s.value for s in spec.strides), spec.dtype, device)
     with suspend_interception():
-        for source, slot in zip(sources, recipe.slots):
+        for source, desc in zip(sources, inputs):
             reason = source_reason(source)
             if (reason or source.device.type != "cpu" or compat.dtype_name(source.dtype) != spec.dtype
-                    or tuple(source.shape) != tuple(d.value for d in slot.source.shape)
+                    or tuple(source.shape) != tuple(d.value for d in desc.shape)
                     or source.is_neg() or source.is_conj()):
-                mismatch = "concat_source" if artifact.concat is not None else "stack_source"
+                mismatch = ("unbind_source" if packed else
+                            "concat_source" if direct is not None else "stack_source")
                 return _fallback(entry, sources[0], (), reason or mismatch, promised, sources[1:])
 
         runtime = entry.runtime
         runtime._require_open()
         out = torch.empty(shape, dtype=sources[0].dtype, device=device)
-        if artifact.concat is not None:
+        if direct is not None:
             # The native binder proves a full row partition. One pitched
             # H2D per source, directly on the caller stream, needs no staging.
             views = [_storage_view(src, "host", -1) for src in sources]
             destination = _storage_view(out, "cuda", out.device.index)
             entry.diagnostics.increment("runtime_executions")
-            artifact.concat.execute(views, destination, compat.cuda_stream_handle(out.device),
-                                    (*sources, out))
+            direct.execute(views, destination, compat.cuda_stream_handle(out.device), (*sources, out))
+            if packed:
+                entry.diagnostics.increment("unbind_transfers")
+                entry.diagnostics.increment("unbind_payload_bytes", out.nbytes)
             entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
             return out
 

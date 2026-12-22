@@ -665,6 +665,7 @@ def fx_kind(node):
             hasattr(node.args[0], 'meta') and is_tensor(graph_value(node.args[0]))):
         return 'slice'
     kinds = {
+        torch.unbind: 'unbind', aten.unbind.int: 'unbind',
         torch.chunk: 'split', aten.chunk.default: 'split',
         torch.split: 'split', torch.split_with_sizes: 'split',
         aten.split.Tensor: 'split', aten.split.sizes: 'split', aten.split.default: 'split',
@@ -711,7 +712,7 @@ def fx_kind(node):
         target = quantized_overload(node)
         return kinds.get(target if target is not None else node.target)
     if node.op == 'call_method':
-        return {'chunk': 'split', 'split': 'split', 'split_with_sizes': 'split',
+        return {'unbind': 'unbind', 'chunk': 'split', 'split': 'split', 'split_with_sizes': 'split',
                 'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
                 'half': 'transfer', 'float': 'transfer', 'bfloat16': 'transfer',
                 'permute': 'permute', 'transpose': 'transpose', 't': 'transpose', 'view': 'reshape',
@@ -799,6 +800,29 @@ def fx_canonical_call(node, source_value):
     import torch
     aten = torch.ops.aten
     kind = fx_kind(node)
+    if kind == 'unbind':
+        args, kwargs = node.args, dict(node.kwargs)
+        if not args:
+            args = (kwargs.pop('input' if 'input' in kwargs else 'self', None),)
+        if len(args) == 1:
+            key = 'axis' if node.target is not aten.unbind.int and 'axis' in kwargs else 'dim'
+            args = (*args, kwargs.pop(key, 0))
+        if len(args) != 2 or kwargs or not is_tensor(source_value):
+            raise ValueError('unbind_arguments')
+        root, dim = args
+        if type(dim) is not int or any(type(d) is not int for d in source_value.shape):
+            raise ValueError('symbolic_unbind')
+        if source_value.ndim < 2 or not -source_value.ndim <= dim < source_value.ndim:
+            raise ValueError('unbind_axis')
+        if not all(source_value.shape):
+            raise ValueError('empty_tensor')
+        if source_value.size(dim) > 65536:
+            raise ValueError('unbind_count')
+        captured = graph_value(node)
+        if captured is not None and (not isinstance(captured, (tuple, list))
+                                     or len(captured) != source_value.size(dim)):
+            raise ValueError('unbind_count')
+        return aten.unbind.int, (root, dim % source_value.ndim), {}
     if kind == 'split':
         return _split_call(node, source_value)
     if kind == 'slice' and node.target in ('select', torch.select, aten.select.int):

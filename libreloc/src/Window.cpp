@@ -211,6 +211,28 @@ WindowProgram::bindConcat(int64_t axis,
   return result;
 }
 
+std::variant<PlacementLayout, BindError>
+PlacementLayout::bindBacking(const BoundPlan &plan,
+                             const std::vector<int64_t> &shape) {
+  PlacementLayout result;
+  auto &dst = result.destination;
+  dst.shape = shape;
+  dst.width = plan.elementSize;
+  if (shape.empty() || shape.size() > 64 ||
+      (dst.width != 2 && dst.width != 4) || !footprint(dst) || plan.typed ||
+      !plan.padRegions.empty() || plan.totalBytes != dst.bytes ||
+      plan.extents.size() != 1 ||
+      plan.extents.front() != dst.bytes / dst.width ||
+      plan.srcStrides.size() != 1 || plan.srcStrides.front() != 1 ||
+      plan.dstStrides.size() != 1 || plan.dstStrides.front() != 1)
+    return BindError{"expected a dense identity backing plan"};
+  result.sources.push_back(dst);
+  result.rowPitch = dst.bytes;
+  result.regions.push_back({1, 1, dst.bytes});
+  result.prefixes.push_back(0);
+  return result;
+}
+
 std::optional<std::string>
 PlacementLayout::execute(const std::vector<BufferView> &inputs,
                          const BufferView &output, void *stream,

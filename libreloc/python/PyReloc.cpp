@@ -648,6 +648,14 @@ PYBIND11_MODULE(_pyreloc, m) {
 
   py::register_exception<BindException>(m, "BindError");
   py::class_<reloc::PlacementLayout>(m, "PlacementLayout")
+      .def_static(
+          "bind_backing",
+          [](const reloc::BoundPlan &plan, const std::vector<int64_t> &shape) {
+            auto bound = reloc::PlacementLayout::bindBacking(plan, shape);
+            if (auto *error = std::get_if<reloc::BindError>(&bound))
+              throw BindException(error->message);
+            return std::get<reloc::PlacementLayout>(std::move(bound));
+          })
       .def_property_readonly("rows", &reloc::PlacementLayout::rows)
       .def_property_readonly("pitch", &reloc::PlacementLayout::pitch)
       .def_property_readonly("offsets", &reloc::PlacementLayout::offsets)

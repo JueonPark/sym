@@ -38,6 +38,12 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   using RelocFoldPassBase::RelocFoldPassBase;
 
   void runOnOperation() override {
+    SmallVector<UnbindOp> unbinds;
+    getOperation().walk([&](UnbindOp op) { unbinds.push_back(op); });
+    for (UnbindOp op : unbinds)
+      if (failed(processUnbind(op)))
+        return signalPassFailure();
+
     // Expand only the requested pieces. The verifier proves the prefix
     // sums fit the input axis. Window folding derives each physical map.
     SmallVector<SplitOp> splits;
@@ -84,7 +90,8 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
     bool typed = llvm::any_of(chain, [](Operation *op) {
       return isTypedValueTransformOp(op) ||
-             isa<WindowOp, SplitOp, StackOp, ConcatOp, CopyRegionsOp>(op);
+             isa<WindowOp, UnbindOp, SplitOp, StackOp, ConcatOp, CopyRegionsOp>(
+                 op);
     });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
@@ -93,6 +100,35 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
         op->setAttr(kFallbackReasonAttrName,
                     StringAttr::get(&getContext(), reason));
     }
+    return success();
+  }
+
+  LogicalResult processUnbind(UnbindOp op) {
+    if (op->hasAttr(kFallbackAttrName) || !isa<BlockArgument>(op.getInput()))
+      return markFallback({op}, "unbind_input");
+    for (auto *parent = op->getParentOp(); parent;
+         parent = parent->getParentOp()) {
+      auto contract = parent->getAttrOfType<ContractAttr>("reloc.contract");
+      if (contract && !contract.hasImplicitLayoutsAndNoGuards())
+        return markFallback({op}, "binding_contract");
+    }
+    SmallVector<int64_t> strides, offsets;
+    if (failed(op.computeViews(strides, offsets)))
+      return failure();
+    auto type = cast<sym::SymbolicTensorType>(op.getInput().getType());
+    PlanAttr plan = PlanBuilder(type).finalize(op.getLoc());
+    if (!plan)
+      return failure();
+    OpBuilder builder(op);
+    auto backing =
+        PlanResultOp::create(builder, op.getLoc(), type, op.getInput(), plan);
+    auto views = UnbindViewsOp::create(builder, op.getLoc(),
+                                       op.getResultTypes(), backing.getResult(),
+                                       op.getOrderAttr(), op.getAxisAttr(),
+                                       builder.getDenseI64ArrayAttr(strides),
+                                       builder.getDenseI64ArrayAttr(offsets));
+    op->replaceAllUsesWith(views.getResults());
+    op.erase();
     return success();
   }
 

@@ -17,6 +17,68 @@
 using namespace mlir;
 using namespace mlir::reloc;
 
+namespace {
+LogicalResult unbindLayout(Operation *op, ArrayRef<int64_t> order,
+                           uint64_t axis, SmallVectorImpl<int64_t> &strides,
+                           SmallVectorImpl<int64_t> &offsets) {
+  auto input = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
+  auto shape = input.getShape();
+  if (!staticElementCount(input) || shape.size() < 2 ||
+      order.size() != shape.size() || axis >= order.size())
+    return op->emitOpError(
+        "expected a static positive backing and valid unbind axis");
+  SmallVector<int64_t> dense(shape.size());
+  int64_t stride = 1;
+  for (size_t i = shape.size(); i-- > 0;) {
+    dense[i] = stride;
+    stride *= cast<sym::ConstantExprAttr>(shape[i]).getValue();
+  }
+  SmallVector<Attribute> resultShape;
+  SmallVector<bool> seen(shape.size(), false);
+  for (auto [i, dim] : llvm::enumerate(order)) {
+    if (dim < 0 || static_cast<size_t>(dim) >= shape.size() || seen[dim])
+      return op->emitOpError("expected a permutation of backing axes");
+    seen[dim] = true;
+    if (i != axis) {
+      resultShape.push_back(shape[dim]);
+      strides.push_back(dense[dim]);
+    }
+  }
+  const auto fixed = order[axis];
+  if (cast<sym::ConstantExprAttr>(shape[fixed]).getValue() !=
+      static_cast<int64_t>(op->getNumResults()))
+    return op->emitOpError("expected one view per unbound coordinate");
+  for (auto [i, type] : llvm::enumerate(op->getResultTypes())) {
+    auto view = cast<sym::SymbolicTensorType>(type);
+    if (view.getShape() != ArrayRef<Attribute>(resultShape) ||
+        view.getElementType() != input.getElementType())
+      return op->emitOpError("unbind view shape or dtype mismatch");
+    offsets.push_back(static_cast<int64_t>(i) * dense[fixed]);
+  }
+  return success();
+}
+} // namespace
+
+LogicalResult UnbindOp::computeViews(SmallVectorImpl<int64_t> &strides,
+                                     SmallVectorImpl<int64_t> &offsets) {
+  return unbindLayout(*this, getOrder(), getAxis(), strides, offsets);
+}
+
+LogicalResult UnbindOp::verify() {
+  SmallVector<int64_t> strides, offsets;
+  return computeViews(strides, offsets);
+}
+
+LogicalResult UnbindViewsOp::verify() {
+  SmallVector<int64_t> strides, offsets;
+  if (failed(unbindLayout(*this, getOrder(), getAxis(), strides, offsets)))
+    return failure();
+  if (getStrides() != ArrayRef<int64_t>(strides) ||
+      getOffsets() != ArrayRef<int64_t>(offsets))
+    return emitOpError("unbind map disagrees with fixed coordinates");
+  return success();
+}
+
 LogicalResult SplitOp::verify() {
   auto input = cast<sym::SymbolicTensorType>(getInput().getType());
   auto shape = input.getShape();

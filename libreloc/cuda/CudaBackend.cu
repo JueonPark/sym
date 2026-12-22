@@ -298,12 +298,18 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
   for (size_t i = 0; i < inputs.size(); ++i) {
     auto [planes, rows, width] = regions[i];
     for (int64_t plane = 0; plane < planes; ++plane) {
-      status = cudaMemcpy2DAsync(
-          reinterpret_cast<void *>(output.base + prefixes[i] +
-                                   plane * rowCount * rowPitch),
-          rowPitch,
-          reinterpret_cast<const void *>(inputs[i].base + plane * rows * width),
-          width, width, rows, cudaMemcpyHostToDevice, asStream(stream));
+      auto *dst = reinterpret_cast<void *>(output.base + prefixes[i] +
+                                           plane * rowCount * rowPitch);
+      auto *src =
+          reinterpret_cast<const void *>(inputs[i].base + plane * rows * width);
+      // One dense backing needs no pitch and can exceed the device's pitch
+      // limit.
+      if (rows == 1 && width == rowPitch)
+        status = cudaMemcpyAsync(dst, src, width, cudaMemcpyHostToDevice,
+                                 asStream(stream));
+      else
+        status = cudaMemcpy2DAsync(dst, rowPitch, src, width, width, rows,
+                                   cudaMemcpyHostToDevice, asStream(stream));
       if (status != cudaSuccess)
         break;
     }
@@ -317,7 +323,7 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
            cudaGetErrorString(completion);
   }
   if (status != cudaSuccess)
-    return std::string("cudaMemcpy2DAsync: ") + cudaGetErrorString(status);
+    return std::string("placement copy failed: ") + cudaGetErrorString(status);
   return std::nullopt;
 }
 

@@ -377,6 +377,61 @@ json::Array parameterDeclarations(reloc::TypedPlanAttr plan) {
 }
 // Validate the entire original region before folding. Block arguments can
 // feed multiple chains, but intermediates and results have exactly one use.
+int exportUnbind(ModuleOp module, func::FuncOp function, Outputs &outputs,
+                 StringRef inputHash, reloc::UnbindOp unbind,
+                 llvm::function_ref<int(StringRef, StringRef)> unsupported) {
+  auto ret = dyn_cast<func::ReturnOp>(function.front().getTerminator());
+  if (!ret || function.getNumArguments() != 1 ||
+      !llvm::hasSingleElement(function.front().without_terminator()) ||
+      !llvm::equal(ret.getOperands(), unbind.getOutputs()) ||
+      unbind->hasAttr("reloc.fallback"))
+    return unsupported("unbind_signature",
+                       "expected ordered views of one packed input");
+  auto source =
+      cast<sym::SymbolicTensorType>(function.getArgument(0).getType());
+  auto element = source.getElementType();
+  if (source.getShape().size() > 64 ||
+      !(element.isF16() || element.isF32() || element.isBF16()))
+    return unsupported("unbind_input",
+                       "expected a packed f16, bf16 or f32 input");
+
+  PassManager passes(module.getContext());
+  passes.addPass(reloc::createRelocFoldPass());
+  if (failed(passes.run(module)) || failed(verify(module)))
+    return 1;
+  auto views = ret.getOperand(0).getDefiningOp<reloc::UnbindViewsOp>();
+  if (!views || !llvm::equal(ret.getOperands(), views.getOutputs()))
+    return unsupported("unbind_views", "expected a complete unbind view plan");
+  auto backing = views.getInput().getDefiningOp<reloc::PlanResultOp>();
+  if (!backing || backing.getInput() != function.getArgument(0))
+    return unsupported("unbind_input", "expected one backing transfer");
+  std::vector<std::string> names;
+  auto encoded = reloc::encodePlan(backing.getPlan(), backing.getLoc(), &names);
+  if (failed(encoded) || !names.empty())
+    return 1;
+  StringRef blob(reinterpret_cast<const char *>(encoded->data()),
+                 encoded->size());
+  auto array = [](ArrayRef<int64_t> values) {
+    json::Array result;
+    for (auto value : values)
+      result.push_back(value);
+    return result;
+  };
+  auto meta = baseManifest("ok", 8, 0);
+  meta["plan_count"] = 1;
+  meta["symbols"] = json::Array{};
+  meta["logical_source"] = descriptor(source);
+  meta["logical_destination"] = descriptor(source);
+  meta["constraints"] = json::Object{{"divisibility", json::Array{}}};
+  meta["views"] = json::Object{{"order", array(views.getOrder())},
+                               {"axis", static_cast<int64_t>(views.getAxis())},
+                               {"strides", array(views.getStrides())},
+                               {"offsets", array(views.getOffsets())}};
+  meta["plan_sha256"] = digest(blob);
+  meta["input_sha256"] = inputHash;
+  return outputs.publish(std::move(meta), blob) ? 0 : 1;
+}
+
 int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
                   StringRef inputHash,
                   llvm::function_ref<int(StringRef, StringRef)> unsupported) {
@@ -384,6 +439,9 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
       !function.getNumArguments() || !function.getNumResults())
     return unsupported("window_signature",
                        "expected a nonempty single-block window region");
+  if (auto unbind = dyn_cast<reloc::UnbindOp>(function.front().front()))
+    return exportUnbind(module, function, outputs, inputHash, unbind,
+                        unsupported);
   auto supported = [](Type t) {
     auto tensor = dyn_cast<sym::SymbolicTensorType>(t);
     return tensor && tensor.getShape().size() <= 64 &&

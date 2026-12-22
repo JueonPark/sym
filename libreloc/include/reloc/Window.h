@@ -11,7 +11,7 @@ namespace reloc {
 
 struct WindowTensor {
   std::vector<int64_t> shape;
-  uint32_t width = 0; // IEEE f16 or f32 in bytes
+  uint32_t width = 0; // Storage width in bytes
   int64_t bytes = 0;
 };
 
@@ -26,6 +26,10 @@ struct WindowResult {
 /// in bytes. No invocation pointers are retained.
 class PlacementLayout {
 public:
+  /// Bind a coalesced identity plan as one direct transfer, with no staging.
+  static std::variant<PlacementLayout, BindError>
+  bindBacking(const BoundPlan &plan, const std::vector<int64_t> &shape);
+
   int64_t rows() const { return rowCount; }
   int64_t pitch() const { return rowPitch; }
   const std::vector<int64_t> &offsets() const { return prefixes; }
