@@ -1006,6 +1006,12 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
             root = _tensor_input(root)
         while True:
             following = [u for u in members[-1].users if (_layout(u) or _transfer(u) or _typed(u)) and _tensor_input(u) is members[-1]]
+            # A second lookup on the destination belongs to model compute.
+            # Its result may feed mutations that do not alias the uploaded rows.
+            if (any(compat.fx_kind(n) == "index_select" for n in members)
+                    and any(_moves_device(n) for n in members)
+                    and any(compat.fx_kind(n) == "index_select" for n in following)):
+                break
             if len(following) != 1:
                 break
             members.append(following[0])

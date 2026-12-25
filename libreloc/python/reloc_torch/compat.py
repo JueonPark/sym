@@ -332,6 +332,8 @@ class SymbolicContext:
                 raise UnsupportedSymbolicExpr('noninteger source dimension')
             node = value.node
             expr, env = node.expr, node.shape_env
+            if isinstance(expr, sympy.Integer):
+                continue  # Dynamo may have specialized a formerly dynamic extent.
             if not isinstance(expr, sympy.Symbol) or env is None or expr not in env.backed_var_to_val:
                 raise UnsupportedSymbolicExpr('source dimension is not an independent backed symbol')
             key = (env, expr)
