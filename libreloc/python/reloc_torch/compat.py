@@ -665,6 +665,8 @@ def fx_kind(node):
             hasattr(node.args[0], 'meta') and is_tensor(graph_value(node.args[0]))):
         return 'slice'
     kinds = {
+        torch.repeat_interleave: 'interleave', aten.repeat_interleave.self_int: 'interleave',
+        aten.repeat_interleave.self_Tensor: 'interleave', aten.repeat_interleave.Tensor: 'interleave',
         aten.repeat.default: 'repeat',
         torch.broadcast_to: 'broadcast', aten.broadcast_to.default: 'broadcast',
         aten.expand.default: 'broadcast', aten.expand_as.default: 'broadcast',
@@ -715,7 +717,7 @@ def fx_kind(node):
         target = quantized_overload(node)
         return kinds.get(target if target is not None else node.target)
     if node.op == 'call_method':
-        return {'repeat': 'repeat', 'expand': 'broadcast', 'expand_as': 'broadcast', 'broadcast_to': 'broadcast',
+        return {'repeat_interleave': 'interleave', 'repeat': 'repeat', 'expand': 'broadcast', 'expand_as': 'broadcast', 'broadcast_to': 'broadcast',
                 'unbind': 'unbind', 'chunk': 'split', 'split': 'split', 'split_with_sizes': 'split',
                 'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
                 'half': 'transfer', 'float': 'transfer', 'bfloat16': 'transfer',
@@ -725,6 +727,42 @@ def fx_kind(node):
                 'narrow': 'slice', 'index_select': 'index_select',
                 'size': 'scalar'}.get(node.target)
     return None
+
+
+def _interleave_call(node, source):
+    import torch
+    from .symbolic import interleave_shape
+
+    aten = torch.ops.aten.repeat_interleave
+    if node.target in (aten.Tensor, aten.self_Tensor):
+        raise ValueError('interleave_tensor')
+    args, kwargs = list(node.args), dict(node.kwargs)
+    if not args:
+        args.append(kwargs.pop('input' if 'input' in kwargs else 'self', None))
+    if len(args) == 1:
+        if 'repeats' not in kwargs:
+            raise ValueError('interleave_tensor')
+        args.append(kwargs.pop('repeats'))
+    if len(args) == 2:
+        key = 'axis' if node.target is not aten.self_int and 'axis' in kwargs else 'dim'
+        args.append(kwargs.pop(key, None))
+    size = kwargs.pop('output_size', None)
+    if len(args) != 3 or kwargs:
+        raise ValueError('interleave_arguments')
+    root, count, axis = args
+    if is_tensor(count) or (hasattr(count, 'meta') and is_tensor(graph_value(count))):
+        raise ValueError('interleave_tensor')
+    # The operation preserves device. Dynamo can retain the output
+    # metadata even when the producer is outside our FX vocabulary.
+    device_witness = source if is_tensor(source) else graph_value(node)
+    if is_tensor(device_witness) and device_witness.device.type == 'cuda':
+        raise ValueError('interleave_cuda_source')
+    if not is_tensor(source):
+        raise ValueError('metadata_unavailable')
+    interleave_shape(source.shape, count, axis, source.element_size(), size)
+    if axis is not None:
+        axis %= source.ndim
+    return aten.self_int, (root, count, axis), {'output_size': size}
 
 
 def _broadcast_call(node, source):
@@ -839,6 +877,8 @@ def fx_canonical_call(node, source_value):
     import torch
     aten = torch.ops.aten
     kind = fx_kind(node)
+    if kind == 'interleave':
+        return _interleave_call(node, source_value)
     if kind == 'repeat':
         from .symbolic import repeat_shape
 

@@ -1,4 +1,4 @@
-"""Compare broadcast and repeat H2D copies with the same dense output."""
+"""Compare repeated H2D reads with the same dense output."""
 import argparse
 import json
 
@@ -29,6 +29,14 @@ def repeat_destination(x):
     return x.to("cuda:0").repeat(2, 4, 4)
 
 
+def interleave_transfer(x):
+    return torch.repeat_interleave(x, 32, dim=-2, output_size=4096).to("cuda:0")
+
+
+def interleave_destination(x):
+    return x.to("cuda:0").repeat_interleave(32, dim=-2, output_size=4096)
+
+
 def request(x, bias, move):
     return (move(x) + bias).relu()
 
@@ -38,8 +46,8 @@ def compare(fn, args, profile, kind):
     arms = ["eager", "inductor", "sym"]
     if fn is transfer:
         arms.extend(["source", "destination"])
-    elif fn is repeat_transfer:
-        # Eager repeat already materializes the CPU control.
+    elif fn in (repeat_transfer, interleave_transfer):
+        # Both eager operations already materialize the CPU control.
         arms.append("destination")
     for arm in arms:
         torch._dynamo.reset()
@@ -57,7 +65,8 @@ def compare(fn, args, profile, kind):
                 run = torch.compile(fn, backend="inductor" if arm == "inductor" else capture,
                                     dynamic=False, fullgraph=True)
             else:
-                destination = repeat_destination if kind == "repeat" else destination_side
+                destination = {"repeat": repeat_destination, "broadcast": destination_side,
+                               "interleave": interleave_destination}[kind]
                 run = {"eager": fn, "source": source_side, "destination": destination}[arm]
             return run(*args)
 
@@ -85,11 +94,17 @@ def compare(fn, args, profile, kind):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", action="store_true")
-    parser.add_argument("--repeat", action="store_true", help="Tile two axes and prepend a batch axis")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--repeat", action="store_true", help="Tile two axes and prepend a batch axis")
+    modes.add_argument("--interleave", action="store_true", help="Repeat each row consecutively")
     args = parser.parse_args()
-    torch.manual_seed(349 if args.repeat else 346)
+    torch.manual_seed(350 if args.interleave else 349 if args.repeat else 346)
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
-        if args.repeat:
+        if args.interleave:
+            x = torch.randn(2, 128, 128)
+            bias = torch.randn(2, 4096, 128, device="cuda:0")
+            move, kind = interleave_transfer, "interleave"
+        elif args.repeat:
             x = torch.randn(512, 64)
             bias = torch.randn(2, 2048, 256, device="cuda:0")
             move, kind = repeat_transfer, "repeat"

@@ -233,7 +233,24 @@ class RepeatRecipe:
                             _TENSOR_DTYPES[self.source.dtype] // 8)
 
 
-RepeatedReadRecipe = BroadcastRecipe | RepeatRecipe
+@dataclass(frozen=True)
+class InterleaveRecipe:
+    """Copy each element consecutively along an axis or in flattened order."""
+    source: TensorSpec
+    count: int
+    axis: int | None
+    scalar: bool = False
+    direction = "h2d"
+    kind = "interleave"
+
+    @property
+    def shape(self):
+        from .symbolic import interleave_shape
+        return interleave_shape(tuple(d.value for d in self.source.shape), self.count,
+                                self.axis, _TENSOR_DTYPES[self.source.dtype] // 8)
+
+
+RepeatedReadRecipe = BroadcastRecipe | RepeatRecipe | InterleaveRecipe
 
 
 @dataclass(frozen=True)

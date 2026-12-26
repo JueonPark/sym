@@ -3,6 +3,33 @@ from dataclasses import dataclass
 from functools import reduce
 
 
+def interleave_shape(source, count, axis, element_size, output_size=None):
+    """Resolve the consecutive-copy extent before evaluating fake tensors."""
+    from math import prod
+
+    if (any(type(n) is not int for n in source) or type(count) is not int
+            or (axis is not None and type(axis) is not int)
+            or (output_size is not None and type(output_size) is not int)):
+        raise ValueError('symbolic_interleave')
+    if count < 0:
+        raise ValueError('interleave_count')
+    if not count or 0 in source:
+        raise ValueError('empty_tensor')
+    if axis is None:
+        shape, index = [prod(source)], 0
+    else:
+        if not -len(source) <= axis < len(source):
+            raise ValueError('interleave_axis')
+        shape, index = list(source), axis
+    if len(source) > 64 or len(shape) >= 64:
+        raise ValueError('interleave_rank')
+    shape[index] = _i64(shape[index] * count)
+    _i64(prod(shape) * element_size)
+    if output_size is not None and output_size != shape[index]:
+        raise ValueError('interleave_output_size')
+    return tuple(shape)
+
+
 def repeat_shape(source, factors, element_size):
     """Validate the dense size and rank of the split tile axes before tracing."""
     if any(type(n) is not int for n in (*source, *factors)):

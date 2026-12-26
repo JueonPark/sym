@@ -380,7 +380,7 @@ json::Array parameterDeclarations(reloc::TypedPlanAttr plan) {
 int exportBacking(ModuleOp module, func::FuncOp function, Outputs &outputs,
                   StringRef inputHash, Operation *op,
                   llvm::function_ref<int(StringRef, StringRef)> unsupported) {
-  bool repeat = isa<reloc::RepeatOp>(op);
+  bool repeat = isa<reloc::RepeatOp, reloc::RepeatInterleaveOp>(op);
   bool broadcast = repeat || isa<reloc::BroadcastOp>(op);
   auto ret = dyn_cast<func::ReturnOp>(function.front().getTerminator());
   if (!ret || function.getNumArguments() != 1 ||
@@ -463,8 +463,8 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
       !function.getNumArguments() || !function.getNumResults())
     return unsupported("window_signature",
                        "expected a nonempty single-block window region");
-  if (isa<reloc::UnbindOp, reloc::BroadcastOp, reloc::RepeatOp>(
-          function.front().front()))
+  if (isa<reloc::UnbindOp, reloc::BroadcastOp, reloc::RepeatOp,
+          reloc::RepeatInterleaveOp>(function.front().front()))
     return exportBacking(module, function, outputs, inputHash,
                          &function.front().front(), unsupported);
   auto supported = [](Type t) {

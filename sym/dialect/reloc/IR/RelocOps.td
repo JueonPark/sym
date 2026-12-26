@@ -73,18 +73,39 @@ def Reloc_RepeatOp : Reloc_Op<"repeat", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_RepeatInterleaveOp : Reloc_Op<"repeat_interleave", [Pure]> {
+  let summary = "Repeat each coordinate consecutively in a fresh dense result";
+  let description = [{
+    A positive count splits the selected result coordinate into a source
+    coordinate and a copy index. Omit the axis to flatten in row-major order.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$count, OptionalAttr<I64Attr>:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `count` $count (`axis` $axis^)? attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult computeTiles(::llvm::SmallVectorImpl<int64_t> &tiles,
+                                      ::llvm::SmallVectorImpl<int64_t> &reads,
+                                      ::llvm::SmallVectorImpl<int64_t> &writes);
+  }];
+  let hasVerifier = 1;
+}
+
 def Reloc_BroadcastCopyOp : Reloc_Op<"broadcast_copy", [Pure]> {
   let summary = "Read a compact backing with repetitions into fresh dense storage";
   let description = [{
-    With tiles, each repeated non-singleton dimension is split into
-    [factor, source extent]. Its outer coordinate has zero read stride.
+    Periodic tiles split a repeated dimension into [factor, source extent].
+    Interleave instead uses [source extent, count]. In both cases the copy
+    index has zero read stride.
     The dense writes collapse to the result shape without a second copy.
   }];
-  let arguments = (ins Reloc_SymTensor:$input, OptionalAttr<DenseI64ArrayAttr>:$tiles,
+  let arguments = (ins Reloc_SymTensor:$input, OptionalAttr<I64Attr>:$interleave,
+                       OptionalAttr<I64Attr>:$axis, OptionalAttr<DenseI64ArrayAttr>:$tiles,
                        DenseI64ArrayAttr:$reads, DenseI64ArrayAttr:$writes);
   let results = (outs Reloc_SymTensor:$result);
   let assemblyFormat = [{
-    $input (`tiles` $tiles^)? `reads` $reads `writes` $writes attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+    $input (`interleave` $interleave^ (`axis` $axis^)?)? (`tiles` $tiles^)? `reads` $reads `writes` $writes attr-dict `:` qualified(type($input)) `->` qualified(type($result))
   }];
   let hasVerifier = 1;
 }
