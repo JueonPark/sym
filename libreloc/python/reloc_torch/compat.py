@@ -665,6 +665,8 @@ def fx_kind(node):
             hasattr(node.args[0], 'meta') and is_tensor(graph_value(node.args[0]))):
         return 'slice'
     kinds = {
+        torch.broadcast_to: 'broadcast', aten.broadcast_to.default: 'broadcast',
+        aten.expand.default: 'broadcast', aten.expand_as.default: 'broadcast',
         torch.unbind: 'unbind', aten.unbind.int: 'unbind',
         torch.chunk: 'split', aten.chunk.default: 'split',
         torch.split: 'split', torch.split_with_sizes: 'split',
@@ -712,7 +714,8 @@ def fx_kind(node):
         target = quantized_overload(node)
         return kinds.get(target if target is not None else node.target)
     if node.op == 'call_method':
-        return {'unbind': 'unbind', 'chunk': 'split', 'split': 'split', 'split_with_sizes': 'split',
+        return {'expand': 'broadcast', 'expand_as': 'broadcast', 'broadcast_to': 'broadcast',
+                'unbind': 'unbind', 'chunk': 'split', 'split': 'split', 'split_with_sizes': 'split',
                 'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
                 'half': 'transfer', 'float': 'transfer', 'bfloat16': 'transfer',
                 'permute': 'permute', 'transpose': 'transpose', 't': 'transpose', 'view': 'reshape',
@@ -721,6 +724,41 @@ def fx_kind(node):
                 'narrow': 'slice', 'index_select': 'index_select',
                 'size': 'scalar'}.get(node.target)
     return None
+
+
+def _broadcast_call(node, source):
+    import torch
+    from .symbolic import broadcast_shape
+
+    aten = torch.ops.aten
+    args, kwargs = node.args, dict(node.kwargs)
+    if not args:
+        args = (kwargs.pop('input' if 'input' in kwargs else 'self', None),)
+    root, *sizes = args
+    if not is_tensor(source):
+        raise ValueError('broadcast_source')
+    if node.target in ('expand_as', aten.expand_as.default):
+        if not sizes:
+            sizes = [kwargs.pop('other', None)]
+        if len(sizes) != 1 or kwargs or getattr(sizes[0], 'op', None) != 'placeholder':
+            raise ValueError('broadcast_witness')
+        other = graph_value(sizes[0])
+        if not is_tensor(other):
+            raise ValueError('broadcast_witness')
+        broadcast_shape(source.shape, other.shape, source.element_size())
+        return aten.expand_as.default, (root, sizes[0]), {}
+    if node.target is aten.expand.default and kwargs.pop('implicit', False) is not False:
+        raise ValueError('broadcast_arguments')
+    if not sizes:
+        sizes = [kwargs.pop('size', None)]
+    if len(sizes) == 1 and isinstance(sizes[0], (list, tuple)):
+        sizes = sizes[0]
+    elif node.target != 'expand':
+        raise ValueError('broadcast_arguments')
+    if kwargs:
+        raise ValueError('broadcast_arguments')
+    shape = broadcast_shape(source.shape, sizes, source.element_size())
+    return aten.expand.default, (root, list(shape)), {}
 
 
 def _split_call(node, source):
@@ -800,6 +838,8 @@ def fx_canonical_call(node, source_value):
     import torch
     aten = torch.ops.aten
     kind = fx_kind(node)
+    if kind == 'broadcast':
+        return _broadcast_call(node, source_value)
     if kind == 'unbind':
         args, kwargs = node.args, dict(node.kwargs)
         if not args:

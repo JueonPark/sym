@@ -20,7 +20,7 @@ import struct
 
 from . import compat
 from .recipe import (BindingParam, Cast, Dequantize, Fill, InlineParam, IndexSelect, Pad, Recipe, Reshape,
-                     ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe, TensorSpec, Transpose, Window)
+                     BroadcastRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe, TensorSpec, Transpose, Window)
 from .symbolic import (Const, SymbolSource, UnsupportedSymbolicExpr, dense_strides,
                        add, expression, infer_reshape, mul, operation_shape, product)
 
@@ -36,7 +36,7 @@ class Candidate:
     source: str
     tail: str
     members: tuple[str, ...]
-    recipe: Recipe | PlacementRecipe | SplitRecipe | UnbindRecipe
+    recipe: Recipe | BroadcastRecipe | PlacementRecipe | SplitRecipe | UnbindRecipe
     symbol_sources: tuple[SymbolSource, ...]
     # External scalar placeholders required by the exact original callable.
     # Each (FX node name, Expr) is evaluable from symbol_sources.
@@ -132,6 +132,8 @@ def normalize_graph(gm, example_inputs=None):
                 # unsupported call look like an unknown target.
                 reason = str(error)
                 node.meta['reloc_reason'] = reason if reason in {
+                    'broadcast_arguments', 'broadcast_shape', 'broadcast_source', 'broadcast_rank',
+                    'broadcast_witness', 'symbolic_broadcast', 'integer_overflow',
                     'unbind_arguments', 'unbind_axis', 'unbind_count', 'symbolic_unbind', 'empty_tensor',
                     'chunk_count', 'chunk_empty', 'chunk_arity', 'symbolic_chunk',
                     'split_sizes', 'split_arguments', 'split_axis', 'symbolic_split', 'split_count',
@@ -844,6 +846,49 @@ def _copy_regions(gm, normalized, candidates, exclusions):
         candidates.append(candidate)
 
 
+def _broadcast_candidate(gm, nodes, originals, view, transfer):
+    import torch
+
+    _require('reloc_reason' not in view.meta, view.meta.get('reloc_reason'))
+    root = _tensor_input(view)
+    _require(root is not None and root.op == 'placeholder', 'broadcast_source')
+    source = compat.graph_value(root)
+    _require(compat.is_tensor(source) and source.device.type == 'cpu' and
+             source.dtype in (torch.float16, torch.float32, torch.bfloat16), 'broadcast_source')
+    _require(not source.requires_grad or not torch.is_grad_enabled(), 'requires_grad')
+    expand_as = view.target is torch.ops.aten.expand_as.default
+    shape = tuple(compat.graph_value(view.args[1]).shape if expand_as else view.args[1])
+    expanded = compat.graph_value(view)
+    _require(compat.is_tensor(expanded) and tuple(expanded.shape) == shape, 'broadcast_shape')
+    # No repeated reads means preserve_format may retain observable unit strides.
+    _require(expanded.numel() > source.numel(), 'broadcast_identity')
+    context = compat.SymbolicContext.from_tensor(source)
+    scalar = source.ndim == 0
+    if scalar:
+        _require(source.storage_offset() == 0, 'source_layout')
+        src = TensorSpec((Const(1),), (Const(1),), Const(0), compat.dtype_name(source.dtype))
+    else:
+        src = context.tensor_spec(source, require_dense=False)
+        _require(src.offset == Const(0) and src.strides == dense_strides(src.shape), 'source_layout')
+    _require('reloc_reason' not in transfer.meta and len(transfer.all_input_nodes) == 1,
+             'broadcast_transfer')
+    opts = _options(transfer)
+    _require(opts.get('non_blocking', False) is False, 'nonblocking_unavailable')
+    _require(opts.get('pin_memory') in (None, False) and opts.get('memory_format') in
+             (None, torch.preserve_format, torch.contiguous_format), 'broadcast_transfer')
+    # Fake _to_copy may retain zero strides. A real overlapping expand
+    # materializes a fresh contiguous destination for these memory formats.
+    result = compat.graph_value(transfer)
+    _require(compat.is_tensor(result) and result.device.type == 'cuda' and
+             result.dtype == source.dtype and tuple(result.shape) == shape, 'broadcast_destination')
+    _safety(nodes, root, [view, transfer], multiple_results=True)
+    original, _ = _extract(gm, originals[view.name], [originals[transfer.name]], context, ())
+    witness = (view.args[1].name,) if expand_as else ()
+    return Candidate(root.name, transfer.name, (view.name, transfer.name),
+                     BroadcastRecipe(src, shape, scalar), (), (), original,
+                     device=result.device, parameters=witness)
+
+
 def _packed_unbind(gm, nodes, originals, unbind, chain):
     """Compile the H2D backing once. Only metadata may change before unbind."""
     import operator
@@ -951,7 +996,9 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
     originals = {n.name: n for n in gm.graph.nodes}
     exclusions = [Exclusion(n.name, n.meta['reloc_reason']) for n in nodes if 'reloc_reason' in n.meta]
     candidates, seen = [], set()
-    splits = []
+    # These regions own the transfer and are ineligible for joining
+    # ordinary per-input layout plans into a stack or concat.
+    independent = []
     for split in nodes:
         kind = compat.fx_kind(split)
         if kind not in ('split', 'unbind'):
@@ -965,7 +1012,7 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
             if producer is not None and _transfer(producer):
                 seen.add(producer)
                 try:
-                    splits.append(_packed_unbind(gm, nodes, originals, split, [producer, *chain]))
+                    independent.append(_packed_unbind(gm, nodes, originals, split, [producer, *chain]))
                 except (_Reject, UnsupportedSymbolicExpr) as error:
                     exclusions.append(Exclusion(split.name, error.reason))
                 continue
@@ -974,11 +1021,19 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
             continue
         seen.update(transfers)
         try:
-            splits.append(_split_candidate(gm, nodes, originals, split, transfers))
+            independent.append(_split_candidate(gm, nodes, originals, split, transfers))
         except (_Reject, UnsupportedSymbolicExpr) as error:
             exclusions.append(Exclusion(split.name, error.reason))
     for transfer in nodes:
         if not _transfer(transfer) or transfer in seen:
+            continue
+        view = _tensor_input(transfer)
+        if view is not None and compat.fx_kind(view) == 'broadcast':
+            seen.add(transfer)
+            try:
+                independent.append(_broadcast_candidate(gm, nodes, originals, view, transfer))
+            except (_Reject, UnsupportedSymbolicExpr) as error:
+                exclusions.append(Exclusion(transfer.name, error.reason))
             continue
         # Count across the entire layout-connected component, including forks.
         # A greedy linear walk alone can accidentally accept the first transfer
@@ -1037,4 +1092,4 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
         candidates = [c for c in candidates if c.tail not in batch.members]
         candidates.append(batch)
     _copy_regions(gm, nodes, candidates, exclusions)
-    return ImportReport(tuple(candidates + splits), tuple(dict.fromkeys(exclusions)))
+    return ImportReport(tuple(candidates + independent), tuple(dict.fromkeys(exclusions)))

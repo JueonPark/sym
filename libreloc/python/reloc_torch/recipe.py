@@ -208,6 +208,15 @@ LAYOUT_OPERATIONS = (Transpose, Reshape, Pad, Window)
 
 
 @dataclass(frozen=True)
+class BroadcastRecipe:
+    """A compact H2D followed by a fresh dense expansion on the destination."""
+    source: TensorSpec
+    shape: tuple[int, ...]
+    scalar: bool = False
+    direction = "h2d"
+
+
+@dataclass(frozen=True)
 class UnbindRecipe:
     """Views of one packed H2D result, after an optional permutation."""
     source: TensorSpec

@@ -44,6 +44,31 @@ def Reloc_TransposeOp : Reloc_Op<"transpose", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_BroadcastOp : Reloc_Op<"broadcast", [Pure]> {
+  let summary = "Materialize a trailing-axis broadcast across a transfer";
+  let arguments = (ins Reloc_SymTensor:$input);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult computeStrides(::llvm::SmallVectorImpl<int64_t> &reads,
+                                        ::llvm::SmallVectorImpl<int64_t> &writes);
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_BroadcastCopyOp : Reloc_Op<"broadcast_copy", [Pure]> {
+  let summary = "Read a compact backing with repetitions into fresh dense storage";
+  let arguments = (ins Reloc_SymTensor:$input, DenseI64ArrayAttr:$reads,
+                       DenseI64ArrayAttr:$writes);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `reads` $reads `writes` $writes attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
 def Reloc_UnbindOp : Reloc_Op<"unbind", [Pure]> {
   let summary = "Transfer one dense backing and project its permuted views";
   let description = [{

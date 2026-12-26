@@ -1,6 +1,6 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
 from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, IndexSelect, Pad, Quantize, Reshape,
-                     ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, Transpose, Window)
+                     BroadcastRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, Transpose, Window)
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
 
@@ -167,6 +167,13 @@ def emit_mlir(recipe, *, include_contract=True):
     Layout-only recipes keep one dtype throughout; a typed recipe's dtype
     changes exactly at its value transforms and must end at the destination's.
     """
+    if isinstance(recipe, BroadcastRecipe):
+        dtype = _DTYPES[recipe.source.dtype]
+        src = _type(recipe.source.shape, dtype)
+        dst = _type(tuple(map(Const, recipe.shape)), dtype)
+        return (f'func.func @torch_relocation(%x: {src}) -> {dst} {{\n'
+                f'  %out = reloc.broadcast %x : {src} -> {dst}\n'
+                f'  return %out : {dst}\n}}\n')
     if isinstance(recipe, UnbindRecipe):
         return _emit_unbind(recipe)
     if isinstance(recipe, SplitRecipe):

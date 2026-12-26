@@ -3,6 +3,28 @@ from dataclasses import dataclass
 from functools import reduce
 
 
+def broadcast_shape(source, requested, element_size):
+    """Resolve -1 only on existing axes and bound the dense allocation."""
+    if any(type(n) is not int for n in (*source, *requested)):
+        raise ValueError('symbolic_broadcast')
+    leading = len(requested) - len(source)
+    if leading < 0 or not 1 <= len(requested) <= 64:
+        raise ValueError('broadcast_rank')
+    result = []
+    size = element_size
+    for i, m in enumerate(requested):
+        n = 1 if i < leading else source[i - leading]
+        if m == -1 and i >= leading:
+            m = n
+        if not n or not m:
+            raise ValueError('empty_tensor')
+        if m < 0 or n not in (1, m):
+            raise ValueError('broadcast_shape')
+        size = _i64(size * m)
+        result.append(m)
+    return tuple(result)
+
+
 class UnsupportedSymbolicExpr(ValueError):
     reason = 'unsupported_symbolic_expr'
 

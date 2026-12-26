@@ -295,14 +295,15 @@ def execute_split(entry, source, axis, sizes, device, drop_axis=False):
 def execute_placement(entry, sources, out_shape, device):
     """Validate every slot before submitting the first blocking H2D."""
     import torch
-    from .recipe import UnbindRecipe
+    from .recipe import BroadcastRecipe, UnbindRecipe
     from .runtime import _fallback, suspend_interception
 
     if entry.closed:
         raise RuntimeError("execution entry is closed")
     artifact = entry.compiled
     recipe = artifact.recipe
-    packed = isinstance(recipe, UnbindRecipe)
+    packed = isinstance(recipe, (BroadcastRecipe, UnbindRecipe))
+    kind = "broadcast" if isinstance(recipe, BroadcastRecipe) else "unbind"
     spec = recipe.source if packed else recipe.destination
     inputs = (spec,) if packed else tuple(slot.source for slot in recipe.slots)
     direct = artifact.layout if packed else artifact.concat
@@ -317,7 +318,7 @@ def execute_placement(entry, sources, out_shape, device):
             if (reason or source.device.type != "cpu" or compat.dtype_name(source.dtype) != spec.dtype
                     or tuple(source.shape) != tuple(d.value for d in desc.shape)
                     or source.is_neg() or source.is_conj()):
-                mismatch = ("unbind_source" if packed else
+                mismatch = (kind + "_source" if packed else
                             "concat_source" if direct is not None else "stack_source")
                 return _fallback(entry, sources[0], (), reason or mismatch, promised, sources[1:])
 
@@ -332,8 +333,8 @@ def execute_placement(entry, sources, out_shape, device):
             entry.diagnostics.increment("runtime_executions")
             direct.execute(views, destination, compat.cuda_stream_handle(out.device), (*sources, out))
             if packed:
-                entry.diagnostics.increment("unbind_transfers")
-                entry.diagnostics.increment("unbind_payload_bytes", out.nbytes)
+                entry.diagnostics.increment(kind + "_transfers")
+                entry.diagnostics.increment(kind + "_payload_bytes", out.nbytes)
             entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
             return out
 
