@@ -6,7 +6,7 @@ import math
 from .artifact import (CompiledRecipe, _exact_keys, _integer, _parse_constraints,
                        _parse_descriptor, _parse_expr, _same_descriptor,
                        _validate_base, _wire_symbols)
-from .recipe import Cast, Gather, INDEXED_OPERATIONS, TakeAlongDim, TensorSpec
+from .recipe import Cast, Embedding, Gather, INDEXED_OPERATIONS, TakeAlongDim, TensorSpec
 from .symbolic import Const, GuardError, SymbolSource, bind_recipe, dense_strides, expression
 
 
@@ -41,6 +41,10 @@ def bind_values(compiled, source, index):
     if tuple(expression(d).evaluate(bindings, checked=True) for d in declared.shape) != index.shape:
         raise GuardError('index_descriptor')
     select = compiled.recipe.operations[0]
+    if isinstance(select, Embedding):
+        strides = tuple(expression(s).evaluate(bindings, checked=True) for s in declared.strides)
+        if index.offset != 0 or index.strides != strides:
+            raise GuardError('embedding_index_layout')
     if isinstance(select, (Gather, TakeAlongDim)):
         other = 1 - select.axis
         if len(source.shape) != 2:
@@ -100,7 +104,8 @@ def admit(recipe, mlir, plan, manifest):
     if len(set(symbols)) != len(symbols) or set(symbols) != {s.name for s in sources}:
         raise RuntimeError('indexed recipe symbol set mismatch')
     metadata = decoded.metadata
-    if (metadata.get('take_along_dim', False) != isinstance(select, TakeAlongDim)
+    if (metadata.get('embedding', False) != isinstance(select, Embedding)
+            or metadata.get('take_along_dim', False) != isinstance(select, TakeAlongDim)
             or metadata['axis'] != entry['axis'] or metadata['policy'] != entry['policy']):
         raise RuntimeError('indexed wire selection/policy mismatch')
     for key, expected in zip(('source', 'indices', 'result'), declared):

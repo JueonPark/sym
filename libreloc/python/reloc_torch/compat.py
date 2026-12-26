@@ -230,6 +230,8 @@ def graph_target(target):
 
 
 def graph_mutates(node):
+    if node.meta.get('reloc_reason') == 'embedding_max_norm':
+        return True
     if node.op == "call_method":
         return str(node.target).endswith("_")
     schema = getattr(node.target, "_schema", None)
@@ -695,6 +697,8 @@ def fx_kind(node):
         torch.cat: 'concat', torch.concat: 'concat', torch.concatenate: 'concat',
         aten.cat.default: 'concat', aten.concat.default: 'concat', aten.concatenate.default: 'concat',
         aten.cat.out: 'concat',
+        torch.nn.functional.embedding: 'embedding', torch.embedding: 'embedding',
+        aten.embedding.default: 'embedding', aten.embedding.out: 'embedding',
         torch.take_along_dim: 'take_along_dim', aten.take_along_dim.default: 'take_along_dim',
         aten.take_along_dim.out: 'take_along_dim',
         torch.gather: 'gather', aten.gather.default: 'gather', aten.gather.out: 'gather',
@@ -876,6 +880,49 @@ def _split_call(node, source):
     return aten.split_with_sizes.default, (root, list(sizes), axis), {}
 
 
+def _embedding_call(node):
+    """Normalize F.embedding's IDs-first signature to ATen's table-first order."""
+    import torch
+
+    aten = torch.ops.aten
+    if node.target is aten.embedding.out or 'out' in node.kwargs:
+        raise ValueError('embedding_out')
+    functional = node.target is torch.nn.functional.embedding
+    names = (('input', 'weight', 'padding_idx', 'max_norm', 'norm_type',
+              'scale_grad_by_freq', 'sparse') if functional else
+             ('weight', 'indices', 'padding_idx', 'scale_grad_by_freq', 'sparse'))
+    if len(node.args) > len(names) or node.kwargs.keys() - set(names[len(node.args):]):
+        raise ValueError('embedding_arguments')
+    opts = dict(zip(names, node.args))
+    opts.update(node.kwargs)
+    if opts.get('max_norm') is not None:
+        raise ValueError('embedding_max_norm')
+    if opts.get('scale_grad_by_freq', False) is not False or opts.get('sparse', False) is not False:
+        raise ValueError('embedding_training')
+    weight = opts.get('weight')
+    index = opts.get('input' if functional else 'indices')
+    table = graph_value(weight) if hasattr(weight, 'meta') else None
+    ids = graph_value(index) if hasattr(index, 'meta') else None
+    if (not is_tensor(table) or table.device.type != 'cpu' or table.ndim != 2
+            or table.dtype not in (torch.float16, torch.float32)):
+        raise ValueError('embedding_source')
+    if (not is_tensor(ids) or ids.device.type != 'cpu' or ids.ndim < 1
+            or ids.dtype not in (torch.int32, torch.int64)):
+        raise ValueError('embedding_index')
+    if any(type(n) is int and not n for n in (*table.shape, *ids.shape)):
+        raise ValueError('empty_tensor')
+    # Padding affects gradients. F.embedding also checks its range before
+    # reading the actual row. Preserve that check even with symbolic shapes.
+    padding = opts.get('padding_idx', None if functional else -1)
+    if padding is not None or not functional:
+        if type(padding) is not int:
+            raise ValueError('embedding_padding')
+        rows = table.size(0)
+        if padding not in (0, -1) and (type(rows) is not int or not -rows <= padding < rows):
+            raise ValueError('embedding_padding')
+    return aten.embedding.default, (weight, index), {}
+
+
 def fx_canonical_call(node, source_value):
     """Return a 1:1 canonical call; constants and explicit options are retained.
 
@@ -885,6 +932,10 @@ def fx_canonical_call(node, source_value):
     import torch
     aten = torch.ops.aten
     kind = fx_kind(node)
+    if kind == 'embedding':
+        return _embedding_call(node)
+    if node.target is torch.nn.functional.embedding_bag:
+        raise ValueError('embedding_pooling')
     if kind == 'interleave':
         return _interleave_call(node, source_value)
     if kind == 'repeat':

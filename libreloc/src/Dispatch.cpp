@@ -194,11 +194,8 @@ std::optional<TransferError> checkView(const Program &program,
     return std::nullopt;
   }
   if (isSource && program.indexedSourceRows) {
-    auto extents = program.plan.sourceExtents;
-    extents.front() = program.indexedSourceRows;
-    if (program.gatherAxis >= 0)
-      extents[1] = program.gatherColumns;
-    if (direction != TransferDirection::HostToDevice || view.extents != extents)
+    if (direction != TransferDirection::HostToDevice ||
+        view.extents != program.indexedSourceExtents)
       return fail("plan_mismatch",
                   "indexed source requires the prepared host row shape");
     return std::nullopt; // viewSpanBytes already proved the full allocation.
@@ -1278,6 +1275,8 @@ prepareIndexSelect(const IndexedBoundPlan &bound, const BufferView &source) {
   if (bound.sourceExtents.empty() || bound.indices.empty())
     return fail("plan_mismatch",
                 "indexed binding requires nonempty source and indices");
+  // An embedding's logical result may have more axes than the table.
+  program.indexedSourceExtents = bound.sourceExtents;
   program.indexedSourceRows = bound.sourceExtents.front();
   program.indexedRowElements = bound.rowElements;
   if (bound.gatherAxis >= 0) {

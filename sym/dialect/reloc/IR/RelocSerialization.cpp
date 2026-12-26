@@ -87,9 +87,10 @@ public:
         failed(emitDesc(plan.getIndices())) ||
         failed(emitDesc(plan.getResult())))
       return failure();
-    // Bit 31 distinguishes wrapping and broadcast semantics from gather.
-    // Older v2 readers reject this as an unsupported axis.
-    if (auto axis = plan.getTakeAlongAxis())
+    // Older v2 readers reject flagged modes as unsupported axes.
+    if (plan.getEmbeddingAxis())
+      emitU32(1u << 30); // Whole table rows with the original ID shape.
+    else if (auto axis = plan.getTakeAlongAxis())
       emitU32((1u << 31) | static_cast<uint32_t>(axis.getInt()));
     else
       emitU32(plan.getGatherAxis() ? plan.getGatherAxis().getInt() : 0);

@@ -310,12 +310,13 @@ Index values are never serialized in the plan or compiler manifest.
 All descriptors have positive rank, elided canonical row-major strides
 (`stride_count = 0`) and a single `PUSH_CONST 0` offset. Indices use signless
 i32/i64 storage interpreted as signed two's-complement values. Bit 31 of
-the axis word selects `take_along_dim`. The remaining bits encode the axis.
-The only valid words are 0, 1, 0x80000000 and 0x80000001. Existing vector
-and gather plans retain their original bytes. Older readers reject the two
-new words as unsupported axes.
+the axis word selects `take_along_dim` and bit 30 selects `embedding`.
+The flags are mutually exclusive. The remaining bits encode the axis.
+The valid words are 0, 1, 0x40000000, 0x80000000 and 0x80000001.
+Existing plans retain their original bytes. Older readers interpret the
+embedding flag as an unsupported axis and reject the plan.
 
-* A vector requires word 0 and selects rows on axis 0. The result shape is
+* A vector with word 0 selects rows on axis 0. The result shape is
   `[indices.shape[0], *source.shape[1:]]`.
 * A matrix with word 0 or 1 performs `gather`. The result has the exact index
   shape. On the other axis, the index extent cannot exceed the source extent.
@@ -323,9 +324,16 @@ new words as unsupported axes.
   selected extent comes from the indices. On the other axis the source and
   index extents must agree or one must be 1. The result uses their maximum.
   For a singleton operand, the coordinate on this axis is always zero.
+* Word 0x40000000 performs `embedding` on axis 0. A table of shape
+  `[rows, width]` and positive-rank i32/i64 IDs produce a dense result of
+  shape `[*indices.shape, width]`. The binder checks the product of the
+  ID dimensions to count rows and preserves the original ID dimensions
+  in the logical result. At ID coordinate `p` and feature coordinate `j`,
+  the source element offset is `indices[p] * width + j`. A padding row
+  follows the same rule as every other row.
 
-Source and result ranks match. The source/result type pair and policy must be
-one of:
+Only `embedding` can change rank. The supported type pairs and policies are
+listed below.
 
 | Source → result | Policy |
 | --- | --- |
@@ -338,19 +346,19 @@ nonpositive literal extents, unsupported descriptors/axis/type/policy pairs,
 and statically unequal result dimensions. `bindIndexed` evaluates symbolic
 extents with checked int64 arithmetic and enforces those shape rules. It
 validates the exact symbol set, supplied index dtype/extents/byte count,
-and every tensor byte footprint. For vector selection and `gather`, each ID
+and every tensor byte footprint. For row selection, `embedding` and `gather`, each ID
 must satisfy `0 <= id < source.shape[axis]`. For `take_along_dim`, the binder
 normalizes each signed ID modulo the positive selected source extent. The
 bound plan owns a compact snapshot with exactly one entry per physical index.
 Order and duplicates are preserved.
 
-For matrix output coordinate `(r, c)`, look up the ID at that coordinate,
+For `gather` and `take_along_dim`, look up the ID at output coordinate `(r, c)`,
 applying any index singleton expansion first. The source coordinate is
 `(id, c)` for axis 0 or `(r, id)` for axis 1. Apply any source singleton
 expansion to the non-selected coordinate. The staging scheduler uses the
 result element count, while parameter bytes use the physical index count.
-A chunk can start inside a logical result row. Vector selection continues
-to transfer whole rows.
+A chunk can start inside a logical result row for these two operations.
+Vector selection and `embedding` transfer complete rows.
 
 The executor reads directly into destination-type staging and uploads the
 result using H2D `cpu_reference` dispatch. A host destination is also

@@ -19,7 +19,8 @@ LogicalResult
 IndexedPlanAttr::verify(function_ref<InFlightDiagnostic()> emitError,
                         TensorDescAttr source, TensorDescAttr indices,
                         TensorDescAttr result, StringRef policy,
-                        IntegerAttr gatherAxis, IntegerAttr takeAlongAxis) {
+                        IntegerAttr gatherAxis, IntegerAttr takeAlongAxis,
+                        IntegerAttr embeddingAxis) {
   for (auto desc : {source, indices, result}) {
     if (desc.getExtents().empty() || !desc.getStrides().empty() ||
         !sym::UnificationSolver::isConstantValue(desc.getOffset(), 0))
@@ -34,7 +35,18 @@ IndexedPlanAttr::verify(function_ref<InFlightDiagnostic()> emitError,
   auto src = source.getExtents(), dst = result.getExtents();
   bool integer =
       indexType.isSignlessInteger(32) || indexType.isSignlessInteger(64);
-  if (takeAlongAxis) {
+  if (embeddingAxis) {
+    auto ids = indices.getExtents();
+    if (gatherAxis || takeAlongAxis ||
+        !embeddingAxis.getType().isSignlessInteger(64) ||
+        embeddingAxis.getInt() != 0 || !integer || src.size() != 2)
+      return emitError()
+             << "embedding requires a matrix table, i32/i64 IDs and axis 0";
+    if (dst.size() != ids.size() + 1 || dst.drop_back() != ids ||
+        dst.back() != src[1])
+      return emitError() << "embedding result must have the ID shape followed "
+                            "by the row width";
+  } else if (takeAlongAxis) {
     auto ids = indices.getExtents();
     if (gatherAxis || !takeAlongAxis.getType().isSignlessInteger(64) ||
         takeAlongAxis.getInt() < 0 || takeAlongAxis.getInt() > 1 ||

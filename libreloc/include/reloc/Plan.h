@@ -188,6 +188,7 @@ struct IndexedRelocationPlan {
   uint32_t axis = 0;
   NumericPolicyKind policy = NumericPolicyKind::Exact;
   bool takeAlong = false; // Broadcast the other axis and wrap signed i64 IDs.
+  bool embedding = false; // Append the table width to the original ID shape.
 };
 
 } // namespace reloc

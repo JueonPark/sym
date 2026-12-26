@@ -304,6 +304,20 @@ def Reloc_TakeAlongDimOp : Reloc_Op<"take_along_dim", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_EmbeddingOp : Reloc_Op<"embedding", [Pure]> {
+  let summary = "Read a table row for each coordinate of a tensor of IDs";
+  let description = [{
+    The result shape is the ID shape followed by the width of the matrix
+    table. Every ID selects a complete current row, including padding rows.
+    Only read-only inference lookups on axis 0 are represented.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, Reloc_SymTensor:$indices,
+                       I64Attr:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = "$input `,` $indices `axis` $axis attr-dict `:` qualified(type($input)) `,` qualified(type($indices)) `->` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
 def Reloc_IndexSelectOp : Reloc_Op<"index_select", [Pure]> {
   let summary = "Select rows using a runtime signed integer index tensor";
   let description = [{

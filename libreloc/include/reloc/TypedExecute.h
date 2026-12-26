@@ -73,6 +73,7 @@ struct Program {
   bool needsCoordinates = false;
   // Runtime row indirection over a dense host source. The portable plan still
   // describes the selected logical tensor; indices are owned by this request.
+  std::vector<int64_t> indexedSourceExtents;
   int64_t indexedSourceRows = 0;
   int64_t indexedRowElements = 0;
   // Matrix gather uses scalar staging rows and retains the original IDs.

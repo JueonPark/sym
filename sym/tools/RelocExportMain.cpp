@@ -738,7 +738,8 @@ int main(int argc, char **argv) {
     if (isa<reloc::WindowOp>(op))
       return unsupported("window_unsupported",
                          "wire v0-v2 cannot encode a window base");
-    if (isa<reloc::IndexSelectOp, reloc::GatherOp, reloc::TakeAlongDimOp>(op)) {
+    if (isa<reloc::IndexSelectOp, reloc::GatherOp, reloc::TakeAlongDimOp,
+            reloc::EmbeddingOp>(op)) {
       Value index = op.getOperand(1);
       if (!indexedSignature || chainCount != 0 ||
           index != function.getArgument(1) || !index.hasOneUse())
@@ -857,9 +858,10 @@ int main(int argc, char **argv) {
     meta["logical_destination"] = std::move(logicalDestination);
     auto axis = plan.getTakeAlongAxis() ? plan.getTakeAlongAxis()
                                         : plan.getGatherAxis();
-    const char *selection = plan.getTakeAlongAxis() ? "take_along_dim"
-                            : plan.getGatherAxis()  ? "gather"
-                                                    : "index_select";
+    const char *selection = plan.getEmbeddingAxis()   ? "embedding"
+                            : plan.getTakeAlongAxis() ? "take_along_dim"
+                            : plan.getGatherAxis()    ? "gather"
+                                                      : "index_select";
     meta[selection] =
         json::Object{{"axis", axis ? axis.getInt() : 0},
                      {"policy", plan.getPolicy()},

@@ -1,4 +1,4 @@
-"""Dense CPU row selection or matrix gather fused with optional cast and blocking H2D.
+"""Dense CPU indexed reads fused with an optional cast and blocking H2D.
 
 The compiler's wire-v2 plan describes the physical source, runtime index
 operand, selection and cast. Native binding checks that plan before dispatch.

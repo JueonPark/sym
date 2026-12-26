@@ -128,7 +128,20 @@ class TakeAlongDim:
             raise ValueError('take_along_dim requires axis 0 or 1 and an int64 matrix')
 
 
-INDEXED_OPERATIONS = (IndexSelect, Gather, TakeAlongDim)
+@dataclass(frozen=True)
+class Embedding:
+    """Select complete table rows and preserve all leading ID dimensions."""
+    kind = "embedding"
+    indices: TensorSpec
+    axis: int = 0
+
+    def __post_init__(self):
+        if (type(self.axis) is not int or self.axis != 0 or not self.indices.shape
+                or self.indices.dtype not in ('int32', 'int64')):
+            raise ValueError('embedding requires axis 0 and positive-rank int32/int64 IDs')
+
+
+INDEXED_OPERATIONS = (IndexSelect, Gather, TakeAlongDim, Embedding)
 INDEXED_BY_KIND = {cls.kind: cls for cls in INDEXED_OPERATIONS}
 
 
@@ -361,7 +374,7 @@ class CopyRecipe(PlacementRecipe):
 @dataclass(frozen=True)
 class Recipe:
     source: TensorSpec
-    operations: tuple[Transpose | Reshape | Pad | Cast | Quantize | Dequantize | IndexSelect | Gather | TakeAlongDim | Window, ...]
+    operations: tuple[Transpose | Reshape | Pad | Cast | Quantize | Dequantize | IndexSelect | Gather | TakeAlongDim | Embedding | Window, ...]
     destination: TensorSpec
     direction: str
     # Named dimensions supplied by the graph, without an additional data read.

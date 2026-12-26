@@ -363,10 +363,10 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
               return markFallback(chain, "structural");
 
     if (llvm::any_of(chain, [](Operation *op) {
-          return isa<IndexSelectOp, GatherOp, TakeAlongDimOp>(op);
+          return isa<IndexSelectOp, GatherOp, TakeAlongDimOp, EmbeddingOp>(op);
         })) {
       auto *select = chain.front();
-      if (!isa<IndexSelectOp, GatherOp, TakeAlongDimOp>(select) ||
+      if (!isa<IndexSelectOp, GatherOp, TakeAlongDimOp, EmbeddingOp>(select) ||
           chain.size() > 2 || (chain.size() == 2 && !isa<CastOp>(tail)))
         return markFallback(chain, "indexed_chain_unsupported");
       auto descriptor = [&](Type type) {
@@ -388,7 +388,9 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
                                 : IntegerAttr{},
           isa<TakeAlongDimOp>(select)
               ? cast<TakeAlongDimOp>(select).getAxisAttr()
-              : IntegerAttr{});
+              : IntegerAttr{},
+          isa<EmbeddingOp>(select) ? cast<EmbeddingOp>(select).getAxisAttr()
+                                   : IntegerAttr{});
       if (!plan)
         return failure();
       OpBuilder rewriter(tail);

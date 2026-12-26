@@ -144,9 +144,29 @@ unproven broadcasts and `out=` also retain the original graph. Run
 `python -m bench.issue333.take_along --profile` to compare allocation
 events, index payloads and completed transfers.
 
+Read-only `torch.nn.functional.embedding`, `torch.embedding` and
+`aten.embedding.default` can start an indexed region. Use a dense CPU FP32
+or FP16 table and a positive-rank CPU int32 or int64 ID tensor. Both operands
+must be nonempty, row-major and zero-offset. A blocking H2D copy can include
+one FP32↔FP16 cast.
+
+```python
+def load_tokens(weight, tokens):
+    return torch.nn.functional.embedding(tokens, weight, padding_idx=0).half().cuda()
+```
+
+For `[16,128]` IDs and a `[4096,128]` table, the verified result is
+`[16,128,128]`. Each call reads the current rows, including the stored value
+of a valid padding row. Repeated IDs preserve their order. An invalid ID
+returns to the original lookup before transfer. Scalar or empty IDs, unproven
+padding bounds, gradient-requiring calls, `max_norm`, `scale_grad_by_freq`,
+sparse gradients and pooling stay in PyTorch. Use
+`python -m bench.issue333.embedding_rows --profile` for the CPU-table
+comparison and a separate GPU-resident control.
+
 The indexed executor uses the retained typed transform/H2D ring. Chunks
-contain whole selected rows for `index_select` or individual elements for
-matrix selection. Both write directly to local wire-format staging. Configure
+contain whole rows for `index_select` and `embedding` or individual elements
+for `gather` and `take_along_dim`. All write directly to staging. Configure
 `pinning="pinned"` in `RelocBackend(transfer_options=...)` to permit asynchronous
 DMA; unconfigured automatic pinning remains pageable. Source descriptors and
 symbolic metadata proofs are reused. Each call snapshots and validates current

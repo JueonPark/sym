@@ -314,6 +314,9 @@ over `!sym.tensor` operands. Each preserves the source dtype.
   and a matrix source. Axis 0 is also supported. The verifier proves equality
   or singleton expansion on the other axis and checks the resulting shape.
   Binding wraps IDs modulo the selected source extent.
+* `reloc.embedding %table, %ids axis 0` accepts a matrix table and positive-rank
+  i32/i64 IDs. The result preserves all ID dimensions and appends the physical
+  row width. The plan retains both the original table and ID descriptors.
 
 One following `reloc.cast` is allowed with `--typed` for f32→f16 `ieee_rne`
 or f16→f32 `exact`.
@@ -329,8 +332,8 @@ for a cast yields `typed_unsupported`.
 Successful manifests have `schema_version: 3`, `wire_version: 2` and the usual
 compiler identity, plan count, symbols, digests, logical descriptors and
 constraints. `logical_source` describes the **physical** source. Exactly one
-selection object appears, `index_select` for a vector or one of `gather` and
-`take_along_dim` for a matrix. The last mode requires `int64` indices.
+selection object appears under `index_select`, `gather`, `take_along_dim` or
+`embedding`. Only `take_along_dim` requires `int64` indices.
 It contains the selected `axis`, `policy` (`exact` or `ieee_rne`) and
 `indices`, a descriptor with `shape`, dense `strides`, zero `offset` and
 `dtype: "int32" | "int64"`. Constraints contain an empty `divisibility` array;

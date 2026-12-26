@@ -733,10 +733,16 @@ IndexedBindResult bindIndexed(const IndexedRelocationPlan &plan,
       indices.elementType.kind != plan.indices.elementType.kind ||
       indices.elementType.bitwidth != plan.indices.elementType.bitwidth)
     return BindError{"index operand dtype/extents do not match the plan"};
-  const bool gather = indexExtents.size() == 2;
+  const bool gather = !plan.embedding && indexExtents.size() == 2;
   auto selectedShape = bound.sourceExtents;
-  int64_t indexCount = indexExtents[0];
-  if (gather) {
+  int64_t indexCount = 1;
+  for (int64_t extent : indexExtents)
+    if (!mulOk(indexCount, extent, indexCount))
+      return BindError{"index count overflow"};
+  if (plan.embedding) {
+    selectedShape = indexExtents;
+    selectedShape.push_back(bound.sourceExtents[1]);
+  } else if (gather) {
     auto other = 1 - plan.axis;
     int64_t src = bound.sourceExtents[other], ids = indexExtents[other];
     if (plan.takeAlong) {
@@ -745,8 +751,6 @@ IndexedBindResult bindIndexed(const IndexedRelocationPlan &plan,
     } else if (ids > src) {
       return BindError{"gather exceeds the non-selected source dimension"};
     }
-    if (!mulOk(indexCount, indexExtents[1], indexCount))
-      return BindError{"gather index count overflow"};
     selectedShape = indexExtents;
     if (plan.takeAlong)
       selectedShape[other] = std::max(src, ids);
@@ -821,7 +825,7 @@ IndexedBindResult bindIndexed(const IndexedRelocationPlan &plan,
     return BindError{
         gather ? "index_out_of_range: gather index is outside the selected "
                  "dimension"
-               : "index_out_of_range: index_select row is outside the source"};
+               : "index_out_of_range: selected row is outside the source"};
   out.sourceExtents = selectedShape;
   out.parameterBytes = indexBytes;
   // Preserve selected-row boundaries for the typed staging scheduler. A

@@ -136,6 +136,8 @@ def normalize_graph(gm, example_inputs=None):
                 node.meta['reloc_reason'] = reason if reason in {
                     'gather_arguments', 'gather_axis', 'gather_index', 'gather_rank', 'gather_shape',
                     'gather_out', 'gather_sparse_grad',
+                    'embedding_arguments', 'embedding_max_norm', 'embedding_padding', 'embedding_training',
+                    'embedding_source', 'embedding_index', 'embedding_pooling', 'embedding_out',
                     'take_along_dim_arguments', 'take_along_dim_out', 'take_along_dim_flatten',
                     'take_along_dim_index', 'take_along_dim_rank', 'take_along_dim_axis', 'take_along_dim_shape',
                     'interleave_arguments', 'interleave_axis', 'interleave_count', 'interleave_rank',
@@ -171,8 +173,9 @@ def _tensor_input(node):
 
 
 def _layout(node):
-    return compat.fx_kind(node) in {'slice', 'permute', 'transpose', 'reshape', 'squeeze',
-                                    'unsqueeze', 'flatten', 'materialize', 'pad', 'index_select', 'gather', 'take_along_dim'}
+    kind = compat.fx_kind(node)
+    return kind in INDEXED_BY_KIND or kind in {
+        'slice', 'permute', 'transpose', 'reshape', 'squeeze', 'unsqueeze', 'flatten', 'materialize', 'pad'}
 
 
 def _transfer(node):
@@ -212,7 +215,7 @@ def _safety(nodes, root, members, *, multiple_results=False):
     involved = {root, *members}
     aliases = set(involved)
     for member in members:
-        if compat.fx_kind(member) in ('gather', 'take_along_dim'):
+        if compat.fx_kind(member) in ('gather', 'take_along_dim', 'embedding'):
             # Index writes can change which coordinates the copy observes.
             aliases.update(member.all_input_nodes)
     edges = []
@@ -629,8 +632,8 @@ def _indexed_recipe(root, members):
     source = compat.graph_value(root)
     select = members[0]
     kind = compat.fx_kind(select)
-    matrix = kind in ('gather', 'take_along_dim')
-    _require(matrix or kind == 'index_select', 'unsupported_index_select')
+    _require(kind in INDEXED_BY_KIND, 'unsupported_index_select')
+    row_list = kind == 'index_select'
     _require('reloc_reason' not in select.meta, select.meta.get('reloc_reason'))
     _require(compat.is_tensor(source) and source.device.type == 'cpu', 'unsupported_index_select')
     _require(not source.requires_grad or not torch.is_grad_enabled(), 'requires_grad')
@@ -640,16 +643,18 @@ def _indexed_recipe(root, members):
     spec = ctx.tensor_spec(source, require_dense=False)
     _require(spec.offset == Const(0) and spec.strides == dense_strides(spec.shape), 'source_layout')
     opts = _options(select)
-    if matrix:
+    if not row_list:
         _require(source.dim() == 2 and source.dtype in (torch.float16, torch.float32), kind + '_source')
     else:
         _require(type(opts['dim']) is int and opts['dim'] in (0, -source.dim()), 'unsupported_index_select_dim')
-    index = opts['indices' if kind == 'take_along_dim' else 'index']
+    index = opts['indices' if kind in ('take_along_dim', 'embedding') else 'index']
     _require(hasattr(index, 'op') and index.op in ('placeholder', 'get_attr'), 'unsupported_index_select')
     value = compat.graph_value(index)
-    _require(compat.is_tensor(value) and value.device.type == 'cpu' and value.dim() == (2 if matrix else 1)
+    _require(compat.is_tensor(value) and value.device.type == 'cpu' and value.dim() > 0
              and value.dtype in (torch.int32, torch.int64) and value.layout == torch.strided,
              'unsupported_index_select')
+    if kind != 'embedding':
+        _require(value.dim() == (1 if row_list else 2), 'unsupported_index_select')
     _require(all(compat.fx_kind(n) == 'transfer' for n in members[1:]), 'unsupported_index_select')
     recipe, context, guards, parameters = _recipe(select, members[1:])
     _require(recipe.direction == 'h2d' and len(recipe.operations) <= 1
@@ -657,9 +662,9 @@ def _indexed_recipe(root, members):
     ctx.add_tensor(value, 'indices')
     index_shape = tuple(ctx.expression(d) for d in value.shape)
     index_spec = TensorSpec(index_shape, dense_strides(index_shape), Const(0), compat.dtype_name(value.dtype))
-    if matrix:
+    if not row_list:
         _require(ctx.tensor_spec(value, require_dense=False) == index_spec, kind + '_index_layout')
-        selection = INDEXED_BY_KIND[kind](index_spec, opts['dim'])
+        selection = INDEXED_BY_KIND[kind](index_spec, 0 if kind == 'embedding' else opts['dim'])
         shape = operation_shape(spec.shape, selection)
         actual = tuple(ctx.expression(d) for d in compat.graph_value(select).shape)
         _require(shape == actual, kind + '_shape')

@@ -256,8 +256,9 @@ def Reloc_IndexedPlanAttr : Reloc_Attr<"IndexedPlan", "indexed_plan"> {
   let parameters = (ins "TensorDescAttr":$source, "TensorDescAttr":$indices,
                         "TensorDescAttr":$result, StringRefParameter<>:$policy,
                         OptionalParameter<"::mlir::IntegerAttr">:$gatherAxis,
-                        OptionalParameter<"::mlir::IntegerAttr">:$takeAlongAxis);
-  let assemblyFormat = "`<` $source `,` $indices `,` $result `,` $policy (`gather` $gatherAxis^)? (`take_along_dim` $takeAlongAxis^)? `>`";
+                        OptionalParameter<"::mlir::IntegerAttr">:$takeAlongAxis,
+                        OptionalParameter<"::mlir::IntegerAttr">:$embeddingAxis);
+  let assemblyFormat = "`<` $source `,` $indices `,` $result `,` $policy (`gather` $gatherAxis^)? (`take_along_dim` $takeAlongAxis^)? (`embedding` $embeddingAxis^)? `>`";
   let genVerifyDecl = 1;
 }
 
