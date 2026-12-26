@@ -13,13 +13,15 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OpImplementation.h"
 #include "llvm/Support/MathExtras.h"
+#include <algorithm>
 
 using namespace mlir;
 using namespace mlir::reloc;
 
 namespace {
 LogicalResult broadcastLayout(Operation *op, SmallVectorImpl<int64_t> &reads,
-                              SmallVectorImpl<int64_t> &writes) {
+                              SmallVectorImpl<int64_t> &writes,
+                              SmallVectorImpl<int64_t> *tiles = nullptr) {
   auto input = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
   auto output = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
   auto src = input.getShape();
@@ -29,8 +31,9 @@ LogicalResult broadcastLayout(Operation *op, SmallVectorImpl<int64_t> &reads,
       src.size() > dst.size() || dst.size() > 64)
     return op->emitOpError(
         "expected static positive broadcast shapes of the same dtype");
-  reads.resize(dst.size());
-  writes.resize(dst.size());
+  auto repeat = dyn_cast<RepeatOp>(op);
+  if (repeat && repeat.getFactors().size() != dst.size())
+    return op->emitOpError("expected one repeat factor per result dimension");
   const size_t leading = dst.size() - src.size();
   int64_t read = 1, write = 1;
   for (size_t i = dst.size(); i-- > 0;) {
@@ -38,13 +41,34 @@ LogicalResult broadcastLayout(Operation *op, SmallVectorImpl<int64_t> &reads,
                     ? 1
                     : cast<sym::ConstantExprAttr>(src[i - leading]).getValue();
     int64_t m = cast<sym::ConstantExprAttr>(dst[i]).getValue();
-    if (n != m && n != 1)
+    if (tiles) {
+      // Compare by division so even a malformed factor cannot overflow.
+      if (m % n || (repeat && repeat.getFactors()[i] != m / n))
+        return op->emitOpError(
+            "expected positive repeat factors matching the result");
+      // In row-major order the inner coordinate is exactly i % n.
+      // Elide trivial splits to preserve rank for unit factors and axes.
+      if (n > 1 && n != m) {
+        tiles->push_back(n);
+        reads.push_back(read);
+        writes.push_back(write);
+      }
+      tiles->push_back(m / n > 1 ? m / n : n);
+    } else if (n != m && n != 1) {
       return op->emitOpError("only singleton dimensions may expand");
-    reads[i] = n == m ? read : 0;
-    writes[i] = write;
+    }
+    reads.push_back(n == m ? read : 0);
+    writes.push_back(n == m ? write : write * n);
     read *= n;
     write *= m;
   }
+  if (tiles) {
+    if (tiles->size() > 64)
+      return op->emitOpError("expected at most 64 tile dimensions");
+    std::reverse(tiles->begin(), tiles->end());
+  }
+  std::reverse(reads.begin(), reads.end());
+  std::reverse(writes.begin(), writes.end());
   return success();
 }
 } // namespace
@@ -59,10 +83,24 @@ LogicalResult BroadcastOp::verify() {
   return computeStrides(reads, writes);
 }
 
+LogicalResult RepeatOp::computeTiles(SmallVectorImpl<int64_t> &tiles,
+                                     SmallVectorImpl<int64_t> &reads,
+                                     SmallVectorImpl<int64_t> &writes) {
+  return broadcastLayout(*this, reads, writes, &tiles);
+}
+
+LogicalResult RepeatOp::verify() {
+  SmallVector<int64_t> tiles, reads, writes;
+  return computeTiles(tiles, reads, writes);
+}
+
 LogicalResult BroadcastCopyOp::verify() {
-  SmallVector<int64_t> reads, writes;
-  if (failed(broadcastLayout(*this, reads, writes)))
+  SmallVector<int64_t> tiles, reads, writes;
+  if (failed(broadcastLayout(*this, reads, writes,
+                             getTilesAttr() ? &tiles : nullptr)))
     return failure();
+  if (getTilesAttr() && getTilesAttr().asArrayRef() != ArrayRef<int64_t>(tiles))
+    return emitOpError("expected tile axes matching source periods");
   if (getReads() != ArrayRef<int64_t>(reads) ||
       getWrites() != ArrayRef<int64_t>(writes))
     return emitOpError(

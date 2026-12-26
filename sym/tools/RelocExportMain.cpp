@@ -380,16 +380,20 @@ json::Array parameterDeclarations(reloc::TypedPlanAttr plan) {
 int exportBacking(ModuleOp module, func::FuncOp function, Outputs &outputs,
                   StringRef inputHash, Operation *op,
                   llvm::function_ref<int(StringRef, StringRef)> unsupported) {
+  bool repeat = isa<reloc::RepeatOp>(op);
+  bool broadcast = repeat || isa<reloc::BroadcastOp>(op);
   auto ret = dyn_cast<func::ReturnOp>(function.front().getTerminator());
   if (!ret || function.getNumArguments() != 1 ||
       !llvm::hasSingleElement(function.front().without_terminator()) ||
       !llvm::equal(ret.getOperands(), op->getResults()) ||
       op->hasAttr("reloc.fallback"))
-    return unsupported(isa<reloc::BroadcastOp>(op) ? "broadcast_signature"
-                                                   : "unbind_signature",
+    return unsupported(repeat      ? "repeat_signature"
+                       : broadcast ? "broadcast_signature"
+                                   : "unbind_signature",
                        "expected ordered results of one packed input");
-  bool broadcast = isa<reloc::BroadcastOp>(op);
-  StringRef badInput = broadcast ? "broadcast_input" : "unbind_input";
+  StringRef badInput = repeat      ? "repeat_input"
+                       : broadcast ? "broadcast_input"
+                                   : "unbind_input";
   auto source =
       cast<sym::SymbolicTensorType>(function.getArgument(0).getType());
   auto element = source.getElementType();
@@ -403,7 +407,7 @@ int exportBacking(ModuleOp module, func::FuncOp function, Outputs &outputs,
     return 1;
   auto views = ret.getOperand(0).getDefiningOp<reloc::UnbindViewsOp>();
   auto copy = ret.getOperand(0).getDefiningOp<reloc::BroadcastCopyOp>();
-  if (broadcast && !copy)
+  if (broadcast && (!copy || repeat != static_cast<bool>(copy.getTilesAttr())))
     return unsupported("broadcast_copy", "expected a dense broadcast copy");
   if (!broadcast &&
       (!views || !llvm::equal(ret.getOperands(), views.getOutputs())))
@@ -424,7 +428,7 @@ int exportBacking(ModuleOp module, func::FuncOp function, Outputs &outputs,
       result.push_back(value);
     return result;
   };
-  auto meta = baseManifest("ok", broadcast ? 9 : 8, 0);
+  auto meta = baseManifest("ok", repeat ? 10 : broadcast ? 9 : 8, 0);
   meta["plan_count"] = 1;
   meta["symbols"] = json::Array{};
   meta["logical_source"] = descriptor(source);
@@ -435,9 +439,12 @@ int exportBacking(ModuleOp module, func::FuncOp function, Outputs &outputs,
     auto result = cast<sym::SymbolicTensorType>(copy.getResult().getType());
     for (auto extent : result.getShape())
       shape.push_back(cast<sym::ConstantExprAttr>(extent).getValue());
-    meta["broadcast"] = json::Object{{"shape", std::move(shape)},
-                                     {"reads", array(copy.getReads())},
-                                     {"writes", array(copy.getWrites())}};
+    json::Object mapping{{"shape", std::move(shape)},
+                         {"reads", array(copy.getReads())},
+                         {"writes", array(copy.getWrites())}};
+    if (repeat)
+      mapping["tiles"] = array(copy.getTilesAttr().asArrayRef());
+    meta["broadcast"] = std::move(mapping);
   } else
     meta["views"] =
         json::Object{{"order", array(views.getOrder())},
@@ -456,7 +463,8 @@ int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
       !function.getNumArguments() || !function.getNumResults())
     return unsupported("window_signature",
                        "expected a nonempty single-block window region");
-  if (isa<reloc::UnbindOp, reloc::BroadcastOp>(function.front().front()))
+  if (isa<reloc::UnbindOp, reloc::BroadcastOp, reloc::RepeatOp>(
+          function.front().front()))
     return exportBacking(module, function, outputs, inputHash,
                          &function.front().front(), unsupported);
   auto supported = [](Type t) {

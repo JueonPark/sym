@@ -20,7 +20,7 @@ from . import compat
 from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
-from .recipe import BroadcastRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec, UnbindRecipe
+from .recipe import RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec, UnbindRecipe
 from .resources import AUTO, _transfer_configuration
 from .runtime import ExecutionEntry, TransportAdapter
 from .symbolic import Add, Const, FloorDiv, Mod, Mul, Symbol, dense_strides, expression
@@ -308,7 +308,7 @@ class RelocBackend:
     def compile_recipe(self, recipe):
         """Compile through the bounded cache; rejections raise ``UnsupportedRecipe``."""
         self._require_open()
-        if isinstance(recipe, (BroadcastRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
+        if isinstance(recipe, (RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
             from .compiler import CompilerClient
             from .mlir_emit import emit_mlir
             from .window_artifact import (BroadcastArtifact, PlacementArtifact, SplitArtifact,
@@ -316,7 +316,7 @@ class RelocBackend:
 
             def compile_placement():
                 compiled = self.compiler.compile(recipe)
-                expected = (BroadcastArtifact if isinstance(recipe, BroadcastRecipe) else
+                expected = (BroadcastArtifact if isinstance(recipe, RepeatedReadRecipe) else
                             UnbindArtifact if isinstance(recipe, UnbindRecipe) else
                             SplitArtifact if isinstance(recipe, SplitRecipe) else PlacementArtifact)
                 if not isinstance(compiled, expected):
@@ -434,12 +434,12 @@ class RelocBackend:
         replaced = 0
         for candidate in candidates:
             self.diagnostics.increment("fx_matches")
-            if not isinstance(getattr(candidate, "recipe", None), (Recipe, BroadcastRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
+            if not isinstance(getattr(candidate, "recipe", None), (Recipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
                 self.diagnostics.record_fold_failure("missing_recipe")
                 continue
-            if isinstance(candidate.recipe, (BroadcastRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)) and (
+            if isinstance(candidate.recipe, (RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)) and (
                     type(self.runtime) is not TransportAdapter or not self.runtime.available):
-                kind = ("broadcast" if isinstance(candidate.recipe, BroadcastRecipe) else
+                kind = (candidate.recipe.kind if isinstance(candidate.recipe, RepeatedReadRecipe) else
                         "unbind" if isinstance(candidate.recipe, UnbindRecipe) else
                         "split" if isinstance(candidate.recipe, SplitRecipe) else
                         "copy" if isinstance(candidate.recipe, CopyRecipe) else
@@ -494,13 +494,13 @@ class RelocBackend:
                 registrations.append(registration)
                 replaced += 1
                 continue
-            if isinstance(candidate.recipe, (BroadcastRecipe, UnbindRecipe)):
+            if isinstance(candidate.recipe, (RepeatedReadRecipe, UnbindRecipe)):
                 inputs = [n for n in graph.nodes if n.op == "placeholder"]
                 spec = compiled.recipe.source
-                if isinstance(candidate.recipe, BroadcastRecipe):
+                if isinstance(candidate.recipe, RepeatedReadRecipe):
                     if candidate.recipe.scalar:
                         spec = TensorSpec((), (), Const(0), spec.dtype)
-                    guards.append((inputs.index(root), root.target, spec, "broadcast_source"))
+                    guards.append((inputs.index(root), root.target, spec, candidate.recipe.kind + "_source"))
                     for name in candidate.parameters:
                         witness = nodes[name]
                         guards.append((inputs.index(witness), witness.target,
@@ -552,7 +552,7 @@ def _region_reason(nodes, candidate):
         return "escaping_copy"
     if isinstance(candidate.recipe, SplitRecipe):
         return None if len(members) == len(candidate.recipe.pieces) else "graph_mismatch"
-    if isinstance(candidate.recipe, BroadcastRecipe):
+    if isinstance(candidate.recipe, RepeatedReadRecipe):
         # Other users retain the original CPU view, including its aliases.
         return None if len(members) == 2 else "graph_mismatch"
     member_set = set(members)
@@ -573,11 +573,15 @@ def _insert_broadcast(graph, root, members, compiled, handle, device):
             root = graph.call_function(torch.ops.aten.view.default, (root, compact))
         backing = graph.call_function(BROADCAST_OP, ([root], handle, compact, device))
         repeated = graph.call_function(torch.ops.aten.as_strided.default,
-                                       (backing, list(recipe.shape), list(compiled.reads), 0))
+                                       (backing, list(compiled.tiles), list(compiled.reads), 0))
         # Admission proves the write map is exactly contiguous. Clone gives
         # the result fresh storage even if no compute consumer is fused.
         dense = graph.call_function(torch.ops.aten.clone.default, (repeated,),
                                     {"memory_format": torch.contiguous_format})
+        if compiled.tiles != recipe.shape:
+            # The dense temporary has no other users. Collapse tile axes
+            # without exposing a view of the backing or allocating again.
+            dense = graph.call_function(torch.ops.aten._unsafe_view.default, (dense, list(recipe.shape)))
     transfer.replace_all_uses_with(dense)
     graph.erase_node(transfer)
     if not view.users:

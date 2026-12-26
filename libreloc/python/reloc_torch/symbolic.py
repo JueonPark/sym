@@ -3,6 +3,30 @@ from dataclasses import dataclass
 from functools import reduce
 
 
+def repeat_shape(source, factors, element_size):
+    """Validate the dense size and rank of the split tile axes before tracing."""
+    if any(type(n) is not int for n in (*source, *factors)):
+        raise ValueError('symbolic_repeat')
+    if len(factors) < len(source) or not 1 <= len(factors) <= 64:
+        raise ValueError('repeat_rank')
+    if any(f < 0 for f in factors):
+        raise ValueError('repeat_factor')
+    if 0 in source or 0 in factors:
+        raise ValueError('empty_tensor')
+    padded = (1,) * (len(factors) - len(source)) + tuple(source)
+    shape = []
+    rank = len(factors)
+    size = element_size
+    for n, factor in zip(padded, factors):
+        extent = _i64(n * factor)
+        size = _i64(size * extent)
+        rank += n > 1 and factor > 1
+        shape.append(extent)
+    if rank > 64:
+        raise ValueError('repeat_rank')
+    return tuple(shape)
+
+
 def broadcast_shape(source, requested, element_size):
     """Resolve -1 only on existing axes and bound the dense allocation."""
     if any(type(n) is not int for n in (*source, *requested)):

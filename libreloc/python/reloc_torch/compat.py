@@ -665,6 +665,7 @@ def fx_kind(node):
             hasattr(node.args[0], 'meta') and is_tensor(graph_value(node.args[0]))):
         return 'slice'
     kinds = {
+        aten.repeat.default: 'repeat',
         torch.broadcast_to: 'broadcast', aten.broadcast_to.default: 'broadcast',
         aten.expand.default: 'broadcast', aten.expand_as.default: 'broadcast',
         torch.unbind: 'unbind', aten.unbind.int: 'unbind',
@@ -714,7 +715,7 @@ def fx_kind(node):
         target = quantized_overload(node)
         return kinds.get(target if target is not None else node.target)
     if node.op == 'call_method':
-        return {'expand': 'broadcast', 'expand_as': 'broadcast', 'broadcast_to': 'broadcast',
+        return {'repeat': 'repeat', 'expand': 'broadcast', 'expand_as': 'broadcast', 'broadcast_to': 'broadcast',
                 'unbind': 'unbind', 'chunk': 'split', 'split': 'split', 'split_with_sizes': 'split',
                 'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
                 'half': 'transfer', 'float': 'transfer', 'bfloat16': 'transfer',
@@ -838,6 +839,25 @@ def fx_canonical_call(node, source_value):
     import torch
     aten = torch.ops.aten
     kind = fx_kind(node)
+    if kind == 'repeat':
+        from .symbolic import repeat_shape
+
+        args, kwargs = node.args, dict(node.kwargs)
+        if not args:
+            args = (kwargs.pop('self', None),)
+        root, *factors = args
+        if not is_tensor(source_value):
+            raise ValueError('repeat_source')
+        if not factors:
+            factors = [kwargs.pop('repeats', None)]
+        if len(factors) == 1 and isinstance(factors[0], (list, tuple)):
+            factors = factors[0]
+        elif node.target != 'repeat':
+            raise ValueError('repeat_arguments')
+        if kwargs:
+            raise ValueError('repeat_arguments')
+        repeat_shape(source_value.shape, factors, source_value.element_size())
+        return aten.repeat.default, (root, list(factors)), {}
     if kind == 'broadcast':
         return _broadcast_call(node, source_value)
     if kind == 'unbind':

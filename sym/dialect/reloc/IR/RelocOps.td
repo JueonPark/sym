@@ -58,13 +58,33 @@ def Reloc_BroadcastOp : Reloc_Op<"broadcast", [Pure]> {
   let hasVerifier = 1;
 }
 
-def Reloc_BroadcastCopyOp : Reloc_Op<"broadcast_copy", [Pure]> {
-  let summary = "Read a compact backing with repetitions into fresh dense storage";
-  let arguments = (ins Reloc_SymTensor:$input, DenseI64ArrayAttr:$reads,
-                       DenseI64ArrayAttr:$writes);
+def Reloc_RepeatOp : Reloc_Op<"repeat", [Pure]> {
+  let summary = "Tile a compact input into fresh dense storage across a transfer";
+  let arguments = (ins Reloc_SymTensor:$input, DenseI64ArrayAttr:$factors);
   let results = (outs Reloc_SymTensor:$result);
   let assemblyFormat = [{
-    $input `reads` $reads `writes` $writes attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+    $input `factors` $factors attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult computeTiles(::llvm::SmallVectorImpl<int64_t> &tiles,
+                                      ::llvm::SmallVectorImpl<int64_t> &reads,
+                                      ::llvm::SmallVectorImpl<int64_t> &writes);
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_BroadcastCopyOp : Reloc_Op<"broadcast_copy", [Pure]> {
+  let summary = "Read a compact backing with repetitions into fresh dense storage";
+  let description = [{
+    With tiles, each repeated non-singleton dimension is split into
+    [factor, source extent]. Its outer coordinate has zero read stride.
+    The dense writes collapse to the result shape without a second copy.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, OptionalAttr<DenseI64ArrayAttr>:$tiles,
+                       DenseI64ArrayAttr:$reads, DenseI64ArrayAttr:$writes);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input (`tiles` $tiles^)? `reads` $reads `writes` $writes attr-dict `:` qualified(type($input)) `->` qualified(type($result))
   }];
   let hasVerifier = 1;
 }

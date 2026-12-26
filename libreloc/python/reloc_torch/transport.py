@@ -295,15 +295,15 @@ def execute_split(entry, source, axis, sizes, device, drop_axis=False):
 def execute_placement(entry, sources, out_shape, device):
     """Validate every slot before submitting the first blocking H2D."""
     import torch
-    from .recipe import BroadcastRecipe, UnbindRecipe
+    from .recipe import RepeatedReadRecipe, UnbindRecipe
     from .runtime import _fallback, suspend_interception
 
     if entry.closed:
         raise RuntimeError("execution entry is closed")
     artifact = entry.compiled
     recipe = artifact.recipe
-    packed = isinstance(recipe, (BroadcastRecipe, UnbindRecipe))
-    kind = "broadcast" if isinstance(recipe, BroadcastRecipe) else "unbind"
+    packed = isinstance(recipe, (RepeatedReadRecipe, UnbindRecipe))
+    kind = recipe.kind if isinstance(recipe, RepeatedReadRecipe) else "unbind"
     spec = recipe.source if packed else recipe.destination
     inputs = (spec,) if packed else tuple(slot.source for slot in recipe.slots)
     direct = artifact.layout if packed else artifact.concat

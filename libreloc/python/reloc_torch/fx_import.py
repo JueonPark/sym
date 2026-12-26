@@ -20,7 +20,7 @@ import struct
 
 from . import compat
 from .recipe import (BindingParam, Cast, Dequantize, Fill, InlineParam, IndexSelect, Pad, Recipe, Reshape,
-                     BroadcastRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe, TensorSpec, Transpose, Window)
+                     BroadcastRecipe, RepeatRecipe, RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe, TensorSpec, Transpose, Window)
 from .symbolic import (Const, SymbolSource, UnsupportedSymbolicExpr, dense_strides,
                        add, expression, infer_reshape, mul, operation_shape, product)
 
@@ -36,7 +36,7 @@ class Candidate:
     source: str
     tail: str
     members: tuple[str, ...]
-    recipe: Recipe | BroadcastRecipe | PlacementRecipe | SplitRecipe | UnbindRecipe
+    recipe: Recipe | RepeatedReadRecipe | PlacementRecipe | SplitRecipe | UnbindRecipe
     symbol_sources: tuple[SymbolSource, ...]
     # External scalar placeholders required by the exact original callable.
     # Each (FX node name, Expr) is evaluable from symbol_sources.
@@ -132,6 +132,7 @@ def normalize_graph(gm, example_inputs=None):
                 # unsupported call look like an unknown target.
                 reason = str(error)
                 node.meta['reloc_reason'] = reason if reason in {
+                    'repeat_arguments', 'repeat_factor', 'repeat_rank', 'repeat_source', 'symbolic_repeat',
                     'broadcast_arguments', 'broadcast_shape', 'broadcast_source', 'broadcast_rank',
                     'broadcast_witness', 'symbolic_broadcast', 'integer_overflow',
                     'unbind_arguments', 'unbind_axis', 'unbind_count', 'symbolic_unbind', 'empty_tensor',
@@ -846,22 +847,30 @@ def _copy_regions(gm, normalized, candidates, exclusions):
         candidates.append(candidate)
 
 
-def _broadcast_candidate(gm, nodes, originals, view, transfer):
+def _repeated_read_candidate(gm, nodes, originals, view, transfer):
     import torch
+    from .symbolic import repeat_shape
+
+    kind = compat.fx_kind(view)
 
     _require('reloc_reason' not in view.meta, view.meta.get('reloc_reason'))
     root = _tensor_input(view)
-    _require(root is not None and root.op == 'placeholder', 'broadcast_source')
+    _require(root is not None and root.op == 'placeholder', kind + '_source')
     source = compat.graph_value(root)
     _require(compat.is_tensor(source) and source.device.type == 'cpu' and
-             source.dtype in (torch.float16, torch.float32, torch.bfloat16), 'broadcast_source')
+             source.dtype in (torch.float16, torch.float32, torch.bfloat16), kind + '_source')
     _require(not source.requires_grad or not torch.is_grad_enabled(), 'requires_grad')
     expand_as = view.target is torch.ops.aten.expand_as.default
-    shape = tuple(compat.graph_value(view.args[1]).shape if expand_as else view.args[1])
+    if kind == 'repeat':
+        factors = tuple(view.args[1])
+        shape = repeat_shape(source.shape, factors, source.element_size())
+    else:
+        shape = tuple(compat.graph_value(view.args[1]).shape if expand_as else view.args[1])
     expanded = compat.graph_value(view)
-    _require(compat.is_tensor(expanded) and tuple(expanded.shape) == shape, 'broadcast_shape')
-    # No repeated reads means preserve_format may retain observable unit strides.
-    _require(expanded.numel() > source.numel(), 'broadcast_identity')
+    _require(compat.is_tensor(expanded) and tuple(expanded.shape) == shape, kind + '_shape')
+    if kind == 'broadcast':
+        # Without repeated reads preserve_format may retain observable unit strides.
+        _require(expanded.numel() > source.numel(), 'broadcast_identity')
     context = compat.SymbolicContext.from_tensor(source)
     scalar = source.ndim == 0
     if scalar:
@@ -871,21 +880,22 @@ def _broadcast_candidate(gm, nodes, originals, view, transfer):
         src = context.tensor_spec(source, require_dense=False)
         _require(src.offset == Const(0) and src.strides == dense_strides(src.shape), 'source_layout')
     _require('reloc_reason' not in transfer.meta and len(transfer.all_input_nodes) == 1,
-             'broadcast_transfer')
+             kind + '_transfer')
     opts = _options(transfer)
     _require(opts.get('non_blocking', False) is False, 'nonblocking_unavailable')
     _require(opts.get('pin_memory') in (None, False) and opts.get('memory_format') in
-             (None, torch.preserve_format, torch.contiguous_format), 'broadcast_transfer')
+             (None, torch.preserve_format, torch.contiguous_format), kind + '_transfer')
     # Fake _to_copy may retain zero strides. A real overlapping expand
     # materializes a fresh contiguous destination for these memory formats.
     result = compat.graph_value(transfer)
     _require(compat.is_tensor(result) and result.device.type == 'cuda' and
-             result.dtype == source.dtype and tuple(result.shape) == shape, 'broadcast_destination')
+             result.dtype == source.dtype and tuple(result.shape) == shape, kind + '_destination')
     _safety(nodes, root, [view, transfer], multiple_results=True)
     original, _ = _extract(gm, originals[view.name], [originals[transfer.name]], context, ())
     witness = (view.args[1].name,) if expand_as else ()
+    recipe = RepeatRecipe(src, factors, scalar) if kind == 'repeat' else BroadcastRecipe(src, shape, scalar)
     return Candidate(root.name, transfer.name, (view.name, transfer.name),
-                     BroadcastRecipe(src, shape, scalar), (), (), original,
+                     recipe, (), (), original,
                      device=result.device, parameters=witness)
 
 
@@ -1028,10 +1038,10 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
         if not _transfer(transfer) or transfer in seen:
             continue
         view = _tensor_input(transfer)
-        if view is not None and compat.fx_kind(view) == 'broadcast':
+        if view is not None and compat.fx_kind(view) in ('broadcast', 'repeat'):
             seen.add(transfer)
             try:
-                independent.append(_broadcast_candidate(gm, nodes, originals, view, transfer))
+                independent.append(_repeated_read_candidate(gm, nodes, originals, view, transfer))
             except (_Reject, UnsupportedSymbolicExpr) as error:
                 exclusions.append(Exclusion(transfer.name, error.reason))
             continue

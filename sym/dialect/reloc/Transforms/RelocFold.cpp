@@ -15,7 +15,6 @@
 #include "SymDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
-#include <type_traits>
 
 namespace mlir {
 namespace reloc {
@@ -39,15 +38,12 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   using RelocFoldPassBase::RelocFoldPassBase;
 
   void runOnOperation() override {
-    SmallVector<BroadcastOp> broadcasts;
-    getOperation().walk([&](BroadcastOp op) { broadcasts.push_back(op); });
-    for (BroadcastOp op : broadcasts)
-      if (failed(processBacking(op)))
-        return signalPassFailure();
-
-    SmallVector<UnbindOp> unbinds;
-    getOperation().walk([&](UnbindOp op) { unbinds.push_back(op); });
-    for (UnbindOp op : unbinds)
+    SmallVector<Operation *> backings;
+    getOperation().walk([&](Operation *op) {
+      if (isa<BroadcastOp, RepeatOp, UnbindOp>(op))
+        backings.push_back(op);
+    });
+    for (Operation *op : backings)
       if (failed(processBacking(op)))
         return signalPassFailure();
 
@@ -97,8 +93,8 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
     bool typed = llvm::any_of(chain, [](Operation *op) {
       return isTypedValueTransformOp(op) ||
-             isa<WindowOp, BroadcastOp, UnbindOp, SplitOp, StackOp, ConcatOp,
-                 CopyRegionsOp>(op);
+             isa<WindowOp, BroadcastOp, RepeatOp, UnbindOp, SplitOp, StackOp,
+                 ConcatOp, CopyRegionsOp>(op);
     });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
@@ -110,47 +106,53 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
     return success();
   }
 
-  template <typename Op>
-  LogicalResult processBacking(Op op) {
-    if (op->hasAttr(kFallbackAttrName) || !isa<BlockArgument>(op.getInput()))
-      return markFallback({op}, std::is_same_v<Op, BroadcastOp>
-                                    ? "broadcast_input"
-                                    : "unbind_input");
+  LogicalResult processBacking(Operation *op) {
+    auto input = op->getOperand(0);
+    if (op->hasAttr(kFallbackAttrName) || !isa<BlockArgument>(input))
+      return markFallback({op}, isa<RepeatOp>(op)      ? "repeat_input"
+                                : isa<BroadcastOp>(op) ? "broadcast_input"
+                                                       : "unbind_input");
     for (auto *parent = op->getParentOp(); parent;
          parent = parent->getParentOp()) {
-      auto contract =
-          parent->template getAttrOfType<ContractAttr>("reloc.contract");
+      auto contract = parent->getAttrOfType<ContractAttr>("reloc.contract");
       if (contract && !contract.hasImplicitLayoutsAndNoGuards())
         return markFallback({op}, "binding_contract");
     }
-    auto type = cast<sym::SymbolicTensorType>(op.getInput().getType());
-    PlanAttr plan = PlanBuilder(type).finalize(op.getLoc());
+    auto type = cast<sym::SymbolicTensorType>(input.getType());
+    PlanAttr plan = PlanBuilder(type).finalize(op->getLoc());
     if (!plan)
       return failure();
     OpBuilder builder(op);
     auto backing =
-        PlanResultOp::create(builder, op.getLoc(), type, op.getInput(), plan);
-    if constexpr (std::is_same_v<Op, BroadcastOp>) {
-      SmallVector<int64_t> reads, writes;
-      if (failed(op.computeStrides(reads, writes)))
-        return failure();
-      auto copy = BroadcastCopyOp::create(
-          builder, op.getLoc(), op.getResult().getType(), backing.getResult(),
-          builder.getDenseI64ArrayAttr(reads),
-          builder.getDenseI64ArrayAttr(writes));
-      op->replaceAllUsesWith(copy->getResults());
-    } else {
+        PlanResultOp::create(builder, op->getLoc(), type, input, plan);
+    if (auto unbind = dyn_cast<UnbindOp>(op)) {
       SmallVector<int64_t> strides, offsets;
-      if (failed(op.computeViews(strides, offsets)))
+      if (failed(unbind.computeViews(strides, offsets)))
         return failure();
       auto views = UnbindViewsOp::create(
-          builder, op.getLoc(), op.getResultTypes(), backing.getResult(),
-          op.getOrderAttr(), op.getAxisAttr(),
+          builder, op->getLoc(), op->getResultTypes(), backing.getResult(),
+          unbind.getOrderAttr(), unbind.getAxisAttr(),
           builder.getDenseI64ArrayAttr(strides),
           builder.getDenseI64ArrayAttr(offsets));
       op->replaceAllUsesWith(views.getResults());
+    } else {
+      SmallVector<int64_t> reads, writes;
+      DenseI64ArrayAttr tileAttr;
+      if (auto repeat = dyn_cast<RepeatOp>(op)) {
+        SmallVector<int64_t> tiles;
+        if (failed(repeat.computeTiles(tiles, reads, writes)))
+          return failure();
+        tileAttr = builder.getDenseI64ArrayAttr(tiles);
+      } else if (failed(cast<BroadcastOp>(op).computeStrides(reads, writes))) {
+        return failure();
+      }
+      auto copy = BroadcastCopyOp::create(
+          builder, op->getLoc(), op->getResult(0).getType(),
+          backing.getResult(), tileAttr, builder.getDenseI64ArrayAttr(reads),
+          builder.getDenseI64ArrayAttr(writes));
+      op->replaceAllUsesWith(copy->getResults());
     }
-    op.erase();
+    op->erase();
     return success();
   }
 
