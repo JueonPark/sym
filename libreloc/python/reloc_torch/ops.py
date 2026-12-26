@@ -209,6 +209,8 @@ copy_regions = torch.ops.reloc_torch.copy_regions_
 COPY_OP = torch.ops.reloc_torch.copy_regions_.default
 split_transfer = _define_split()
 SPLIT_OP = torch.ops.reloc_torch.split_transfer.default
+broadcast_backing = _define_placement('reloc_torch::broadcast_backing')
+BROADCAST_OP = torch.ops.reloc_torch.broadcast_backing.default
 unbind_backing = _define_placement('reloc_torch::unbind_backing')
 UNBIND_OP = torch.ops.reloc_torch.unbind_backing.default
 stack_transfer = _define_placement('reloc_torch::stack_transfer')
@@ -223,4 +225,5 @@ TYPED_OP = torch.ops.reloc_torch.typed_transfer.default
 
 __all__ = ("OP", "QUALIFIED_NAME", "SCHEMA", "TYPED_OP", "TYPED_QUALIFIED_NAME", "TYPED_SCHEMA",
            "transfer", "typed_transfer", "INDEX_SELECT_OP", "index_select_transfer",
+           "BROADCAST_OP", "broadcast_backing",
            "UNBIND_OP", "unbind_backing", "SPLIT_OP", "split_transfer", "STACK_OP", "stack_transfer", "CONCAT_OP", "concat_transfer", "COPY_OP", "copy_regions")

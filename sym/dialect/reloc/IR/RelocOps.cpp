@@ -18,6 +18,59 @@ using namespace mlir;
 using namespace mlir::reloc;
 
 namespace {
+LogicalResult broadcastLayout(Operation *op, SmallVectorImpl<int64_t> &reads,
+                              SmallVectorImpl<int64_t> &writes) {
+  auto input = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
+  auto output = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  auto src = input.getShape();
+  auto dst = output.getShape();
+  if (!staticElementCount(input) || !staticElementCount(output) ||
+      input.getElementType() != output.getElementType() ||
+      src.size() > dst.size() || dst.size() > 64)
+    return op->emitOpError(
+        "expected static positive broadcast shapes of the same dtype");
+  reads.resize(dst.size());
+  writes.resize(dst.size());
+  const size_t leading = dst.size() - src.size();
+  int64_t read = 1, write = 1;
+  for (size_t i = dst.size(); i-- > 0;) {
+    int64_t n = i < leading
+                    ? 1
+                    : cast<sym::ConstantExprAttr>(src[i - leading]).getValue();
+    int64_t m = cast<sym::ConstantExprAttr>(dst[i]).getValue();
+    if (n != m && n != 1)
+      return op->emitOpError("only singleton dimensions may expand");
+    reads[i] = n == m ? read : 0;
+    writes[i] = write;
+    read *= n;
+    write *= m;
+  }
+  return success();
+}
+} // namespace
+
+LogicalResult BroadcastOp::computeStrides(SmallVectorImpl<int64_t> &reads,
+                                          SmallVectorImpl<int64_t> &writes) {
+  return broadcastLayout(*this, reads, writes);
+}
+
+LogicalResult BroadcastOp::verify() {
+  SmallVector<int64_t> reads, writes;
+  return computeStrides(reads, writes);
+}
+
+LogicalResult BroadcastCopyOp::verify() {
+  SmallVector<int64_t> reads, writes;
+  if (failed(broadcastLayout(*this, reads, writes)))
+    return failure();
+  if (getReads() != ArrayRef<int64_t>(reads) ||
+      getWrites() != ArrayRef<int64_t>(writes))
+    return emitOpError(
+        "expected singleton reads and non-overlapping dense writes");
+  return success();
+}
+
+namespace {
 LogicalResult unbindLayout(Operation *op, ArrayRef<int64_t> order,
                            uint64_t axis, SmallVectorImpl<int64_t> &strides,
                            SmallVectorImpl<int64_t> &offsets) {

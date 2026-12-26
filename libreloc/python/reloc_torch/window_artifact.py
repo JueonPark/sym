@@ -4,7 +4,7 @@ import hashlib
 import json
 
 from .artifact import _exact_keys, _integer, _validate_base
-from .recipe import ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, UnbindRecipe
+from .recipe import BroadcastRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, UnbindRecipe
 
 
 @dataclass(frozen=True)
@@ -97,28 +97,57 @@ class UnbindArtifact:
     manifest: dict
 
 
-def _decode_unbind(recipe, mlir, plan, manifest):
+@dataclass(frozen=True)
+class BroadcastArtifact:
+    recipe: BroadcastRecipe
+    plan: bytes
+    layout: object
+    reads: tuple
+    writes: tuple
+    manifest: dict
+
+
+def _check_broadcast(recipe, mapping):
+    from .symbolic import Const, broadcast_shape, dense_strides
+
+    src = tuple(d.value for d in recipe.source.shape)
+    shape = broadcast_shape(src, recipe.shape, 4 if recipe.source.dtype == "float32" else 2)
+    padded = (1,) * (len(shape) - len(src)) + src
+    strides = dense_strides(tuple(map(Const, padded)))
+    reads = [s.value if n == m else 0 for s, n, m in zip(strides, padded, shape)]
+    writes = [s.value for s in dense_strides(tuple(map(Const, shape)))]
+    expected = dict(shape=list(shape), reads=reads, writes=writes)
+    if _canonical(mapping) != _canonical(expected):
+        raise RuntimeError("broadcast map disagrees with the recipe")
+
+
+def _decode_backing(recipe, mlir, plan, manifest):
     import pyreloc
     from .artifact import _admit
 
-    _validate_base(manifest, (8, 0))
+    broadcast = isinstance(recipe, BroadcastRecipe)
+    _validate_base(manifest, (9 if broadcast else 8, 0))
     layout = dict(manifest)
-    views = layout.pop("views")
+    views = layout.pop("broadcast" if broadcast else "views")
     src = recipe.source
+    # Verify the compact identity plan and both digests before accepting
+    # any destination-side coordinates.
+    layout["schema_version"] = 1
+    backing = _admit(Recipe(src, (), src, "h2d"), mlir, plan, layout)
+    bound = backing.bind_layout({})
+    if bound.element_size != (4 if src.dtype == "float32" else 2):
+        raise RuntimeError("packed backing width mismatch")
+    direct = pyreloc.PlacementLayout.bind_backing(bound, [d.value for d in src.shape])
+    if broadcast:
+        _check_broadcast(recipe, views)
+        return BroadcastArtifact(recipe, plan, direct, tuple(views["reads"]), tuple(views["writes"]), manifest)
+
     strides = [src.strides[d].value for d in recipe.order]
     step = strides.pop(recipe.axis)
     offsets = [i * step for i in range(recipe.count)]
     expected = dict(order=list(recipe.order), axis=recipe.axis, strides=strides, offsets=offsets)
     if _canonical(views) != _canonical(expected):
         raise RuntimeError("unbind view map disagrees with the recipe")
-    # The backing is one ordinary wire-v0 layout plan. Check both digests
-    # against the complete unbind input before accepting the alias map.
-    layout["schema_version"] = 1
-    backing = _admit(Recipe(src, (), src, "h2d"), mlir, plan, layout)
-    bound = backing.bind_layout({})
-    if bound.element_size != (4 if src.dtype == "float32" else 2):
-        raise RuntimeError("unbind backing width mismatch")
-    direct = pyreloc.PlacementLayout.bind_backing(bound, [d.value for d in src.shape])
     return UnbindArtifact(recipe, plan, direct, tuple(views["strides"]), tuple(views["offsets"]), manifest)
 
 
@@ -155,8 +184,8 @@ def admit_placement(recipe, mlir, plan, manifest):
     from .artifact import UnsupportedRecipe
 
     try:
-        if isinstance(recipe, UnbindRecipe):
-            return _decode_unbind(recipe, mlir, plan, manifest)
+        if isinstance(recipe, (BroadcastRecipe, UnbindRecipe)):
+            return _decode_backing(recipe, mlir, plan, manifest)
         if isinstance(recipe, SplitRecipe):
             return _decode_split(recipe, mlir, plan, manifest)
         return _decode_placement(recipe, mlir, plan, manifest)
