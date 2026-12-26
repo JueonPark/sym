@@ -119,6 +119,54 @@ LogicalResult broadcastLayout(Operation *op, SmallVectorImpl<int64_t> &reads,
 }
 } // namespace
 
+static LogicalResult maskReads(Operation *op, int64_t bits,
+                               SmallVectorImpl<int64_t> &reads) {
+  auto source = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
+  auto mask = cast<sym::SymbolicTensorType>(op->getOperand(1).getType());
+  auto shape = source.getShape(), predicate = mask.getShape();
+  auto element = source.getElementType();
+  if (source != op->getResult(0).getType() || !staticElementCount(source) ||
+      shape.size() > 64 || !(element.isF16() || element.isF32()))
+    return op->emitOpError(
+        "expected identical positive static f16 or f32 input and result");
+  if (bits < 0 || !llvm::isUIntN(element.getIntOrFloatBitWidth(), bits))
+    return op->emitOpError("fill bits exceed the element width");
+  if (!mask.getElementType().isSignlessInteger(1) || predicate.empty() ||
+      predicate.size() > shape.size())
+    return op->emitOpError(
+        "expected a positive-rank i1 mask fitting the source rank");
+  reads.assign(shape.size(), 0);
+  int64_t stride = 1;
+  for (size_t j = predicate.size(); j-- > 0;) {
+    size_t i = shape.size() - predicate.size() + j;
+    auto extent = dyn_cast<sym::ConstantExprAttr>(predicate[j]);
+    if (!extent || (extent.getValue() != 1 && predicate[j] != shape[i]))
+      return op->emitOpError("mask cannot broadcast to source shape");
+    if (extent.getValue() != 1)
+      reads[i] = stride;
+    stride *= extent.getValue(); // Bounded by the checked source count.
+  }
+  return success();
+}
+
+LogicalResult MaskedFillOp::computeReads(SmallVectorImpl<int64_t> &reads) {
+  return maskReads(*this, getBitsAttr().getInt(), reads);
+}
+
+LogicalResult MaskedFillOp::verify() {
+  SmallVector<int64_t> reads;
+  return computeReads(reads);
+}
+
+LogicalResult MaskedFillPlanOp::verify() {
+  SmallVector<int64_t> reads;
+  if (failed(maskReads(*this, getBitsAttr().getInt(), reads)))
+    return failure();
+  if (getReads() != ArrayRef<int64_t>(reads))
+    return emitOpError("host mask strides disagree with broadcast");
+  return success();
+}
+
 LogicalResult BroadcastOp::computeStrides(SmallVectorImpl<int64_t> &reads,
                                           SmallVectorImpl<int64_t> &writes) {
   return broadcastLayout(*this, reads, writes);

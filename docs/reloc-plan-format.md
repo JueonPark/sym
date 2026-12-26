@@ -403,3 +403,25 @@ schema versions and SHA-256 digests of the source and plan. It adds
 `shape`. Results also carry `input`, `base` and `typed`. Admission compares
 these fields with the decoded program. The plan digest covers result order,
 input slots, bases, shapes and every nested artifact.
+
+## Wire Format v4
+
+A host scalar masked fill uses the following little-endian fields, in order.
+
+| Field | Encoding | Meaning |
+| --- | --- | --- |
+| Header | `RPLN`, u32 4, u32 0 | Version 4, zero symbols |
+| Element width and fill | u32, u32 | 16 or 32 and the unsigned IEEE fill bits, zero extended |
+| Ranks | u32 R, u32 M | 1 ≤ M ≤ R ≤ 64 |
+| Source shape | R × i64 | Positive extents of both source and result |
+| Physical mask shape | M × i64 | Positive extents of a dense CPU boolean tensor |
+| Mask strides | R × i64 | Byte offsets per unit step along each output axis |
+
+Align the mask to the trailing source axes. Each extent must equal the
+source extent or one. Missing and singleton dimensions have stride zero.
+Other strides are the product of the trailing physical mask extents.
+The decoder checks the exact length, strides, scalar width and signed
+64-bit byte footprint. The caller binds one byte per physical predicate
+on each invocation. A nonzero byte selects the fill bits. Zero selects
+the source element at the same coordinate. There are no tensor contents
+or pointers in the artifact.

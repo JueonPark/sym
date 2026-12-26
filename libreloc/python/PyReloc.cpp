@@ -17,6 +17,7 @@
 #include "reloc/GatherPool.h"
 #include "reloc/HostBackend.h"
 #include "reloc/Pipeline.h"
+#include "reloc/TypedExecute.h"
 #include "reloc/Window.h"
 #ifdef RELOC_ENABLE_CUDA
 #include "reloc/CudaBackend.h"
@@ -1042,6 +1043,31 @@ PYBIND11_MODULE(_pyreloc, m) {
         return os.str();
       });
 
+  py::class_<reloc::MaskedFillPlan>(m, "MaskedFillPlan")
+      .def_readonly("shape", &reloc::MaskedFillPlan::shape)
+      .def_readonly("mask_shape", &reloc::MaskedFillPlan::maskShape)
+      .def_readonly("mask_strides", &reloc::MaskedFillPlan::maskStrides)
+      .def_readonly("bitwidth", &reloc::MaskedFillPlan::bitwidth)
+      .def_readonly("fill_bits", &reloc::MaskedFillPlan::fillBits)
+      .def("bind", [](const reloc::MaskedFillPlan &plan,
+                      const py::bytes &mask) {
+        auto data = static_cast<std::string_view>(mask);
+        auto result = reloc::typed::prepareMaskedFill(
+            plan, reinterpret_cast<const uint8_t *>(data.data()), data.size());
+        if (auto *error = std::get_if<reloc::typed::ExecutionError>(&result))
+          throw BindException(error->message);
+        return std::get<reloc::typed::Program>(std::move(result));
+      });
+  m.def("load_masked_fill_plan", [](const py::bytes &blob) {
+    auto data = static_cast<std::string_view>(blob);
+    auto result = reloc::decodeMaskedFillPlan(
+        reinterpret_cast<const uint8_t *>(data.data()), data.size());
+    if (auto *error = std::get_if<reloc::DecodeError>(&result))
+      throw DecodeException("decode error at byte offset " +
+                            std::to_string(error->offset) + ": " +
+                            error->message);
+    return std::get<reloc::MaskedFillPlan>(std::move(result));
+  });
   py::class_<reloc::IndexedRelocationPlan>(m, "IndexedPlanHandle")
       .def_readonly("symbols", &reloc::IndexedRelocationPlan::symbols)
       .def_property_readonly("metadata", &indexedMetadata);

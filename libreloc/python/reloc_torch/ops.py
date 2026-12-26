@@ -143,6 +143,27 @@ def _define_index_select():
     return index_select_transfer
 
 
+def _define_masked_fill():
+    name = 'reloc_torch::masked_fill_transfer'
+    existing = compat.existing_custom_op(name)
+    if existing is not None:
+        return existing
+
+    @library.custom_op(name, mutates_args=(), schema=(
+        '(Tensor src, Tensor mask, str handle, Device device) -> Tensor'
+    ))
+    def masked_fill(src, mask, handle, device):
+        from .masked_fill import execute_masked_fill
+        return execute_masked_fill(lookup_handle(handle), src, mask, torch.device(device))
+
+    @masked_fill.register_fake
+    def masked_fill_fake(src, mask, handle, device):
+        return torch.empty(src.shape, dtype=src.dtype, device=device)
+
+    masked_fill.register_autograd(_no_backward, setup_context=_reject_autograd)
+    return masked_fill
+
+
 def _define_split():
     name = 'reloc_torch::split_transfer'
     existing = compat.existing_custom_op(name)
@@ -207,6 +228,8 @@ if not hasattr(torch.ops.reloc_torch, 'copy_regions_'):
 
 copy_regions = torch.ops.reloc_torch.copy_regions_
 COPY_OP = torch.ops.reloc_torch.copy_regions_.default
+masked_fill_transfer = _define_masked_fill()
+MASKED_FILL_OP = torch.ops.reloc_torch.masked_fill_transfer.default
 split_transfer = _define_split()
 SPLIT_OP = torch.ops.reloc_torch.split_transfer.default
 broadcast_backing = _define_placement('reloc_torch::broadcast_backing')
@@ -225,5 +248,5 @@ TYPED_OP = torch.ops.reloc_torch.typed_transfer.default
 
 __all__ = ("OP", "QUALIFIED_NAME", "SCHEMA", "TYPED_OP", "TYPED_QUALIFIED_NAME", "TYPED_SCHEMA",
            "transfer", "typed_transfer", "INDEX_SELECT_OP", "index_select_transfer",
-           "BROADCAST_OP", "broadcast_backing",
+           "BROADCAST_OP", "broadcast_backing", "MASKED_FILL_OP", "masked_fill_transfer",
            "UNBIND_OP", "unbind_backing", "SPLIT_OP", "split_transfer", "STACK_OP", "stack_transfer", "CONCAT_OP", "concat_transfer", "COPY_OP", "copy_regions")

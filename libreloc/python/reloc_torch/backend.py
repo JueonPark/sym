@@ -20,7 +20,7 @@ from . import compat
 from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
-from .recipe import RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec, UnbindRecipe
+from .recipe import MaskedFillRecipe, RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec, UnbindRecipe
 from .resources import AUTO, _transfer_configuration
 from .runtime import ExecutionEntry, TransportAdapter
 from .symbolic import Add, Const, FloorDiv, Mod, Mul, Symbol, dense_strides, expression
@@ -308,26 +308,31 @@ class RelocBackend:
     def compile_recipe(self, recipe):
         """Compile through the bounded cache; rejections raise ``UnsupportedRecipe``."""
         self._require_open()
-        if isinstance(recipe, (RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
+        if isinstance(recipe, (MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
             from .compiler import CompilerClient
             from .mlir_emit import emit_mlir
+            from .masked_fill import MaskedFillArtifact, admit_masked_fill
             from .window_artifact import (BroadcastArtifact, PlacementArtifact, SplitArtifact,
                                           UnbindArtifact, admit_placement)
 
             def compile_placement():
                 compiled = self.compiler.compile(recipe)
-                expected = (BroadcastArtifact if isinstance(recipe, RepeatedReadRecipe) else
+                expected = (MaskedFillArtifact if isinstance(recipe, MaskedFillRecipe) else
+                            BroadcastArtifact if isinstance(recipe, RepeatedReadRecipe) else
                             UnbindArtifact if isinstance(recipe, UnbindRecipe) else
                             SplitArtifact if isinstance(recipe, SplitRecipe) else PlacementArtifact)
                 if not isinstance(compiled, expected):
                     raise UnsupportedRecipe("missing_artifact", "expected a compiled placement")
-                artifact = compiled if isinstance(compiled, (BroadcastArtifact, UnbindArtifact)) else compiled.window
+                artifact = compiled if isinstance(compiled, (MaskedFillArtifact, BroadcastArtifact, UnbindArtifact)) else compiled.window
                 if not artifact.plan:
                     raise UnsupportedRecipe("missing_artifact", "empty placement plan")
                 if compiled.recipe != recipe:
                     raise UnsupportedRecipe("invalid_artifact", "input or placement mismatch")
                 if type(self.compiler) is CompilerClient:
                     return compiled
+                if isinstance(recipe, MaskedFillRecipe):
+                    return admit_masked_fill(recipe, emit_mlir(recipe).encode(), artifact.plan,
+                                             artifact.manifest)
                 return admit_placement(recipe, emit_mlir(recipe).encode(), artifact.plan,
                                        artifact.manifest)
 
@@ -434,12 +439,12 @@ class RelocBackend:
         replaced = 0
         for candidate in candidates:
             self.diagnostics.increment("fx_matches")
-            if not isinstance(getattr(candidate, "recipe", None), (Recipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
+            if not isinstance(getattr(candidate, "recipe", None), (Recipe, MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
                 self.diagnostics.record_fold_failure("missing_recipe")
                 continue
-            if isinstance(candidate.recipe, (RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)) and (
+            if isinstance(candidate.recipe, (MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)) and (
                     type(self.runtime) is not TransportAdapter or not self.runtime.available):
-                kind = (candidate.recipe.kind if isinstance(candidate.recipe, RepeatedReadRecipe) else
+                kind = (candidate.recipe.kind if isinstance(candidate.recipe, (MaskedFillRecipe, RepeatedReadRecipe)) else
                         "unbind" if isinstance(candidate.recipe, UnbindRecipe) else
                         "split" if isinstance(candidate.recipe, SplitRecipe) else
                         "copy" if isinstance(candidate.recipe, CopyRecipe) else
@@ -512,12 +517,18 @@ class RelocBackend:
                 registrations.append(registration)
                 replaced += 1
                 continue
-            with graph.inserting_before(tail):
-                op_node = _insert_transfer(
-                    graph, root, tail, compiled, registration.handle, device,
-                    [nodes[name] for name in candidate.parameters],
-                    nodes[candidate.index] if candidate.index is not None else None,
-                )
+            if isinstance(candidate.recipe, MaskedFillRecipe):
+                from .ops import MASKED_FILL_OP
+                mask = nodes[candidate.parameters[0]]
+                with graph.inserting_before(tail):
+                    op_node = graph.call_function(MASKED_FILL_OP, (root, mask, registration.handle, device))
+            else:
+                with graph.inserting_before(tail):
+                    op_node = _insert_transfer(
+                        graph, root, tail, compiled, registration.handle, device,
+                        [nodes[name] for name in candidate.parameters],
+                        nodes[candidate.index] if candidate.index is not None else None,
+                    )
             tail.replace_all_uses_with(op_node)
             for member in reversed(members):
                 if member.users:

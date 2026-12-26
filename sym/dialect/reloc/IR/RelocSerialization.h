@@ -19,6 +19,9 @@
 namespace mlir {
 namespace reloc {
 
+/// Wire v4 describes a dense host-masked upload with one byte per predicate.
+std::vector<uint8_t> encodeMaskedFillPlan(MaskedFillPlanOp plan);
+
 /// Wire v3 stores complete static window plans in function return order.
 FailureOr<std::vector<uint8_t>>
 encodeWindowPlans(uint32_t inputs, ArrayRef<WindowPlanResultOp> results,

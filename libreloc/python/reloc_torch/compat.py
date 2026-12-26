@@ -697,6 +697,9 @@ def fx_kind(node):
         torch.cat: 'concat', torch.concat: 'concat', torch.concatenate: 'concat',
         aten.cat.default: 'concat', aten.concat.default: 'concat', aten.concatenate.default: 'concat',
         aten.cat.out: 'concat',
+        torch.masked_fill: 'masked_fill', aten.masked_fill.Scalar: 'masked_fill',
+        aten.masked_fill.Tensor: 'masked_fill', aten.masked_fill.Scalar_out: 'masked_fill',
+        aten.masked_fill.Tensor_out: 'masked_fill',
         torch.nn.functional.embedding: 'embedding', torch.embedding: 'embedding',
         aten.embedding.default: 'embedding', aten.embedding.out: 'embedding',
         torch.take_along_dim: 'take_along_dim', aten.take_along_dim.default: 'take_along_dim',
@@ -728,7 +731,7 @@ def fx_kind(node):
         target = quantized_overload(node)
         return kinds.get(target if target is not None else node.target)
     if node.op == 'call_method':
-        return {'repeat_interleave': 'interleave', 'repeat': 'repeat', 'expand': 'broadcast', 'expand_as': 'broadcast', 'broadcast_to': 'broadcast',
+        return {'masked_fill': 'masked_fill', 'repeat_interleave': 'interleave', 'repeat': 'repeat', 'expand': 'broadcast', 'expand_as': 'broadcast', 'broadcast_to': 'broadcast',
                 'unbind': 'unbind', 'chunk': 'split', 'split': 'split', 'split_with_sizes': 'split',
                 'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
                 'half': 'transfer', 'float': 'transfer', 'bfloat16': 'transfer',
@@ -932,6 +935,30 @@ def fx_canonical_call(node, source_value):
     import torch
     aten = torch.ops.aten
     kind = fx_kind(node)
+    if node.target in ('masked_fill_', aten.masked_fill_.Scalar, aten.masked_fill_.Tensor):
+        raise ValueError('masked_fill_inplace')
+    if kind == 'masked_fill':
+        names = ('input' if node.target is torch.masked_fill else 'self', 'mask', 'value')
+        if (len(node.args) > 3 or node.kwargs.keys() - set(names[len(node.args):]) or
+                node.target in (aten.masked_fill.Tensor, aten.masked_fill.Tensor_out,
+                                aten.masked_fill.Scalar_out)):
+            raise ValueError('masked_fill_arguments')
+        opts = dict(zip(names, node.args))
+        opts.update(node.kwargs)
+        src, mask, value = (opts.get(name) for name in names)
+        if type(value) not in (int, float, bool) or not hasattr(mask, 'meta'):
+            raise ValueError('masked_fill_arguments')
+        predicate = graph_value(mask)
+        if (not is_tensor(source_value) or source_value.device.type != 'cpu' or
+                source_value.dtype not in (torch.float16, torch.float32)):
+            raise ValueError('masked_fill_source')
+        if not is_tensor(predicate) or predicate.dtype != torch.bool or predicate.device.type != 'cpu':
+            raise ValueError('masked_fill_mask')
+        if (not 0 < predicate.ndim <= source_value.ndim <= 64 or
+                any(type(d) is not int or d <= 0 for d in (*source_value.shape, *predicate.shape)) or
+                any(m not in (1, d) for m, d in zip(reversed(predicate.shape), reversed(source_value.shape)))):
+            raise ValueError('masked_fill_shape')
+        return aten.masked_fill.Scalar, (src, mask, value), {}
     if kind == 'embedding':
         return _embedding_call(node)
     if node.target is torch.nn.functional.embedding_bag:
