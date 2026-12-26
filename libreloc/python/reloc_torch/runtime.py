@@ -100,7 +100,7 @@ class RuntimeAdapter(Protocol):
 class ExecutionEntry:
     """A compiled recipe, its saved original region, adapter and diagnostics."""
 
-    def __init__(self, *, compiled, original, runtime, diagnostics, symbolic_bindings=(), extent_guards=(), closed_event=None, indexed=False, lookup=None):
+    def __init__(self, *, compiled, original, runtime, diagnostics, symbolic_bindings=(), extent_guards=(), closed_event=None, indexed=False):
         self.compiled = compiled
         self.original = original
         self.runtime = runtime
@@ -108,10 +108,10 @@ class ExecutionEntry:
         self.symbolic_bindings = tuple(symbolic_bindings)
         self.extent_guards = tuple(extent_guards)
         self.indexed = indexed
-        self.lookup = lookup
         self.handle = None
         self._closed = False
         self._closed_event = closed_event
+        self.fx_region = False
         self.fallback_calls = 0
         self._lock = threading.Lock()
 
@@ -223,7 +223,7 @@ def load_plan(plan_bytes):
     return pyreloc.load_plan(plan_bytes)
 
 
-def bind_plan(compiled, bindings):
+def bind_plan(compiled, bindings, *, window_source=None):
     """Bind through the standalone binder; expected rejections become a reason.
 
     Every call counts as one binder call on the diagnostics of the execution
@@ -236,6 +236,8 @@ def bind_plan(compiled, bindings):
     if diagnostics is not None:
         diagnostics.increment("symbol_binds")
     try:
+        if window_source is not None:
+            return compiled.decoded_plan.bind_source(window_source)
         return compiled.bind_layout(bindings)
     except pyreloc.BindError as error:
         raise UnsupportedRecipe("bind_error", str(error)) from error
@@ -384,6 +386,7 @@ class TransportAdapter:
     context; typed placement still uses the separate dispatch policy.
     """
 
+    execution_kind = "native"
     REQUEST_ATTRIBUTES = ("bindings", "destination")
 
     MODULE = f"{__package__}.transport"
@@ -560,7 +563,7 @@ def _derived_symbols(entry, src):
     values = []
     for name in entry.compiled.symbols:
         source = next((s for s in entry.compiled.symbol_sources if s.name == name), None)
-        if source is None or source.axis >= src.dim():
+        if source is None or source.operand == 'size' or source.axis >= src.dim():
             return None
         values.append(int(src.shape[source.axis]))
     return values
@@ -616,15 +619,16 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
         reason = source_reason(src)
         if reason is not None:
             return _fallback(entry, src, symbols, reason, declared, parameters)
-        original_src, original_parameters = src, parameters
-        lookup = entry.lookup
         try:
-            if lookup is not None:
-                src, index = lookup.prepare(src, parameters[0], entry.diagnostics)
-                parameters = (index,)
             if entry.indexed:
                 from .index_select import bind_index_select
                 bindings = bind_index_select(entry.compiled, src, parameters[0])
+            elif entry.compiled.recipe.size_inputs:
+                if symbols is None or len(symbols) != len(entry.compiled.symbols):
+                    raise RuntimeError("symbolic padding requires all size inputs")
+                supplied = dict(zip(entry.compiled.symbols, symbols))
+                sizes = tuple(int(supplied[name]) for name in entry.compiled.recipe.size_inputs)
+                bindings = entry.compiled.bind_values(src, sizes=sizes)
             else:
                 bindings = bind_symbols(entry.compiled, src)
             destination = destination_descriptor(entry.compiled, bindings, device)
@@ -632,27 +636,25 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
                 if expression(guard).evaluate(bindings, checked=True) < 2:
                     raise UnsupportedRecipe("singleton_extent", f"{guard} binds below two")
         except UnsupportedRecipe as error:
-            return _fallback(entry, original_src, symbols, error.reason, declared, original_parameters)
+            return _fallback(entry, src, symbols, error.reason, declared, parameters)
         except (KeyError, GuardError) as error:
-            return _fallback(entry, original_src, symbols, getattr(error, "reason", "missing_symbol"), declared, original_parameters)
-        logical = destination if lookup is None else ConcreteDescriptor(
-            lookup.shape, lookup.strides, destination.dtype, device)
-        promised = logical if declared is None else declared
+            return _fallback(entry, src, symbols, getattr(error, "reason", "missing_symbol"), declared, parameters)
+        promised = destination if declared is None else declared
         if symbols is not None:
             expected = [bindings[name] for name in entry.compiled.symbols]
             if [int(value) for value in symbols] != expected:
-                return _fallback(entry, original_src, symbols, "symbol_mismatch", promised, original_parameters)
+                return _fallback(entry, src, symbols, "symbol_mismatch", promised, parameters)
         if declared is not None and (
-            tuple(declared.shape) != logical.shape or tuple(declared.strides) != logical.strides
+            tuple(declared.shape) != destination.shape or tuple(declared.strides) != destination.strides
         ):
             raise RuntimeError(
                 f"declared output metadata {tuple(declared.shape)}/{tuple(declared.strides)} "
                 f"does not match the compiled {entry.direction} descriptor "
-                f"{logical.shape}/{logical.strides}"
+                f"{destination.shape}/{destination.strides}"
             )
         options = {"non_blocking": non_blocking}
         placement = getattr(entry.runtime, 'placement', None)
-        decision = placement.choose(entry.compiled, src, device, entry.runtime) if placement is not None and lookup is None else None
+        decision = placement.choose(entry.compiled, src, device, entry.runtime) if placement is not None else None
         if decision is not None:
             from .placement import gpu_implementation, replay
             path = decision[0]
@@ -671,13 +673,14 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
                     raise ExecutionError(f"placement {path} execution failed for {entry.describe()}: {error}",
                                          direction=entry.direction, handle=entry.handle) from error
                 placement.succeeded(decision, entry.runtime)
+                entry.diagnostics.record_execution("torch", fx_region=entry.fx_region)
                 return result
             if typed:
                 options['implementation'] = ('cpu_reference' if path == 'sym_cpu' else
                                              gpu_implementation(entry.compiled.recipe))
         if entry.indexed:
             if not isinstance(entry.runtime, TransportAdapter):
-                return _fallback(entry, original_src, symbols, 'indexed_runtime_unavailable', promised, original_parameters)
+                return _fallback(entry, src, symbols, 'indexed_runtime_unavailable', promised, parameters)
             options['index'] = parameters[0]
         elif typed:
             options["parameters"] = dict(zip(names, parameters))
@@ -690,7 +693,7 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
                 # Capability failures precede launch and remain explicit.
                 raise UnsupportedRecipe('placement_unavailable',
                                         f'{decision[0]}: {error}') from error
-            return _fallback(entry, original_src, symbols, error.reason, promised, original_parameters)
+            return _fallback(entry, src, symbols, error.reason, promised, parameters)
         if call.bindings != bindings or tuple(call.destination.shape) != destination.shape:
             raise RuntimeError("runtime adapter disagreed with the frontend binding")
         call.recheck()
@@ -706,16 +709,13 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
                 handle=entry.handle,
             ) from error
         if getattr(call, "report", None) is not None:
-            report = call.report
-            if lookup is not None:
-                report = dict(report, implementation=lookup.name + "/" + report["implementation"])
-            entry.diagnostics.record_dispatch(report)
+            entry.diagnostics.record_dispatch(call.report)
         entry.diagnostics.record_staging(getattr(call, "staging", ()))
-        if lookup is not None:
-            result = verify_result(result, src, destination).view(lookup.shape)
         result = verify_result(result, src, promised)
         if decision is not None:
             placement.succeeded(decision, entry.runtime)
+        kind = getattr(entry.runtime, "execution_kind", "custom")
+        entry.diagnostics.record_execution(kind, fx_region=entry.fx_region)
         return result
 
 

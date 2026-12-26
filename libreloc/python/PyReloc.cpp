@@ -17,6 +17,7 @@
 #include "reloc/GatherPool.h"
 #include "reloc/HostBackend.h"
 #include "reloc/Pipeline.h"
+#include "reloc/Window.h"
 #ifdef RELOC_ENABLE_CUDA
 #include "reloc/CudaBackend.h"
 #endif
@@ -541,6 +542,54 @@ void d2hCuda(const reloc::BoundPlan &b, uintptr_t dstPtr, size_t dstBytes,
 #endif
 }
 
+py::dict windowTensor(const reloc::WindowTensor &tensor) {
+  py::dict descriptor;
+  descriptor["shape"] = tensor.shape;
+  descriptor["dtype"] = tensor.width == 4 ? "float32" : "float16";
+  return descriptor;
+}
+
+void runWindows(const reloc::WindowProgram &program,
+                const std::vector<py::buffer> &inputs,
+                const std::vector<py::buffer> &outputs) {
+  if (inputs.size() != program.inputs().size() ||
+      outputs.size() != program.results().size())
+    throw py::value_error("window buffer count mismatch");
+  // Keep each buffer export alive until all the native reads/writes finish.
+  std::vector<py::buffer_info> views;
+  auto check = [&](const py::buffer &buffer, const reloc::WindowTensor &spec,
+                   bool write) {
+    views.emplace_back(buffer.request(write));
+    auto &view = views.back();
+    if (view.itemsize != spec.width ||
+        view.format != (spec.width == 4 ? "f" : "e") ||
+        view.shape.size() != spec.shape.size())
+      throw py::value_error("window dtype or rank mismatch");
+    int64_t stride = spec.width;
+    for (size_t i = spec.shape.size(); i-- > 0;) {
+      if (view.shape[i] != spec.shape[i] ||
+          (view.shape[i] > 1 && view.strides[i] != stride))
+        throw py::value_error("expected dense window buffer of declared shape");
+      stride *= spec.shape[i];
+    }
+    return view.ptr;
+  };
+  std::vector<reloc::WindowProgram::Input> sources;
+  std::vector<reloc::WindowProgram::Output> destinations;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto &spec = program.inputs()[i];
+    sources.push_back(
+        {check(inputs[i], spec, false), static_cast<size_t>(spec.bytes)});
+  }
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    const auto &spec = program.results()[i].tensor;
+    destinations.push_back(
+        {check(outputs[i], spec, true), static_cast<size_t>(spec.bytes)});
+  }
+  if (auto error = program.execute(sources, destinations))
+    throw py::value_error(*error);
+}
+
 } // namespace
 
 PYBIND11_MODULE(_pyreloc, m) {
@@ -598,8 +647,148 @@ PYBIND11_MODULE(_pyreloc, m) {
         "byte offset and diagnostic on invalid input.");
 
   py::register_exception<BindException>(m, "BindError");
+  py::class_<reloc::PlacementLayout>(m, "PlacementLayout")
+      .def_static(
+          "bind_backing",
+          [](const reloc::BoundPlan &plan, const std::vector<int64_t> &shape) {
+            auto bound = reloc::PlacementLayout::bindBacking(plan, shape);
+            if (auto *error = std::get_if<reloc::BindError>(&bound))
+              throw BindException(error->message);
+            return std::get<reloc::PlacementLayout>(std::move(bound));
+          })
+      .def_property_readonly("rows", &reloc::PlacementLayout::rows)
+      .def_property_readonly("pitch", &reloc::PlacementLayout::pitch)
+      .def_property_readonly("offsets", &reloc::PlacementLayout::offsets)
+      .def("execute", [](const reloc::PlacementLayout &layout,
+                         const std::vector<reloc::BufferView> &inputs,
+                         const reloc::BufferView &output, uintptr_t stream,
+                         py::tuple owners) {
+        if (owners.size() != inputs.size() + 1 ||
+            std::any_of(owners.begin(), owners.end(),
+                        [](py::handle obj) { return obj.is_none(); }))
+          throw py::value_error("expected one owner per placement buffer");
+        auto token = std::make_shared<py::tuple>(owners);
+        std::optional<std::string> error;
+        {
+          py::gil_scoped_release release;
+          error = layout.execute(inputs, output,
+                                 reinterpret_cast<void *>(stream), token);
+        }
+        if (error)
+          throw BindException(*error);
+      });
+  m.attr("ConcatLayout") = m.attr("PlacementLayout");
+  py::class_<reloc::WindowProgram>(m, "WindowProgram")
+      .def("bind_copies",
+           [](const reloc::WindowProgram &program,
+              const std::vector<int64_t> &offsets) {
+             auto bound = program.bindCopies(offsets);
+             if (auto *error = std::get_if<reloc::BindError>(&bound))
+               throw BindException(error->message);
+             return std::get<reloc::PlacementLayout>(std::move(bound));
+           })
+      .def("bind_concat",
+           [](const reloc::WindowProgram &program, int64_t axis,
+              const std::vector<int64_t> &offsets) {
+             auto bound = program.bindConcat(axis, offsets);
+             if (auto *error = std::get_if<reloc::BindError>(&bound))
+               throw BindException(error->message);
+             return std::get<reloc::ConcatLayout>(std::move(bound));
+           })
+      .def_property_readonly("inputs",
+                             [](const reloc::WindowProgram &program) {
+                               py::list entries;
+                               for (const auto &tensor : program.inputs())
+                                 entries.append(windowTensor(tensor));
+                               return entries;
+                             })
+      .def_property_readonly("results",
+                             [](const reloc::WindowProgram &program) {
+                               py::list entries;
+                               for (const auto &result : program.results()) {
+                                 auto entry = windowTensor(result.tensor);
+                                 entry["base"] = result.base;
+                                 entry["input"] = result.input;
+                                 entry["typed"] = result.typed;
+                                 entries.append(entry);
+                               }
+                               return entries;
+                             })
+      .def_property_readonly(
+          "transfer_axes",
+          [](const reloc::WindowProgram &program) {
+            auto *layout = program.transferLayout();
+            if (!layout)
+              throw BindException(
+                  "window is not a single layout-only transfer");
+            return py::make_tuple(layout->extents, layout->srcStrides);
+          })
+      .def_property_readonly(
+          "transfer_maps",
+          [](const reloc::WindowProgram &program) {
+            py::list maps;
+            for (size_t i = 0; i < program.results().size(); ++i) {
+              auto *layout = program.transferLayout(i);
+              if (!layout)
+                throw BindException(
+                    "expected layout-only results from one source");
+              maps.append(py::make_tuple(layout->extents, layout->srcStrides));
+            }
+            return maps;
+          })
+      .def("bind_sources",
+           [](const reloc::WindowProgram &program,
+              const reloc::BufferView &source) {
+             py::list views;
+             for (size_t i = 0; i < program.results().size(); ++i) {
+               auto bound = program.bindSource(source, i);
+               if (auto *error = std::get_if<reloc::BindError>(&bound))
+                 throw BindException(error->message);
+               views.append(py::make_tuple(*program.transferLayout(i),
+                                           std::get<reloc::BufferView>(bound)));
+             }
+             return views;
+           })
+      .def("stack_layouts",
+           [](const reloc::WindowProgram &program,
+              const std::vector<int64_t> &offsets) {
+             auto bound = program.stackLayouts(offsets);
+             if (auto *error = std::get_if<reloc::BindError>(&bound))
+               throw BindException(error->message);
+             return std::get<std::vector<reloc::BoundPlan>>(std::move(bound));
+           })
+      .def("bind_source",
+           [](const reloc::WindowProgram &program,
+              const reloc::BufferView &source) {
+             auto bound = program.bindSource(source);
+             if (auto *error = std::get_if<reloc::BindError>(&bound))
+               throw BindException(error->message);
+             return py::make_tuple(*program.transferLayout(),
+                                   std::get<reloc::BufferView>(bound));
+           })
+      .def("execute", &runWindows);
+  m.def("load_window_program", [](const py::bytes &data) {
+    std::string blob = data;
+    auto loaded = reloc::WindowProgram::load(
+        reinterpret_cast<const uint8_t *>(blob.data()), blob.size());
+    if (auto *error = std::get_if<reloc::DecodeError>(&loaded))
+      throw DecodeException("window decode error at byte " +
+                            std::to_string(error->offset) + ": " +
+                            error->message);
+    if (auto *error = std::get_if<reloc::BindError>(&loaded))
+      throw BindException(error->message);
+    return std::get<reloc::WindowProgram>(std::move(loaded));
+  });
 
   py::class_<reloc::BoundPlan>(m, "BoundPlan")
+      .def_property_readonly(
+          "pad_regions",
+          [](const reloc::BoundPlan &b) {
+            py::list pads;
+            for (const auto &p : b.padRegions)
+              pads.append(py::make_tuple(p.axis, p.lo, p.hi, p.fillBits));
+            return pads;
+          })
       .def_property_readonly(
           "extents", [](const reloc::BoundPlan &b) { return b.extents; })
       .def_property_readonly(

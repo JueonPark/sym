@@ -12,15 +12,556 @@
 #include "SymUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OpImplementation.h"
+#include "llvm/Support/MathExtras.h"
+#include <algorithm>
 
 using namespace mlir;
 using namespace mlir::reloc;
+
+namespace {
+LogicalResult interleaveLayout(Operation *op, int64_t count, IntegerAttr axis,
+                               SmallVectorImpl<int64_t> &tiles,
+                               SmallVectorImpl<int64_t> &reads,
+                               SmallVectorImpl<int64_t> &writes) {
+  auto input = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
+  auto output = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  auto elements = staticElementCount(input);
+  auto src = input.getShape();
+  auto dst = output.getShape();
+  if (!elements || !staticElementCount(output) ||
+      input.getElementType() != output.getElementType() || count <= 0 ||
+      dst.size() != (axis ? src.size() : 1) || dst.size() >= 64)
+    return op->emitOpError(
+        "expected a positive interleave count and static compatible shapes");
+  size_t selected = axis ? axis.getInt() : 0;
+  if (selected >= dst.size())
+    return op->emitOpError("interleave axis out of range");
+
+  // Splitting j into [j / count, j % count] makes the remainder a
+  // zero-stride read. The verified output bounds every write product.
+  tiles.resize(dst.size() + 1);
+  reads.resize(tiles.size());
+  writes.resize(tiles.size());
+  int64_t read = 1, write = 1;
+  for (size_t i = dst.size(); i-- > 0;) {
+    int64_t n =
+        axis ? cast<sym::ConstantExprAttr>(src[i]).getValue() : *elements;
+    int64_t m = cast<sym::ConstantExprAttr>(dst[i]).getValue();
+    if (m % n || m / n != (i == selected ? count : 1))
+      return op->emitOpError("interleave result disagrees with count or axis");
+    if (i == selected) {
+      tiles[i + 1] = count;
+      reads[i + 1] = 0;
+      writes[i + 1] = write;
+      write *= count;
+    }
+    size_t pos = i > selected ? i + 1 : i;
+    tiles[pos] = n;
+    reads[pos] = read;
+    writes[pos] = write;
+    read *= n;
+    write *= n;
+  }
+  return success();
+}
+
+LogicalResult broadcastLayout(Operation *op, SmallVectorImpl<int64_t> &reads,
+                              SmallVectorImpl<int64_t> &writes,
+                              SmallVectorImpl<int64_t> *tiles = nullptr) {
+  auto input = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
+  auto output = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  auto src = input.getShape();
+  auto dst = output.getShape();
+  if (!staticElementCount(input) || !staticElementCount(output) ||
+      input.getElementType() != output.getElementType() ||
+      src.size() > dst.size() || dst.size() > 64)
+    return op->emitOpError(
+        "expected static positive broadcast shapes of the same dtype");
+  auto repeat = dyn_cast<RepeatOp>(op);
+  if (repeat && repeat.getFactors().size() != dst.size())
+    return op->emitOpError("expected one repeat factor per result dimension");
+  const size_t leading = dst.size() - src.size();
+  int64_t read = 1, write = 1;
+  for (size_t i = dst.size(); i-- > 0;) {
+    int64_t n = i < leading
+                    ? 1
+                    : cast<sym::ConstantExprAttr>(src[i - leading]).getValue();
+    int64_t m = cast<sym::ConstantExprAttr>(dst[i]).getValue();
+    if (tiles) {
+      // Compare by division so even a malformed factor cannot overflow.
+      if (m % n || (repeat && repeat.getFactors()[i] != m / n))
+        return op->emitOpError(
+            "expected positive repeat factors matching the result");
+      // In row-major order the inner coordinate is exactly i % n.
+      // Elide trivial splits to preserve rank for unit factors and axes.
+      if (n > 1 && n != m) {
+        tiles->push_back(n);
+        reads.push_back(read);
+        writes.push_back(write);
+      }
+      tiles->push_back(m / n > 1 ? m / n : n);
+    } else if (n != m && n != 1) {
+      return op->emitOpError("only singleton dimensions may expand");
+    }
+    reads.push_back(n == m ? read : 0);
+    writes.push_back(n == m ? write : write * n);
+    read *= n;
+    write *= m;
+  }
+  if (tiles) {
+    if (tiles->size() > 64)
+      return op->emitOpError("expected at most 64 tile dimensions");
+    std::reverse(tiles->begin(), tiles->end());
+  }
+  std::reverse(reads.begin(), reads.end());
+  std::reverse(writes.begin(), writes.end());
+  return success();
+}
+} // namespace
+
+LogicalResult BroadcastOp::computeStrides(SmallVectorImpl<int64_t> &reads,
+                                          SmallVectorImpl<int64_t> &writes) {
+  return broadcastLayout(*this, reads, writes);
+}
+
+LogicalResult BroadcastOp::verify() {
+  SmallVector<int64_t> reads, writes;
+  return computeStrides(reads, writes);
+}
+
+LogicalResult RepeatOp::computeTiles(SmallVectorImpl<int64_t> &tiles,
+                                     SmallVectorImpl<int64_t> &reads,
+                                     SmallVectorImpl<int64_t> &writes) {
+  return broadcastLayout(*this, reads, writes, &tiles);
+}
+
+LogicalResult RepeatOp::verify() {
+  SmallVector<int64_t> tiles, reads, writes;
+  return computeTiles(tiles, reads, writes);
+}
+
+LogicalResult
+RepeatInterleaveOp::computeTiles(SmallVectorImpl<int64_t> &tiles,
+                                 SmallVectorImpl<int64_t> &reads,
+                                 SmallVectorImpl<int64_t> &writes) {
+  return interleaveLayout(*this, getCountAttr().getInt(), getAxisAttr(), tiles,
+                          reads, writes);
+}
+
+LogicalResult RepeatInterleaveOp::verify() {
+  SmallVector<int64_t> tiles, reads, writes;
+  return computeTiles(tiles, reads, writes);
+}
+
+LogicalResult BroadcastCopyOp::verify() {
+  SmallVector<int64_t> tiles, reads, writes;
+  if (auto count = getInterleaveAttr()) {
+    if (!getTilesAttr())
+      return emitOpError("interleave requires explicit tile axes");
+    if (failed(interleaveLayout(*this, count.getInt(), getAxisAttr(), tiles,
+                                reads, writes)))
+      return failure();
+  } else {
+    if (getAxisAttr())
+      return emitOpError("axis requires interleave");
+    if (failed(broadcastLayout(*this, reads, writes,
+                               getTilesAttr() ? &tiles : nullptr)))
+      return failure();
+  }
+  if (getTilesAttr() && getTilesAttr().asArrayRef() != ArrayRef<int64_t>(tiles))
+    return emitOpError("expected tile axes matching source periods");
+  if (getReads() != ArrayRef<int64_t>(reads) ||
+      getWrites() != ArrayRef<int64_t>(writes))
+    return emitOpError(
+        "expected singleton reads and non-overlapping dense writes");
+  return success();
+}
+
+namespace {
+LogicalResult unbindLayout(Operation *op, ArrayRef<int64_t> order,
+                           uint64_t axis, SmallVectorImpl<int64_t> &strides,
+                           SmallVectorImpl<int64_t> &offsets) {
+  auto input = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
+  auto shape = input.getShape();
+  if (!staticElementCount(input) || shape.size() < 2 ||
+      order.size() != shape.size() || axis >= order.size())
+    return op->emitOpError(
+        "expected a static positive backing and valid unbind axis");
+  SmallVector<int64_t> dense(shape.size());
+  int64_t stride = 1;
+  for (size_t i = shape.size(); i-- > 0;) {
+    dense[i] = stride;
+    stride *= cast<sym::ConstantExprAttr>(shape[i]).getValue();
+  }
+  SmallVector<Attribute> resultShape;
+  SmallVector<bool> seen(shape.size(), false);
+  for (auto [i, dim] : llvm::enumerate(order)) {
+    if (dim < 0 || static_cast<size_t>(dim) >= shape.size() || seen[dim])
+      return op->emitOpError("expected a permutation of backing axes");
+    seen[dim] = true;
+    if (i != axis) {
+      resultShape.push_back(shape[dim]);
+      strides.push_back(dense[dim]);
+    }
+  }
+  const auto fixed = order[axis];
+  if (cast<sym::ConstantExprAttr>(shape[fixed]).getValue() !=
+      static_cast<int64_t>(op->getNumResults()))
+    return op->emitOpError("expected one view per unbound coordinate");
+  for (auto [i, type] : llvm::enumerate(op->getResultTypes())) {
+    auto view = cast<sym::SymbolicTensorType>(type);
+    if (view.getShape() != ArrayRef<Attribute>(resultShape) ||
+        view.getElementType() != input.getElementType())
+      return op->emitOpError("unbind view shape or dtype mismatch");
+    offsets.push_back(static_cast<int64_t>(i) * dense[fixed]);
+  }
+  return success();
+}
+} // namespace
+
+LogicalResult UnbindOp::computeViews(SmallVectorImpl<int64_t> &strides,
+                                     SmallVectorImpl<int64_t> &offsets) {
+  return unbindLayout(*this, getOrder(), getAxis(), strides, offsets);
+}
+
+LogicalResult UnbindOp::verify() {
+  SmallVector<int64_t> strides, offsets;
+  return computeViews(strides, offsets);
+}
+
+LogicalResult UnbindViewsOp::verify() {
+  SmallVector<int64_t> strides, offsets;
+  if (failed(unbindLayout(*this, getOrder(), getAxis(), strides, offsets)))
+    return failure();
+  if (getStrides() != ArrayRef<int64_t>(strides) ||
+      getOffsets() != ArrayRef<int64_t>(offsets))
+    return emitOpError("unbind map disagrees with fixed coordinates");
+  return success();
+}
+
+LogicalResult SplitOp::verify() {
+  auto input = cast<sym::SymbolicTensorType>(getInput().getType());
+  auto shape = input.getShape();
+  if (!staticElementCount(input) || getAxis() >= shape.size())
+    return emitOpError("expected a bounded static input and valid split axis");
+  int64_t remaining = cast<sym::ConstantExprAttr>(shape[getAxis()]).getValue();
+  for (int64_t size : getSizes()) {
+    if (size < 0 || size > remaining)
+      return emitOpError("split size outside remaining extent");
+    remaining -= size;
+  }
+  if (remaining)
+    return emitOpError("split sizes must cover the axis");
+  if (getPieces().empty() || getPieces().size() != getOutputs().size())
+    return emitOpError("expected one result per selected piece");
+  for (auto [piece, output] : llvm::zip_equal(getPieces(), getOutputs())) {
+    if (piece < 0 || static_cast<size_t>(piece) >= getSizes().size() ||
+        !getSizes()[piece])
+      return emitOpError("expected a valid nonempty split piece");
+    auto result = cast<sym::SymbolicTensorType>(output.getType());
+    if (result.getElementType() != input.getElementType() ||
+        result.getShape().size() != shape.size())
+      return emitOpError("split must preserve rank and element type");
+    for (auto [i, dim] : llvm::enumerate(shape)) {
+      Attribute expected =
+          i == getAxis()
+              ? sym::ConstantExprAttr::get(getContext(), getSizes()[piece])
+              : dim;
+      if (expected != result.getShape()[i])
+        return emitOpError("split result shape mismatch");
+    }
+  }
+  return success();
+}
+
+LogicalResult WindowOp::verify() {
+  auto input = cast<sym::SymbolicTensorType>(getInput().getType());
+  auto result = cast<sym::SymbolicTensorType>(getResult().getType());
+  auto shape = input.getShape();
+  int64_t axis = getAxis(), start = getStart(), count = getCount(),
+          step = getStep();
+  if (axis < 0 || static_cast<size_t>(axis) >= shape.size())
+    return emitOpError("window axis out of range");
+  if (start < 0 || count <= 0 || step <= 0)
+    return emitOpError(
+        "expected nonnegative start and positive count and step");
+  int64_t distance, last;
+  if (llvm::MulOverflow(count - 1, step, distance) ||
+      llvm::AddOverflow(start, distance, last))
+    return emitOpError("last window index overflows i64");
+  if (auto extent = dyn_cast<sym::ConstantExprAttr>(shape[axis]);
+      extent && last >= extent.getValue())
+    return emitOpError("last window index is outside the selected dimension");
+  if (input.getElementType() != result.getElementType() ||
+      shape.size() != result.getShape().size())
+    return emitOpError("window must preserve rank and element type");
+  for (auto [i, dim] : llvm::enumerate(shape)) {
+    Attribute expected = i == static_cast<size_t>(axis)
+                             ? sym::ConstantExprAttr::get(getContext(), count)
+                             : dim;
+    if (proveEqual(expected, result.getShape()[i]) != Proof::Proven)
+      return emitOpError() << "window result extent mismatch at axis " << i;
+  }
+  return success();
+}
+
+namespace {
+std::optional<int64_t> constantSize(Attribute expr) {
+  if (auto c = dyn_cast<sym::ConstantExprAttr>(expr))
+    return c.getValue();
+  return std::nullopt;
+}
+} // namespace
+
+static LogicalResult verifyCopies(Operation *op, ArrayRef<int64_t> origins,
+                                  SmallVectorImpl<int64_t> &offsets) {
+  auto dst = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  auto dims = dst.getShape();
+  auto count = staticElementCount(dst);
+  if (!count || dims.size() < 2 || op->getNumOperands() < 2 ||
+      op->getOperand(0).getType() != dst ||
+      origins.size() != 3ULL * (op->getNumOperands() - 1))
+    return op->emitOpError(
+        "expected a static initial tensor and one origin per copy");
+
+  int64_t width = *constantSize(dims.back());
+  int64_t height = *constantSize(dims[dims.size() - 2]);
+  int64_t planes = *count / width / height;
+  int64_t bytes = dst.getElementType().getIntOrFloatBitWidth() / 8;
+  struct Box {
+    int64_t plane, y, x, depth, h, w;
+  };
+  SmallVector<Box> boxes;
+  for (auto [i, input] : llvm::enumerate(op->getOperands().drop_front())) {
+    auto src = cast<sym::SymbolicTensorType>(input.getType());
+    auto shape = src.getShape();
+    auto elements = staticElementCount(src);
+    if (!elements || src.getElementType() != dst.getElementType() ||
+        shape.size() < 2 || shape.size() > dims.size())
+      return op->emitOpError("incompatible copy rank or element type");
+    int64_t w = *constantSize(shape.back()),
+            h = *constantSize(shape[shape.size() - 2]);
+    int64_t depth = *elements / w / h;
+    int64_t p = origins[3 * i], y = origins[3 * i + 1], x = origins[3 * i + 2];
+    if (p < 0 || y < 0 || x < 0 || p > planes - depth || y > height - h ||
+        x > width - w)
+      return op->emitOpError("copy rectangle outside destination");
+    for (auto b : boxes)
+      if (p < b.plane + b.depth && b.plane < p + depth && y < b.y + b.h &&
+          b.y < y + h && x < b.x + b.w && b.x < x + w)
+        return op->emitOpError("copy rectangles overlap");
+    boxes.push_back({p, y, x, depth, h, w});
+    // Bounded by the verified destination byte footprint.
+    offsets.push_back(((p * height + y) * width + x) * bytes);
+  }
+  return success();
+}
+
+LogicalResult CopyRegionsOp::getByteOffsets(SmallVectorImpl<int64_t> &offsets) {
+  return verifyCopies(*this, getOrigins(), offsets);
+}
+
+LogicalResult CopyRegionsOp::verify() {
+  SmallVector<int64_t> offsets;
+  return getByteOffsets(offsets);
+}
+
+LogicalResult CopyPlanOp::verify() {
+  SmallVector<int64_t> offsets;
+  if (failed(verifyCopies(*this, getOrigins(), offsets)))
+    return failure();
+  if (getOffsets() != ArrayRef(offsets))
+    return emitOpError("copy byte offsets disagree with origins");
+  for (Value input : getInputs()) {
+    auto plan = input.getDefiningOp<WindowPlanResultOp>();
+    if (!plan || !input.hasOneUse() || plan.getBase() != 0 ||
+        !isa<PlanAttr>(plan.getPlan()))
+      return emitOpError("expected non-escaping, undisplaced copy inputs");
+  }
+  return success();
+}
+
+static LogicalResult verifyConcat(Operation *op, int64_t axis,
+                                  SmallVectorImpl<int64_t> &offsets) {
+  auto result = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  auto shape = result.getShape();
+  if (axis < 0 || static_cast<size_t>(axis) >= shape.size())
+    return op->emitOpError("expected a normalized concat axis");
+  if (op->getNumOperands() < 2 || !staticElementCount(result))
+    return op->emitOpError(
+        "expected bounded static concat with multiple inputs");
+  // The checked output footprint bounds the suffix product and each prefix.
+  int64_t unit = result.getElementType().getIntOrFloatBitWidth() / 8;
+  for (auto dim : shape.drop_front(axis + 1))
+    unit *= *constantSize(dim);
+  int64_t extent = *constantSize(shape[axis]), prefix = 0;
+  for (Value input : op->getOperands()) {
+    auto type = cast<sym::SymbolicTensorType>(input.getType());
+    auto dims = type.getShape();
+    if (!staticElementCount(type) ||
+        type.getElementType() != result.getElementType() ||
+        dims.size() != shape.size() ||
+        dims.take_front(axis) != shape.take_front(axis) ||
+        dims.drop_front(axis + 1) != shape.drop_front(axis + 1))
+      return op->emitOpError("incompatible concat shape or element type");
+    int64_t length = *constantSize(dims[axis]);
+    if (length > extent - prefix)
+      return op->emitOpError("concat segment exceeds the output");
+    offsets.push_back(prefix * unit);
+    prefix += length;
+  }
+  if (prefix != extent)
+    return op->emitOpError("concat segments must cover every row");
+  return success();
+}
+
+LogicalResult ConcatOp::verify() {
+  SmallVector<int64_t> offsets;
+  return getRowOffsets(offsets);
+}
+
+LogicalResult ConcatOp::getRowOffsets(SmallVectorImpl<int64_t> &offsets) {
+  return verifyConcat(*this, getAxis(), offsets);
+}
+
+LogicalResult ConcatPlanOp::verify() {
+  SmallVector<int64_t> offsets;
+  if (failed(verifyConcat(*this, getAxis(), offsets)))
+    return failure();
+  if (getOffsets() != ArrayRef(offsets))
+    return emitOpError("concat byte offsets must partition each row in order");
+  for (Value input : getInputs()) {
+    auto plan = input.getDefiningOp<WindowPlanResultOp>();
+    if (!plan || !input.hasOneUse() || plan.getBase() != 0 ||
+        !isa<PlanAttr>(plan.getPlan()))
+      return emitOpError("expected non-escaping, undisplaced layout plans");
+  }
+  return success();
+}
+
+static LogicalResult verifyBatch(Operation *op) {
+  auto batch = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  auto dims = batch.getShape();
+  if (op->getNumOperands() == 0 || !staticElementCount(batch) ||
+      dims.size() < 2 || constantSize(dims.front()) != op->getNumOperands())
+    return op->emitOpError("expected bounded batch with one slot per input");
+  for (auto value : op->getOperands()) {
+    auto input = cast<sym::SymbolicTensorType>(value.getType());
+    if (input.getShape() != dims.drop_front() ||
+        input.getElementType() != batch.getElementType())
+      return op->emitOpError("slot shape or dtype differs from the batch");
+  }
+  return success();
+}
+
+LogicalResult StackOp::verify() {
+  if (getAxis() != 0)
+    return emitOpError("requires normalized leading axis");
+  return verifyBatch(*this);
+}
+
+LogicalResult StackPlanOp::verify() {
+  if (failed(verifyBatch(*this)))
+    return failure();
+  if (getOffsets().size() != getNumOperands())
+    return emitOpError("expected one byte offset per slot");
+  auto batch = cast<sym::SymbolicTensorType>(getResult().getType());
+  int64_t bytes = *staticElementCount(batch) *
+                  (batch.getElementType().getIntOrFloatBitWidth() / 8);
+  int64_t width = bytes / getNumOperands();
+  for (auto [i, input] : llvm::enumerate(getInputs())) {
+    auto plan = input.getDefiningOp<WindowPlanResultOp>();
+    if (!plan || !input.hasOneUse() || plan.getBase() != 0 ||
+        !isa<PlanAttr>(plan.getPlan()))
+      return emitOpError("expected non-escaping, undisplaced layout plans");
+    if (getOffsets()[i] != static_cast<int64_t>(i) * width)
+      return emitOpError(
+          "slots must cover the batch in order without gaps or overlap");
+  }
+  return success();
+}
+
+LogicalResult WindowPlanResultOp::verify() {
+  auto typed = dyn_cast<TypedPlanAttr>(getPlan());
+  auto layout = typed ? typed.getLayout() : dyn_cast<PlanAttr>(getPlan());
+  if (!layout)
+    return emitOpError("expected a layout or typed plan");
+  auto input = cast<sym::SymbolicTensorType>(getInput().getType());
+  auto output = cast<sym::SymbolicTensorType>(getResult().getType());
+  auto src = layout.getSrc(), dst = layout.getDst();
+  if (layout.getAxes().empty() || src.getExtents() != input.getShape() ||
+      (!typed && src.getElementType() != dst.getElementType()) ||
+      (dst.getExtents().size() == output.getShape().size() &&
+       dst.getExtents() != output.getShape()) ||
+      src.getElementType() != input.getElementType() ||
+      dst.getElementType() != output.getElementType() ||
+      (typed && (typed.getSource() != src ||
+                 typed.getResult().getExtents() != output.getShape())))
+    return emitOpError("window descriptors disagree with the tensor types");
+  auto dense = [](TensorDescAttr desc) {
+    return desc.getStrides().empty() && constantSize(desc.getOffset()) == 0;
+  };
+  if (!dense(src) || !dense(dst) || (typed && !dense(typed.getResult())) ||
+      layout.getNoCopy() || !layout.getInverse().getValue().isPermutation())
+    return emitOpError("expected a materialized window with dense endpoints");
+  int64_t last = getBase();
+  if (last < 0)
+    return emitOpError("negative window base");
+  auto inputs = staticElementCount(input);
+  auto outputs = staticElementCount(output);
+  if (!inputs || !outputs)
+    return emitOpError("expected bounded static window tensors");
+
+  // Include only valid coordinates in the read span. Verify every write,
+  // including the fill cells, against the canonical dense result layout.
+  SmallVector<int64_t> padding(layout.getAxes().size(), 0);
+  SmallVector<bool> padded(padding.size(), false);
+  for (auto pad : layout.getPadFill()) {
+    if (pad.getValue() != layout.getPadFill().front().getValue())
+      return emitOpError("window fill values disagree at shared corners");
+    auto lo = constantSize(pad.getLo()), hi = constantSize(pad.getHi());
+    auto axis = pad.getDstAxis();
+    if (padded[axis] || !lo || !hi || *lo < 0 || *hi < 0 ||
+        llvm::AddOverflow(*lo, *hi, padding[axis]))
+      return emitOpError("expected a single bounded pad per window axis");
+    padded[axis] = true;
+  }
+  int64_t writes = 1;
+  for (size_t i = layout.getAxes().size(); i-- > 0;) {
+    AxisInfoAttr axis = layout.getAxes()[i];
+    auto extent = constantSize(axis.getExtent());
+    auto stride = constantSize(axis.getSrcStride());
+    int64_t delta, width;
+    if (!extent || *extent < 1 || !stride || *stride < 1 ||
+        llvm::MulOverflow(*extent - 1, *stride, delta) ||
+        llvm::AddOverflow(last, delta, last) || last >= *inputs)
+      return emitOpError("window read exceeds the source allocation");
+    if (llvm::AddOverflow(*extent, padding[i], width) ||
+        constantSize(dst.getExtents()[i]) != width ||
+        constantSize(axis.getDstStride()) != writes ||
+        llvm::MulOverflow(writes, width, writes))
+      return emitOpError("cannot prove dense disjoint window writes");
+  }
+  if (writes != *outputs)
+    return emitOpError("window write count disagrees with the result");
+  return success();
+}
 
 static TensorDescAttr indexedDescriptor(Type type) {
   auto tensor = cast<sym::SymbolicTensorType>(type);
   return TensorDescAttr::get(type.getContext(), tensor.getShape(), {},
                              sym::ConstantExprAttr::get(type.getContext(), 0),
                              tensor.getElementType());
+}
+
+LogicalResult GatherOp::verify() {
+  auto source = indexedDescriptor(getInput().getType());
+  auto result = indexedDescriptor(getResult().getType());
+  if (source.getElementType() != result.getElementType())
+    return emitOpError("gather must preserve element type");
+  return IndexedPlanAttr::verify([&] { return emitOpError(); }, source,
+                                 indexedDescriptor(getIndices().getType()),
+                                 result, "exact", getAxisAttr());
 }
 
 LogicalResult IndexSelectOp::verify() {
@@ -32,7 +573,7 @@ LogicalResult IndexSelectOp::verify() {
     return emitOpError("index_select must preserve element type");
   return IndexedPlanAttr::verify([&] { return emitOpError(); }, source,
                                  indexedDescriptor(getIndices().getType()),
-                                 result, "exact");
+                                 result, "exact", {});
 }
 
 LogicalResult IndexedPlanResultOp::verify() {

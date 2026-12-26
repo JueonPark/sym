@@ -175,7 +175,7 @@
         "stage": 2
       }
     ],
-    "input_sha256": "20bab74f2b81cbd6fcfc6ac9c3b94ff99367d5d94a281b59f8e4fafd02425502",
+    "input_sha256": "6b3dac58f2acf6d519442909fa797384fc2efb35d90c8493394f38bcf0cecdc8",
     "logical_destination": {
       "dtype": "float32",
       "offset": [
@@ -279,7 +279,7 @@
     ],
     "wire_version": 1
   },
-  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[\"s0\"], f32>) -> !sym.tensor<[(3 + \"s0\")], f32> {\n  %v0 = reloc.quantize %x scale(dense<0x3F000000> : tensor<f32>) policy symmetric_rne : !sym.tensor<[\"s0\"], f32> -> !sym.tensor<[\"s0\"], i8>\n  %v1 = reloc.dequantize %v0 scale(dense<0x3F000000> : tensor<f32>) policy affine : !sym.tensor<[\"s0\"], i8> -> !sym.tensor<[\"s0\"], f32>\n  %v2 = reloc.pad %v1 axis 0 lo 1 hi 2 value (0x3FC00000 : f32) : !sym.tensor<[\"s0\"], f32> -> !sym.tensor<[(3 + \"s0\")], f32>\n  return %v2 : !sym.tensor<[(3 + \"s0\")], f32>\n}\n",
+  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[\"s0\"], f32>) -> !sym.tensor<[(3 + \"s0\")], f32> attributes {reloc.contract = #reloc.contract<inputs = [#reloc.tensor_desc<[\"s0\"], f32>], outputs = [#reloc.tensor_desc<[(3 + \"s0\")], f32>], guards = []>} {\n  %v0 = reloc.quantize %x scale(dense<0x3F000000> : tensor<f32>) policy symmetric_rne : !sym.tensor<[\"s0\"], f32> -> !sym.tensor<[\"s0\"], i8>\n  %v1 = reloc.dequantize %v0 scale(dense<0x3F000000> : tensor<f32>) policy affine : !sym.tensor<[\"s0\"], i8> -> !sym.tensor<[\"s0\"], f32>\n  %v2 = reloc.pad %v1 axis 0 lo 1 hi 2 value (0x3FC00000 : f32) : !sym.tensor<[\"s0\"], f32> -> !sym.tensor<[(3 + \"s0\")], f32>\n  return %v2 : !sym.tensor<[(3 + \"s0\")], f32>\n}\n",
   "name": "quant_dequant_padded",
   "parameters": {},
   "plan_sha256": "56a5055aa3d9a55dc8f90532fddcfb88cdce7f9235f0512afaa47b5a514569c9",

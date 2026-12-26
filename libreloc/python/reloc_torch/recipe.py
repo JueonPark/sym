@@ -7,11 +7,14 @@ recipe *typed*: it compiles through ``sym-reloc-export --typed`` into a wire
 v1 typed plan with a schema-2 manifest (C3, issue #143). Stage parameters
 are exact bit patterns (``InlineParam``) or runtime bindings declared by
 name, dtype and extents (``BindingParam``); a recipe never holds a pointer.
-IndexSelect recipes use wire v2, with the physical source and a separate
+IndexSelect and Gather recipes use wire v2, with the physical source and a separate
 index operand descriptor. Index values are supplied at binding, never cached.
+Stack and concat recipes reuse ordered wire-v3 windows. Schema 5 describes
+leading stack offsets and schema 6 describes per-row concat prefixes.
+Schema 7 records byte offsets for writes into an initial destination.
 """
-from dataclasses import dataclass
-from .symbolic import Expr
+from dataclasses import dataclass, field
+from .symbolic import DimensionSource, Expr, contract_sources
 
 _TENSOR_DTYPES = {'float32': 32, 'float16': 16, 'bfloat16': 16, 'int8': 8}
 _PARAM_DTYPES = {**_TENSOR_DTYPES, 'int32': 32}
@@ -26,6 +29,55 @@ class TensorSpec:
     strides: tuple[Expr | int, ...]
     offset: Expr | int
     dtype: str
+
+
+@dataclass(frozen=True)
+class ShapeGuard:
+    predicate: str
+    lhs: Expr | int
+    rhs: Expr | int
+
+    def __post_init__(self):
+        if self.predicate not in ('eq', 'le', 'lt'):
+            raise ValueError('expected eq, le or lt guard predicate')
+
+
+@dataclass(frozen=True)
+class BindingContract:
+    """Ordered tensor arguments and fresh, separately allocated results.
+
+    Strides and storage offsets count elements. A bare symbol in an input
+    dimension binds its value. Every other occurrence is an equality check.
+    """
+    inputs: tuple[TensorSpec, ...]
+    outputs: tuple[TensorSpec, ...]
+    guards: tuple[ShapeGuard, ...] = ()
+    sources: tuple[DimensionSource, ...] = field(init=False, compare=False)
+
+    def __post_init__(self):
+        if not self.inputs or not self.outputs:
+            raise ValueError('expected at least one input and one output')
+        for spec in (*self.inputs, *self.outputs):
+            if not spec.shape or len(spec.strides) != len(spec.shape):
+                raise ValueError('expected one stride per axis and positive rank')
+            if spec.dtype not in (*_PARAM_DTYPES, 'int64'):
+                raise ValueError('unsupported binding dtype')
+        object.__setattr__(self, 'sources', contract_sources(self))
+
+
+@dataclass(frozen=True)
+class Window:
+    """Normalized positive-step selection in current logical coordinates."""
+    axis: int
+    start: int
+    count: int
+    step: int
+
+    def __post_init__(self):
+        values = (self.axis, self.start, self.count, self.step)
+        if (any(type(n) is not int or not 0 <= n < 2**63 for n in values)
+                or not self.count or not self.step):
+            raise ValueError("expected a normalized nonempty positive-step window")
 
 
 @dataclass(frozen=True)
@@ -47,6 +99,18 @@ class IndexSelect:
     def __post_init__(self):
         if type(self.axis) is not int or self.axis != 0 or len(self.indices.shape) != 1 or self.indices.dtype not in ('int32', 'int64'):
             raise ValueError('index_select requires axis 0 and an int32/int64 vector')
+
+
+@dataclass(frozen=True)
+class Gather:
+    """One live index per output coordinate, without broadcasting."""
+    indices: TensorSpec
+    axis: int
+
+    def __post_init__(self):
+        if (type(self.axis) is not int or self.axis not in (0, 1)
+                or len(self.indices.shape) != 2 or self.indices.dtype not in ('int32', 'int64')):
+            raise ValueError('gather requires axis 0 or 1 and an int32/int64 matrix')
 
 
 @dataclass(frozen=True)
@@ -152,20 +216,155 @@ class Dequantize:
 
 
 TYPED_OPERATIONS = (Cast, Quantize, Dequantize)
-LAYOUT_OPERATIONS = (Transpose, Reshape, Pad)
+LAYOUT_OPERATIONS = (Transpose, Reshape, Pad, Window)
+
+
+@dataclass(frozen=True)
+class BroadcastRecipe:
+    """A compact H2D followed by a fresh dense expansion on the destination."""
+    source: TensorSpec
+    shape: tuple[int, ...]
+    scalar: bool = False
+    direction = "h2d"
+    kind = "broadcast"
+
+
+@dataclass(frozen=True)
+class RepeatRecipe:
+    """A compact H2D followed by a periodic read into fresh dense storage."""
+    source: TensorSpec
+    factors: tuple[int, ...]
+    scalar: bool = False
+    direction = "h2d"
+    kind = "repeat"
+
+    @property
+    def shape(self):
+        from .symbolic import repeat_shape
+        return repeat_shape(tuple(d.value for d in self.source.shape), self.factors,
+                            _TENSOR_DTYPES[self.source.dtype] // 8)
+
+
+@dataclass(frozen=True)
+class InterleaveRecipe:
+    """Copy each element consecutively along an axis or in flattened order."""
+    source: TensorSpec
+    count: int
+    axis: int | None
+    scalar: bool = False
+    direction = "h2d"
+    kind = "interleave"
+
+    @property
+    def shape(self):
+        from .symbolic import interleave_shape
+        return interleave_shape(tuple(d.value for d in self.source.shape), self.count,
+                                self.axis, _TENSOR_DTYPES[self.source.dtype] // 8)
+
+
+RepeatedReadRecipe = BroadcastRecipe | RepeatRecipe | InterleaveRecipe
+
+
+@dataclass(frozen=True)
+class UnbindRecipe:
+    """Views of one packed H2D result, after an optional permutation."""
+    source: TensorSpec
+    order: tuple[int, ...]
+    axis: int
+    direction = "h2d"
+
+    @property
+    def view_shape(self):
+        return tuple(self.source.shape[d] for i, d in enumerate(self.order) if i != self.axis)
+
+    @property
+    def count(self):
+        return self.source.shape[self.order[self.axis]].value
+
+
+@dataclass(frozen=True)
+class SplitRecipe:
+    """One static source and one fresh output per selected transfer."""
+    source: TensorSpec
+    axis: int
+    sizes: tuple[int, ...]
+    pieces: tuple[int, ...]
+    drop_axis: bool = False
+    direction = "h2d"
+
+    @property
+    def destinations(self):
+        from .symbolic import Const, dense_strides
+        result = []
+        for piece in self.pieces:
+            shape = list(self.source.shape)
+            if self.drop_axis:
+                del shape[self.axis]
+            else:
+                shape[self.axis] = Const(self.sizes[piece])
+            result.append(TensorSpec(tuple(shape), dense_strides(tuple(shape)), Const(0), self.source.dtype))
+        return tuple(result)
+
+    @property
+    def contract(self):
+        return BindingContract((self.source,), self.destinations)
+
+
+@dataclass(frozen=True)
+class PlacementRecipe:
+    """Ordered H2D inputs and one fresh dense destination."""
+    slots: tuple["Recipe", ...]
+    destination: TensorSpec
+    direction = "h2d"
+
+    @property
+    def contract(self):
+        return BindingContract(tuple(slot.source for slot in self.slots), (self.destination,))
+
+
+@dataclass(frozen=True)
+class StackRecipe(PlacementRecipe):
+    """A static leading batch of independently padded slots."""
+
+
+@dataclass(frozen=True)
+class ConcatRecipe(PlacementRecipe):
+    """A static concatenation along one normalized axis."""
+    axis: int
+
+
+@dataclass(frozen=True)
+class CopyRecipe(PlacementRecipe):
+    """Slot zero is the initial destination. Remaining slots are CPU reads."""
+    origins: tuple[tuple[int, int, int], ...]
 
 
 @dataclass(frozen=True)
 class Recipe:
     source: TensorSpec
-    operations: tuple[Transpose | Reshape | Pad | Cast | Quantize | Dequantize | IndexSelect, ...]
+    operations: tuple[Transpose | Reshape | Pad | Cast | Quantize | Dequantize | IndexSelect | Gather | Window, ...]
     destination: TensorSpec
     direction: str
+    # Named dimensions supplied by the graph, without an additional data read.
+    size_inputs: tuple[str, ...] = ()
+
+    @property
+    def contract(self):
+        indices = tuple(op.indices for op in self.operations if isinstance(op, (IndexSelect, Gather)))
+        if self.size_inputs:
+            from .symbolic import Const, Symbol, dense_strides
+            shape = tuple(Symbol(name) for name in self.size_inputs)
+            if indices or len(set(shape)) != len(shape) or set(shape).intersection(self.source.shape):
+                raise ValueError("expected independent size inputs")
+            sizes = TensorSpec(shape, dense_strides(shape), Const(0), "int64")
+            return BindingContract((self.source, sizes), (self.destination,))
+        return BindingContract((self.source, *indices), (self.destination,))
 
     @property
     def canonical_identity(self):
         """Hashable identity; construct expressions with canonical source symbols."""
-        return self.source, self.operations, self.destination, self.direction
+        identity = self.source, self.operations, self.destination, self.direction
+        return (*identity, self.size_inputs) if self.size_inputs else identity
 
     @property
     def typed(self):
@@ -175,7 +374,11 @@ class Recipe:
 
     @property
     def indexed(self):
-        return any(isinstance(op, IndexSelect) for op in self.operations)
+        return any(isinstance(op, (IndexSelect, Gather)) for op in self.operations)
+
+    @property
+    def windowed(self):
+        return any(isinstance(op, Window) for op in self.operations)
 
     @property
     def parameter_bindings(self):

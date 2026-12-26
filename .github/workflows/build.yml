@@ -125,6 +125,7 @@ jobs:
             build/sym/python/pyreloc/_pyreloc*.so
             build/sym/python/pyreloc/__init__.py
             build/sym/python/pyreloc/torch_interop.py
+            build/sym/python/reloc_torch/*.py
 
   clang-tidy:
     name: clang-tidy

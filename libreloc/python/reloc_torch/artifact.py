@@ -10,10 +10,11 @@ checked against the recipe's value transforms and against the plan the
 runtime decoded. The portable serialization carries `format_version` 1 for
 layout-only, 2 for typed artifacts and 3 for indexed artifacts (manifest
 schema 3 / wire v2). Indexed admission also verifies both operand descriptors
-against the decoded plan. A loader accepts all three formats.
+against the decoded plan. Format 4 admits static window transfers through
+the wire v3 decoder and checks the composed address map.
 """
 from functools import cached_property, lru_cache
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import base64
 import hashlib
 import json
@@ -26,6 +27,7 @@ from .recipe import (
     Cast,
     Dequantize,
     InlineParam,
+    Gather,
     IndexSelect,
     Pad,
     Quantize,
@@ -33,6 +35,7 @@ from .recipe import (
     Reshape,
     TensorSpec,
     Transpose,
+    Window,
 )
 from .symbolic import (
     Add,
@@ -102,6 +105,8 @@ class CompiledRecipe:
     logical_destination: TensorSpec
     manifest: dict
     parameters: tuple[ParameterDeclaration, ...] = ()
+    # Per-load provenance only. Never serialized or part of recipe identity.
+    _disk_hit: bool = field(default=False, compare=False, repr=False)
 
     @property
     def typed(self):
@@ -119,8 +124,15 @@ class CompiledRecipe:
         # parameter values or executable request is retained. Every previously
         # unseen descriptor runs all guards, including intermediate overflow.
         @lru_cache(maxsize=32)
-        def bind(concrete):
-            bindings = bind_recipe(self.recipe, self.symbol_sources, concrete)
+        def bind(concrete, sizes=()):
+            if len(sizes) != len(self.recipe.size_inputs):
+                raise GuardError("missing_symbol")
+            if sizes:
+                sources = tuple(s for s in self.symbol_sources if s.operand == 'source')
+                bindings = bind_recipe(self.recipe, sources, concrete,
+                                       bindings=dict(zip(self.recipe.size_inputs, sizes)))
+            else:
+                bindings = bind_recipe(self.recipe, self.symbol_sources, concrete)
             for constraint in self.constraints:
                 try:
                     dividend = constraint.expr.evaluate(bindings, checked=True)
@@ -142,18 +154,23 @@ class CompiledRecipe:
             return tuple(bind_values(self, source, indices).items())
         return bind
 
-    def bind_values(self, value, indices=None):
+    def bind_values(self, value, indices=None, *, sizes=()):
         """Guard current source metadata; return a fresh wire-symbol mapping."""
         if self.indexed:
             if indices is None:
                 raise GuardError('index_operand_required')
             return dict(self._indexed_metadata_binder(_tensor_spec(value), _tensor_spec(indices)))
-        return dict(self._metadata_binder(_tensor_spec(value)))
+        sizes = tuple(sizes)
+        if any(type(n) is not int or not 0 < n < 2**63 for n in sizes):
+            raise GuardError("positive_extent")
+        return dict(self._metadata_binder(_tensor_spec(value), sizes))
 
     @cached_property
     def decoded_plan(self):
         """Immutable decoded wire metadata, owned for this artifact's lifetime."""
         import pyreloc
+        if self.wire_version == 3:
+            return pyreloc.load_window_program(self.plan_bytes)
         if self.indexed:
             return pyreloc.load_indexed_plan(self.plan_bytes)
         return (pyreloc.load_typed_plan if self.typed else pyreloc.load_plan)(self.plan_bytes)
@@ -174,6 +191,8 @@ class CompiledRecipe:
     def bind_layout(self, bindings):
         import pyreloc
 
+        if self.wire_version == 3:
+            raise UnsupportedRecipe("window_source_required", "bind the checked window and its source together")
         key = ("layout", tuple(sorted(bindings.items())))
         bound = self._execution_templates.get(key)
         if bound is None:
@@ -219,7 +238,7 @@ class CompiledRecipe:
     def to_bytes(self):
         """Serialize portable metadata and plan bytes without live FX/Torch state."""
         payload = {
-            "format_version": 3 if self.indexed else (2 if self.typed else 1),
+            "format_version": self.wire_version + 1,
             "manifest": self.manifest,
             "plan_base64": base64.b64encode(self.plan_bytes).decode("ascii"),
             "recipe": _encode_recipe(self.recipe),
@@ -234,7 +253,7 @@ class CompiledRecipe:
             raise RuntimeError("malformed compiled recipe serialization") from error
         _exact_keys(payload, ("format_version", "manifest", "plan_base64", "recipe"), "artifact")
         version = _integer(payload["format_version"], "artifact format_version")
-        if version not in (1, 2, 3):
+        if version not in (1, 2, 3, 4):
             raise RuntimeError("compiled recipe format version mismatch")
         if type(payload["plan_base64"]) is not str:
             raise RuntimeError("compiled recipe plan_base64 must be a string")
@@ -243,11 +262,17 @@ class CompiledRecipe:
         except (ValueError, base64.binascii.Error) as error:
             raise RuntimeError("compiled recipe has invalid plan bytes") from error
         recipe = _decode_recipe(payload["recipe"])
-        # Format 1 is layout-only, 2 typed, 3 indexed; the kind must match.
-        if version != (3 if recipe.indexed else (2 if recipe.typed else 1)):
+        # Format 1 is layout-only, 2 typed, 3 indexed, 4 windowed.
+        if version != (4 if recipe.windowed else 3 if recipe.indexed else 2 if recipe.typed else 1):
             raise RuntimeError("compiled recipe format version does not match its recipe")
         mlir = emit_mlir(recipe).encode("utf-8")
-        return _admit(recipe, mlir, plan, payload["manifest"])
+        # v0-v2 artifacts written before contract attributes hash the old
+        # function header. Reproduce that exact spelling only on load. Both
+        # spellings still pass through the same manifest and wire checks.
+        manifest = payload["manifest"]
+        if not recipe.windowed and isinstance(manifest, dict) and manifest.get("input_sha256") != hashlib.sha256(mlir).hexdigest():
+            mlir = emit_mlir(recipe, include_contract=False).encode("utf-8")
+        return _admit(recipe, mlir, plan, manifest)
 
     def save(self, path):
         Path(path).write_bytes(self.to_bytes())
@@ -704,6 +729,9 @@ def _validate_typed_sections(recipe, manifest, symbols, decoded):
 
 
 def _admit(recipe, mlir, plan, manifest):
+    if recipe.windowed:
+        from .window_artifact import admit_transfer
+        return admit_transfer(recipe, mlir, plan, manifest)
     if recipe.indexed:
         from .indexed_artifact import admit
         return admit(recipe, mlir, plan, manifest)
@@ -715,7 +743,11 @@ def _admit(recipe, mlir, plan, manifest):
     )
     if typed:
         expected_fields += ("stages", "fills", "parameters")
+    if recipe.size_inputs:
+        expected_fields += ("size_inputs",)
     _exact_keys(manifest, expected_fields, "success")
+    if recipe.size_inputs and manifest["size_inputs"] != list(recipe.size_inputs):
+        raise RuntimeError("compiler manifest shape inputs do not match the recipe")
     compiler = _validate_base(manifest, schema)
     if manifest["status"] != "ok" or _integer(manifest["plan_count"], "plan_count") != 1:
         raise RuntimeError("compiler manifest does not describe exactly one successful plan")
@@ -747,6 +779,10 @@ def _admit(recipe, mlir, plan, manifest):
         raise RuntimeError("compiler manifest input digest mismatch")
     sources = symbol_sources(recipe.source.shape)
     source_by_name = {source.name: source for source in sources}
+    for axis, name in enumerate(recipe.size_inputs):
+        source_by_name[name] = SymbolSource(name, axis, operand="size")
+    if set(source_by_name) != set(symbols):
+        raise RuntimeError("compiler manifest does not bind every input dimension")
     return CompiledRecipe(
         recipe,
         plan,
@@ -816,8 +852,12 @@ def _encode_param(param):
 def _encode_recipe(recipe):
     operations = []
     for operation in recipe.operations:
-        if isinstance(operation, IndexSelect):
-            operations.append({'kind': 'index_select', 'axis': operation.axis,
+        if isinstance(operation, Window):
+            operations.append(dict(kind="window", axis=operation.axis, start=operation.start,
+                                   count=operation.count, step=operation.step))
+        elif isinstance(operation, (IndexSelect, Gather)):
+            kind = 'gather' if isinstance(operation, Gather) else 'index_select'
+            operations.append({'kind': kind, 'axis': operation.axis,
                                'indices': _encode_descriptor(operation.indices)})
         elif isinstance(operation, Transpose):
             operations.append({"kind": "transpose", "perm": list(operation.perm)})
@@ -852,6 +892,7 @@ def _encode_recipe(recipe):
         "destination": _encode_descriptor(recipe.destination),
         "direction": recipe.direction,
         "operations": operations,
+        **({"size_inputs": list(recipe.size_inputs)} if recipe.size_inputs else {}),
         "source": _encode_descriptor(recipe.source),
     }
 
@@ -892,7 +933,13 @@ def _decode_param(value, where):
 def _decode_recipe(value):
     from .recipe import Fill
 
-    _exact_keys(value, ("source", "operations", "destination", "direction"), "recipe")
+    if type(value) is not dict:
+        raise RuntimeError("compiled recipe must be an object")
+    sizes = value.get("size_inputs", [])
+    if type(sizes) is not list or any(type(name) is not str for name in sizes):
+        raise RuntimeError("compiled recipe has invalid size inputs")
+    fields = ("source", "operations", "destination", "direction")
+    _exact_keys(value, (*fields, "size_inputs") if sizes else fields, "recipe")
     if type(value["operations"]) is not list:
         raise RuntimeError("compiled recipe operations must be an array")
     direction = _string(value["direction"], "recipe.direction")
@@ -904,10 +951,14 @@ def _decode_recipe(value):
             raise RuntimeError("compiled recipe has invalid operation")
         kind = item["kind"]
         try:
-            if kind == 'index_select':
-                _exact_keys(item, ('kind', 'axis', 'indices'), 'index_select')
-                operations.append(IndexSelect(_parse_descriptor(item['indices'], 'indices', index=True),
-                                              _integer(item['axis'], 'index_select axis')))
+            if kind == "window":
+                _exact_keys(item, ("kind", "axis", "start", "count", "step"), "window")
+                operations.append(Window(item["axis"], item["start"], item["count"], item["step"]))
+            elif kind in ('index_select', 'gather'):
+                _exact_keys(item, ('kind', 'axis', 'indices'), kind)
+                selection = Gather if kind == 'gather' else IndexSelect
+                operations.append(selection(_parse_descriptor(item['indices'], 'indices', index=True),
+                                            _integer(item['axis'], kind + ' axis')))
             elif kind == "transpose":
                 _exact_keys(item, ("kind", "perm"), "transpose")
                 if type(item["perm"]) is not list:
@@ -957,5 +1008,5 @@ def _decode_recipe(value):
         _decode_descriptor(value["source"], "recipe.source"),
         tuple(operations),
         _decode_descriptor(value["destination"], "recipe.destination"),
-        direction,
+        direction, tuple(sizes),
     )

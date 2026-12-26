@@ -267,6 +267,9 @@ _KNOWN_VIEW_TARGETS = frozenset({
 
 def graph_may_alias_inputs(node):
     """Conservative alias edges using pinned exceptions plus schema contracts."""
+    import operator
+    if node.target is operator.getitem and fx_kind(node) == 'slice':
+        return True
     if graph_target(node.target) in _KNOWN_VIEW_TARGETS:
         return True
     schema = getattr(node.target, "_schema", None)
@@ -308,6 +311,7 @@ class SymbolicContext:
     def __init__(self):
         self._symbols = {}
         self.sources = ()
+        self.size_nodes = {}
 
     @classmethod
     def from_tensor(cls, tensor):
@@ -342,6 +346,39 @@ class SymbolicContext:
                 sources.append(SymbolSource(f's{index}', axis, (), operand))
         context.sources = tuple(sources)
         return context
+
+    def add_pad_sizes(self, node):
+        """Bind external dimensions only at a scalar FX input or a size read."""
+        import torch
+        import sympy
+        from .symbolic import Symbol, SymbolSource
+
+        seen = set()
+
+        def visit(arg):
+            if arg in seen:
+                return
+            seen.add(arg)
+            value = graph_value(arg)
+            if not isinstance(value, torch.SymInt):
+                return
+            if arg.op != "placeholder" and arg.target is not torch.ops.aten.sym_size.int:
+                if fx_kind(arg) == "scalar":
+                    for child in arg.all_input_nodes:
+                        visit(child)
+                return
+            env, expr = value.node.shape_env, value.node.expr
+            if (env is None or not isinstance(expr, sympy.Symbol)
+                    or expr not in env.backed_var_to_val or (env, expr) in self._symbols):
+                return
+            number = len(self.sources)
+            name = f"s{number}"
+            self._symbols[env, expr] = number
+            self.sources += (SymbolSource(name, len(self.size_nodes), operand="size"),)
+            self.size_nodes[arg.name] = Symbol(name)
+
+        for arg in node.all_input_nodes:
+            visit(arg)
 
     def expression(self, value, *, positive=()):
         import sympy
@@ -535,22 +572,126 @@ def quantized_overload(node):
     return scalar_overload
 
 
+def _narrow_slice(source, dim, start, length):
+    """Prove narrow's range before converting to the clipping slice overload."""
+    import torch
+    if any(type(v) is not int for v in (dim, start, length)):
+        raise ValueError("narrow_argument")
+    tensor = graph_value(source)
+    if not is_tensor(tensor):
+        raise ValueError("metadata_unavailable")
+    rank = tensor.dim()
+    if not -rank <= dim < rank:
+        raise ValueError("unsupported_view_dimension")
+    axis = dim % rank
+    size = tensor.shape[axis]
+    if type(size) is not int:
+        raise ValueError("symbolic_window")
+    if start < 0:
+        start += size
+    if start < 0 or length < 0 or start + length > size:
+        raise ValueError("narrow_bounds")
+    return torch.ops.aten.slice.Tensor, (source, axis, start, start + length, 1), {}
+
+
+def slice_terms(index, rank):
+    """Apply the one optional scalar index last so other axes keep their numbers."""
+    keys = index if type(index) is tuple else (index,)
+    ellipses = sum(k is Ellipsis for k in keys)
+    if ellipses > 1 or len(keys) - ellipses > rank or not keys:
+        raise ValueError("unsupported_indexing")
+    axis, terms, selected = 0, [], None
+    for key in keys:
+        if key is Ellipsis:
+            axis += rank - len(keys) + 1
+            continue
+        if type(key) is int:
+            if selected is not None:
+                raise ValueError("unsupported_indexing")
+            selected = (axis, key)
+            axis += 1
+            continue
+        if type(key) is not slice or any(v is not None and type(v) is not int
+                                         for v in (key.start, key.stop, key.step)):
+            raise ValueError("unsupported_indexing")
+        if key.step is not None and key.step <= 0:
+            raise ValueError("unsupported_slice_step")
+        terms.append((axis, key))
+        axis += 1
+    if selected is not None:
+        terms = [(i, key) for i, key in terms if key != slice(None)]
+        terms.append(selected)
+    if not terms:
+        raise ValueError("unsupported_indexing")
+    return tuple(terms)
+
+
+def _check_selection(tensor, key):
+    if not is_tensor(tensor):
+        raise ValueError("metadata_unavailable")
+    for axis, index in slice_terms(key, tensor.dim()):
+        if type(index) is int:
+            size = tensor.shape[axis]
+            if type(size) is not int:
+                raise ValueError("select_symbolic")
+            if not -size <= index < size:
+                raise ValueError("select_bounds")
+            if tensor.dim() == 1:
+                raise ValueError("rank_zero")
+
+
+def _select_call(source, dim, index):
+    import operator
+
+    tensor = graph_value(source)
+    if not is_tensor(tensor):
+        raise ValueError("metadata_unavailable")
+    if type(dim) is not int or type(index) is not int:
+        raise ValueError("unsupported_indexing")
+    if not -tensor.dim() <= dim < tensor.dim():
+        raise ValueError("select_bounds")
+    key = (slice(None),) * (dim % tensor.dim()) + (index,)
+    _check_selection(tensor, key)
+    return operator.getitem, (source, key), {}
+
+
 def fx_kind(node):
     """Closed normalization vocabulary, from the T1 pinned capture inventory
     plus C4's audited typed operators."""
     import operator
     import torch
     aten = torch.ops.aten
+    if (node.target is operator.getitem and len(node.args) == 2 and
+            hasattr(node.args[0], 'meta') and is_tensor(graph_value(node.args[0]))):
+        return 'slice'
     kinds = {
+        torch.repeat_interleave: 'interleave', aten.repeat_interleave.self_int: 'interleave',
+        aten.repeat_interleave.self_Tensor: 'interleave', aten.repeat_interleave.Tensor: 'interleave',
+        aten.repeat.default: 'repeat',
+        torch.broadcast_to: 'broadcast', aten.broadcast_to.default: 'broadcast',
+        aten.expand.default: 'broadcast', aten.expand_as.default: 'broadcast',
+        torch.unbind: 'unbind', aten.unbind.int: 'unbind',
+        torch.chunk: 'split', aten.chunk.default: 'split',
+        torch.split: 'split', torch.split_with_sizes: 'split',
+        aten.split.Tensor: 'split', aten.split.sizes: 'split', aten.split.default: 'split',
+        aten.split_with_sizes.default: 'split',
+        aten.slice.Tensor: 'slice',
+        torch.narrow: 'slice', aten.narrow.default: 'slice', aten.narrow.Tensor: 'slice',
         aten._to_copy.default: 'transfer', aten.to.device: 'transfer',
         aten.to.dtype: 'transfer', aten.to.other: 'transfer',
         aten.permute.default: 'permute', aten.transpose.int: 'transpose',
+        torch.select: 'slice', aten.select.int: 'slice',
         aten.t.default: 'transpose', torch.t: 'transpose',
         aten.view.default: 'reshape', aten.reshape.default: 'reshape',
         aten._unsafe_view.default: 'reshape',
         aten.squeeze.default: 'squeeze', aten.squeeze.dim: 'squeeze',
         aten.squeeze.dims: 'squeeze', aten.unsqueeze.default: 'unsqueeze',
         aten.flatten.using_ints: 'flatten',
+        torch.stack: 'stack', aten.stack.default: 'stack',
+        torch.cat: 'concat', torch.concat: 'concat', torch.concatenate: 'concat',
+        aten.cat.default: 'concat', aten.concat.default: 'concat', aten.concatenate.default: 'concat',
+        aten.cat.out: 'concat',
+        torch.gather: 'gather', aten.gather.default: 'gather', aten.gather.out: 'gather',
         aten.index_select.default: 'index_select', torch.index_select: 'index_select',
         aten.clone.default: 'materialize', aten.contiguous.default: 'materialize',
         aten.constant_pad_nd.default: 'pad', aten.sym_size.int: 'scalar',
@@ -577,14 +718,155 @@ def fx_kind(node):
         target = quantized_overload(node)
         return kinds.get(target if target is not None else node.target)
     if node.op == 'call_method':
-        return {'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
+        return {'repeat_interleave': 'interleave', 'repeat': 'repeat', 'expand': 'broadcast', 'expand_as': 'broadcast', 'broadcast_to': 'broadcast',
+                'unbind': 'unbind', 'chunk': 'split', 'split': 'split', 'split_with_sizes': 'split',
+                'to': 'transfer', 'cpu': 'transfer', 'cuda': 'transfer',
                 'half': 'transfer', 'float': 'transfer', 'bfloat16': 'transfer',
                 'permute': 'permute', 'transpose': 'transpose', 't': 'transpose', 'view': 'reshape',
-                'reshape': 'reshape', 'contiguous': 'materialize',
+                'reshape': 'reshape', 'contiguous': 'materialize', 'select': 'slice',
                 'squeeze': 'squeeze', 'unsqueeze': 'unsqueeze', 'flatten': 'flatten',
-                'index_select': 'index_select',
+                'narrow': 'slice', 'index_select': 'index_select', 'gather': 'gather',
                 'size': 'scalar'}.get(node.target)
     return None
+
+
+def _interleave_call(node, source):
+    import torch
+    from .symbolic import interleave_shape
+
+    aten = torch.ops.aten.repeat_interleave
+    if node.target in (aten.Tensor, aten.self_Tensor):
+        raise ValueError('interleave_tensor')
+    args, kwargs = list(node.args), dict(node.kwargs)
+    if not args:
+        args.append(kwargs.pop('input' if 'input' in kwargs else 'self', None))
+    if len(args) == 1:
+        if 'repeats' not in kwargs:
+            raise ValueError('interleave_tensor')
+        args.append(kwargs.pop('repeats'))
+    if len(args) == 2:
+        key = 'axis' if node.target is not aten.self_int and 'axis' in kwargs else 'dim'
+        args.append(kwargs.pop(key, None))
+    size = kwargs.pop('output_size', None)
+    if len(args) != 3 or kwargs:
+        raise ValueError('interleave_arguments')
+    root, count, axis = args
+    if is_tensor(count) or (hasattr(count, 'meta') and is_tensor(graph_value(count))):
+        raise ValueError('interleave_tensor')
+    # The operation preserves device. Dynamo can retain the output
+    # metadata even when the producer is outside our FX vocabulary.
+    device_witness = source if is_tensor(source) else graph_value(node)
+    if is_tensor(device_witness) and device_witness.device.type == 'cuda':
+        raise ValueError('interleave_cuda_source')
+    if not is_tensor(source):
+        raise ValueError('metadata_unavailable')
+    interleave_shape(source.shape, count, axis, source.element_size(), size)
+    if axis is not None:
+        axis %= source.ndim
+    return aten.self_int, (root, count, axis), {'output_size': size}
+
+
+def _broadcast_call(node, source):
+    import torch
+    from .symbolic import broadcast_shape
+
+    aten = torch.ops.aten
+    args, kwargs = node.args, dict(node.kwargs)
+    if not args:
+        args = (kwargs.pop('input' if 'input' in kwargs else 'self', None),)
+    root, *sizes = args
+    if not is_tensor(source):
+        raise ValueError('broadcast_source')
+    if node.target in ('expand_as', aten.expand_as.default):
+        if not sizes:
+            sizes = [kwargs.pop('other', None)]
+        if len(sizes) != 1 or kwargs or getattr(sizes[0], 'op', None) != 'placeholder':
+            raise ValueError('broadcast_witness')
+        other = graph_value(sizes[0])
+        if not is_tensor(other):
+            raise ValueError('broadcast_witness')
+        broadcast_shape(source.shape, other.shape, source.element_size())
+        return aten.expand_as.default, (root, sizes[0]), {}
+    if node.target is aten.expand.default and kwargs.pop('implicit', False) is not False:
+        raise ValueError('broadcast_arguments')
+    if not sizes:
+        sizes = [kwargs.pop('size', None)]
+    if len(sizes) == 1 and isinstance(sizes[0], (list, tuple)):
+        sizes = sizes[0]
+    elif node.target != 'expand':
+        raise ValueError('broadcast_arguments')
+    if kwargs:
+        raise ValueError('broadcast_arguments')
+    shape = broadcast_shape(source.shape, sizes, source.element_size())
+    return aten.expand.default, (root, list(shape)), {}
+
+
+def _split_call(node, source):
+    import torch
+    aten = torch.ops.aten
+    chunk = node.target in ('chunk', torch.chunk, aten.chunk.default)
+    kwargs = dict(node.kwargs)
+    if chunk and node.target is not aten.chunk.default and 'axis' in kwargs and 'dim' not in kwargs:
+        kwargs['dim'] = kwargs.pop('axis')
+    args = list(node.args)
+    if not args:
+        args.append(kwargs.pop('input' if 'input' in kwargs else 'self', None))
+    if len(args) == 1:
+        if chunk:
+            key = 'chunks'
+        elif node.target is torch.split:
+            key = 'split_size_or_sections'
+        elif node.target in ('split', aten.split.Tensor, aten.split.sizes):
+            key = 'split_size'
+        else:
+            key = 'split_sizes'
+        if key in kwargs:
+            args.append(kwargs.pop(key))
+    if len(args) == 2:
+        args.append(kwargs.pop('dim', 0))
+    if len(args) != 3 or kwargs or not is_tensor(source):
+        raise ValueError('split_arguments')
+    root, sizes, axis = args
+    if type(axis) is not int or any(type(d) is not int for d in source.shape):
+        raise ValueError('symbolic_chunk' if chunk else 'symbolic_split')
+    if not -source.ndim <= axis < source.ndim:
+        raise ValueError('split_axis')
+    axis %= source.ndim
+    extent = source.shape[axis]
+    if chunk:
+        if type(sizes) is not int:
+            raise ValueError('symbolic_chunk')
+        # Preserve Torch's error when its signed ceil-division numerator
+        # would overflow, even though Python integers can represent it.
+        if sizes <= 0 or sizes > sys.maxsize - max(extent - 1, 0):
+            raise ValueError('chunk_count')
+        if not extent:
+            # Torch returns the requested number of empty views.
+            raise ValueError('chunk_empty')
+        # Chunk chooses a uniform split width. The actual tuple can be
+        # shorter than requested, even when extent >= chunks.
+        sizes = 1 + (extent - 1) // sizes
+    if type(sizes) is int:
+        if not chunk and (node.target not in ('split', torch.split, aten.split.Tensor) or sizes <= 0):
+            raise ValueError('split_sizes')
+        full, tail = divmod(extent, sizes)
+        # Bound the number of fake views before expanding a uniform split.
+        arity = full + bool(tail)
+        if arity > 65536:
+            raise ValueError('split_count')
+        if chunk:
+            captured = graph_value(node)
+            if captured is not None and (not isinstance(captured, (list, tuple))
+                                         or len(captured) != arity):
+                raise ValueError('chunk_arity')
+        sizes = [sizes] * full + ([tail] if tail else [])
+    elif node.target is aten.split.Tensor and isinstance(sizes, (list, tuple)):
+        raise ValueError('split_arguments')
+    if not isinstance(sizes, (list, tuple)) or any(type(d) is not int for d in sizes):
+        raise ValueError('symbolic_split')
+    if not extent or any(d < 0 for d in sizes) or sum(sizes) != extent:
+        raise ValueError('split_sizes')
+    return aten.split_with_sizes.default, (root, list(sizes), axis), {}
 
 
 def fx_canonical_call(node, source_value):
@@ -596,8 +878,77 @@ def fx_canonical_call(node, source_value):
     import torch
     aten = torch.ops.aten
     kind = fx_kind(node)
+    if kind == 'interleave':
+        return _interleave_call(node, source_value)
+    if kind == 'repeat':
+        from .symbolic import repeat_shape
+
+        args, kwargs = node.args, dict(node.kwargs)
+        if not args:
+            args = (kwargs.pop('self', None),)
+        root, *factors = args
+        if not is_tensor(source_value):
+            raise ValueError('repeat_source')
+        if not factors:
+            factors = [kwargs.pop('repeats', None)]
+        if len(factors) == 1 and isinstance(factors[0], (list, tuple)):
+            factors = factors[0]
+        elif node.target != 'repeat':
+            raise ValueError('repeat_arguments')
+        if kwargs:
+            raise ValueError('repeat_arguments')
+        repeat_shape(source_value.shape, factors, source_value.element_size())
+        return aten.repeat.default, (root, list(factors)), {}
+    if kind == 'broadcast':
+        return _broadcast_call(node, source_value)
+    if kind == 'unbind':
+        args, kwargs = node.args, dict(node.kwargs)
+        if not args:
+            args = (kwargs.pop('input' if 'input' in kwargs else 'self', None),)
+        if len(args) == 1:
+            key = 'axis' if node.target is not aten.unbind.int and 'axis' in kwargs else 'dim'
+            args = (*args, kwargs.pop(key, 0))
+        if len(args) != 2 or kwargs or not is_tensor(source_value):
+            raise ValueError('unbind_arguments')
+        root, dim = args
+        if type(dim) is not int or any(type(d) is not int for d in source_value.shape):
+            raise ValueError('symbolic_unbind')
+        if source_value.ndim < 2 or not -source_value.ndim <= dim < source_value.ndim:
+            raise ValueError('unbind_axis')
+        if not all(source_value.shape):
+            raise ValueError('empty_tensor')
+        if source_value.size(dim) > 65536:
+            raise ValueError('unbind_count')
+        captured = graph_value(node)
+        if captured is not None and (not isinstance(captured, (tuple, list))
+                                     or len(captured) != source_value.size(dim)):
+            raise ValueError('unbind_count')
+        return aten.unbind.int, (root, dim % source_value.ndim), {}
+    if kind == 'split':
+        return _split_call(node, source_value)
+    if kind == 'slice' and node.target in ('select', torch.select, aten.select.int):
+        args, kwargs = node.args, dict(node.kwargs)
+        if not args:
+            key = 'self' if 'self' in kwargs else 'input'
+            if key not in kwargs:
+                raise ValueError('metadata_unavailable')
+            args = (kwargs.pop(key),)
+        return _select_call(*args, **kwargs)
     if kind is None:
         raise ValueError('unrecognized_fx_target')
+    if node.target is aten.narrow.Tensor:
+        raise ValueError('narrow_argument')
+    if kind == 'slice' and node.target in ('narrow', torch.narrow, aten.narrow.default):
+        args, kwargs = node.args, dict(node.kwargs)
+        if not args:
+            key = 'self' if 'self' in kwargs else 'input'
+            if key not in kwargs:
+                raise ValueError('metadata_unavailable')
+            args = (kwargs.pop(key),)
+        return _narrow_slice(*args, **kwargs)
+    if kind == 'slice' and node.target is not aten.slice.Tensor:
+        _check_selection(source_value, node.args[1])
+        return node.target, node.args, dict(node.kwargs)
     if node.target in (aten.t.default, torch.t) or (node.op == 'call_method' and node.target == 't'):
         # Tensor.t() is transpose(0, 1) for rank 2 (and rank 0/1 identity,
         # which the rank check in the recipe rejects conservatively).
@@ -608,6 +959,49 @@ def fx_canonical_call(node, source_value):
     overload = quantized_overload(node)
     if overload is not None:
         return overload, node.args, dict(node.kwargs)
+    if kind == 'concat':
+        kwargs = dict(node.kwargs)
+        if 'out' in kwargs or node.target is aten.cat.out:
+            raise ValueError('concat_out')
+        if 'axis' in kwargs and node.target in (torch.cat, torch.concat, torch.concatenate):
+            if 'dim' in kwargs:
+                raise ValueError('concat_axis')
+            kwargs['dim'] = kwargs.pop('axis')
+        return aten.cat.default, node.args, kwargs
+    if kind == 'stack':
+        if 'out' in node.kwargs:
+            raise ValueError('unrecognized_fx_target')
+        return aten.stack.default, node.args, dict(node.kwargs)
+    if kind == 'gather':
+        args, kwargs = list(node.args), dict(node.kwargs)
+        if 'out' in kwargs or node.target is aten.gather.out:
+            raise ValueError('gather_out')
+        if kwargs.pop('sparse_grad', False) is not False:
+            raise ValueError('gather_sparse_grad')
+        if not args:
+            args.append(kwargs.pop('input' if 'input' in kwargs else 'self', None))
+        if len(args) == 1:
+            key = 'axis' if node.target is not aten.gather.default and 'axis' in kwargs else 'dim'
+            args.append(kwargs.pop(key, None))
+        if len(args) == 2:
+            args.append(kwargs.pop('index', None))
+        if len(args) != 3 or kwargs or not is_tensor(source_value):
+            raise ValueError('gather_arguments')
+        root, dim, index = args
+        ids = graph_value(index) if hasattr(index, 'meta') else None
+        if not is_tensor(ids) or ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError('gather_index')
+        if source_value.ndim != 2 or ids.ndim != 2:
+            raise ValueError('gather_rank')
+        if type(dim) is not int or not -2 <= dim < 2:
+            raise ValueError('gather_axis')
+        axis = dim % 2
+        if any(type(n) is int and not n for n in (*source_value.shape, *ids.shape)):
+            raise ValueError('empty_tensor')
+        available, requested = source_value.size(1-axis), ids.size(1-axis)
+        if type(available) is int and type(requested) is int and requested > available:
+            raise ValueError('gather_shape')
+        return aten.gather.default, (root, axis, index), {}
     if kind == 'index_select':
         args, kwargs = node.args, dict(node.kwargs)
         if 'out' in kwargs:
@@ -729,6 +1123,9 @@ def fx_validate_scalar(target, args):
         if len(args) != 2 or args[1] != 'shape' or not is_fake_tensor(args[0]):
             raise ValueError('unrecognized_fx_target')
     if target is operator.getitem:
+        if is_fake_tensor(args[0]):
+            slice_terms(args[1], args[0].dim())
+            return
         if type(args[0]) not in (tuple, list, torch.Size) or type(args[1]) is not int:
             raise ValueError('unrecognized_fx_target')
     if target in (operator.add, operator.sub, operator.mul, operator.floordiv, operator.mod):
