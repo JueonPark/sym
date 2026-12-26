@@ -32,6 +32,26 @@ class TensorSpec:
 
 
 @dataclass(frozen=True)
+class MaskedFillRecipe:
+    """Static host predicate. Only the scalar is constant across executions."""
+    source: TensorSpec
+    mask_shape: tuple[int, ...]
+    fill_bits: int
+    kind = 'masked_fill'
+    direction = 'h2d'
+
+    @property
+    def mask_strides(self):
+        strides = [0] * len(self.source.shape)
+        stride = 1
+        for i, size in enumerate(reversed(self.mask_shape), 1):
+            if size != 1:
+                strides[-i] = stride
+            stride *= size
+        return tuple(strides)
+
+
+@dataclass(frozen=True)
 class ShapeGuard:
     predicate: str
     lhs: Expr | int

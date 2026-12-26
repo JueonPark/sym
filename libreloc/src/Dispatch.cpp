@@ -193,6 +193,10 @@ std::optional<TransferError> checkView(const Program &program,
       return fail("plan_mismatch", "pooled producers upload from the host");
     return std::nullopt;
   }
+  if (!program.mask.empty() && (direction != TransferDirection::HostToDevice ||
+                                view.extents != program.plan.resultExtents))
+    return fail("plan_mismatch",
+                "masked fill requires the declared dense H2D shape");
   if (isSource && program.indexedSourceRows) {
     if (direction != TransferDirection::HostToDevice ||
         view.extents != program.indexedSourceExtents)
@@ -1245,7 +1249,9 @@ DispatchRequest makeRequest(const Program &program, const BufferView &source,
   report.destinationBytes = program.plan.destinationBytes;
   report.parameterBytes = program.plan.parameterBytes;
   report.deviceTempBytes = choice.row.deviceTempBytes;
-  report.artifactVersion = program.indexedSourceRows ? 2 : 1;
+  report.artifactVersion = !program.mask.empty()       ? 4
+                           : program.indexedSourceRows ? 2
+                                                       : 1;
   const Implementation &row = choice.row;
   const uint32_t stages = static_cast<uint32_t>(program.stages.size());
   if (row.id == kCpuReference)
@@ -1412,6 +1418,12 @@ Capability queryCapability(const Program &program, TransferDirection direction,
 
   // Indirection must run on the host before upload. Existing GPU rows assume
   // that the logical source is one dense allocation, so none qualify here.
+  if (!program.mask.empty()) {
+    if (!h2d)
+      out.eligible.clear();
+    out.excluded.push_back({kCudaRelocateF32, "host_masked_fill"});
+    return out;
+  }
   if (program.indexedSourceRows || !program.pooledTables.empty()) {
     if (!h2d)
       out.eligible.clear();

@@ -29,6 +29,7 @@ COUNTERS = (
     "runtime_executions",
     "typed_executions",
     "typed_payload_bytes",
+    "masked_fill_mask_bytes",
     "split_transfers",
     "split_payload_bytes",
     "split_copy_calls",

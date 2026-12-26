@@ -678,7 +678,7 @@ static LogicalResult foldWindow(PlanBuilder &plan, WindowOp op) {
 
 bool mlir::reloc::isFoldableChainOp(Operation *op) {
   return isa<TransposeOp, ReshapeOp, PadOp, WindowOp, IndexSelectOp, GatherOp,
-             TakeAlongDimOp, EmbeddingOp>(op) ||
+             TakeAlongDimOp, EmbeddingOp, MaskedFillOp>(op) ||
          isTypedValueTransformOp(op);
 }
 

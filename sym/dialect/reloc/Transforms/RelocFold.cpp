@@ -93,8 +93,9 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
     bool typed = llvm::any_of(chain, [](Operation *op) {
       return isTypedValueTransformOp(op) ||
-             isa<WindowOp, BroadcastOp, RepeatOp, RepeatInterleaveOp, UnbindOp,
-                 SplitOp, StackOp, ConcatOp, CopyRegionsOp>(op);
+             isa<WindowOp, MaskedFillOp, BroadcastOp, RepeatOp,
+                 RepeatInterleaveOp, UnbindOp, SplitOp, StackOp, ConcatOp,
+                 CopyRegionsOp>(op);
     });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
@@ -361,6 +362,24 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
           for (Operation *downstream : result.getUsers())
             if (isFoldableChainOp(downstream))
               return markFallback(chain, "structural");
+
+    if (llvm::any_of(chain,
+                     [](Operation *op) { return isa<MaskedFillOp>(op); })) {
+      if (chain.size() != 1)
+        return markFallback(chain, "masked_fill_chain");
+      auto fill = cast<MaskedFillOp>(tail);
+      SmallVector<int64_t> reads;
+      if (failed(fill.computeReads(reads)))
+        return failure();
+      OpBuilder builder(tail);
+      auto plan = MaskedFillPlanOp::create(
+          builder, fill.getLoc(), fill.getResult().getType(), fill.getInput(),
+          fill.getMask(), builder.getDenseI64ArrayAttr(reads),
+          fill.getBitsAttr());
+      fill.getResult().replaceAllUsesWith(plan.getResult());
+      fill.erase();
+      return success();
+    }
 
     if (llvm::any_of(chain, [](Operation *op) {
           return isa<IndexSelectOp, GatherOp, TakeAlongDimOp, EmbeddingOp>(op);

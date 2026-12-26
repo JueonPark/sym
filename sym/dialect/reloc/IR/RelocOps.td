@@ -44,6 +44,30 @@ def Reloc_TransposeOp : Reloc_Op<"transpose", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_MaskedFillOp : Reloc_Op<"masked_fill", [Pure]> {
+  let summary = "Select a scalar bit pattern at true positions of a boolean mask";
+  let arguments = (ins Reloc_SymTensor:$input, Reloc_SymTensor:$mask, I64Attr:$bits);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `,` $mask `bits` $bits attr-dict `:` qualified(type($input)) `,` qualified(type($mask)) `->` qualified(type($result))
+  }];
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult computeReads(::llvm::SmallVectorImpl<int64_t> &reads);
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_MaskedFillPlanOp : Reloc_Op<"masked_fill_plan", [Pure]> {
+  let summary = "Dense H2D staging with a host predicate and verified mask strides";
+  let arguments = (ins Reloc_SymTensor:$input, Reloc_SymTensor:$mask,
+                       DenseI64ArrayAttr:$reads, I64Attr:$bits);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `,` $mask `host_mask` $reads `bits` $bits attr-dict `:` qualified(type($input)) `,` qualified(type($mask)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
 def Reloc_BroadcastOp : Reloc_Op<"broadcast", [Pure]> {
   let summary = "Materialize a trailing-axis broadcast across a transfer";
   let arguments = (ins Reloc_SymTensor:$input);

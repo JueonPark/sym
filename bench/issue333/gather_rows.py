@@ -55,7 +55,7 @@ def diagnostics(artifact, x, ids, reference=case):
                    for key, series in zip(("snapshot_bind_prepare", "gather_cast_upload"), zip(*samples))})
 
 
-def compare(fn, args, profile, *, cpu_allocations=False):
+def compare(fn, args, profile, *, cpu_allocations=False, operand_bytes="index_bytes"):
     expected = fn(*args)
     for arm in ("eager", "inductor", "sym"):
         torch._dynamo.reset()
@@ -97,7 +97,7 @@ def compare(fn, args, profile, *, cpu_allocations=False):
                     (e.name, e.self_cpu_memory_usage) for e in trace.events()
                     if e.self_cpu_memory_usage > 0]
             print(json.dumps(dict(case=fn.__name__, **allocations, arm=arm, cold_ms=cold, **measurements,
-                                  index_bytes=args[1].nbytes, output_bytes=expected.nbytes,
+                                  **{operand_bytes: args[1].nbytes}, output_bytes=expected.nbytes,
                                   cuda_events=events, graphs=graphs, stats=stats)), flush=True)
         finally:
             backend.close()

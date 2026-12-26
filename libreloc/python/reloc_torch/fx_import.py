@@ -20,7 +20,7 @@ import struct
 
 from . import compat
 from .recipe import (BindingParam, Cast, Dequantize, Fill, INDEXED_BY_KIND, InlineParam, IndexSelect, Pad, Recipe, Reshape,
-                     BroadcastRecipe, InterleaveRecipe, RepeatRecipe, RepeatedReadRecipe,
+                     BroadcastRecipe, InterleaveRecipe, MaskedFillRecipe, RepeatRecipe, RepeatedReadRecipe,
                      ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe,
                      TensorSpec, Transpose, Window)
 from .symbolic import (Const, SymbolSource, UnsupportedSymbolicExpr, dense_strides,
@@ -38,7 +38,7 @@ class Candidate:
     source: str
     tail: str
     members: tuple[str, ...]
-    recipe: Recipe | RepeatedReadRecipe | PlacementRecipe | SplitRecipe | UnbindRecipe
+    recipe: Recipe | MaskedFillRecipe | RepeatedReadRecipe | PlacementRecipe | SplitRecipe | UnbindRecipe
     symbol_sources: tuple[SymbolSource, ...]
     # External scalar placeholders required by the exact original callable.
     # Each (FX node name, Expr) is evaluable from symbol_sources.
@@ -136,6 +136,7 @@ def normalize_graph(gm, example_inputs=None):
                 node.meta['reloc_reason'] = reason if reason in {
                     'gather_arguments', 'gather_axis', 'gather_index', 'gather_rank', 'gather_shape',
                     'gather_out', 'gather_sparse_grad',
+                    'masked_fill_inplace', 'masked_fill_arguments', 'masked_fill_source', 'masked_fill_mask', 'masked_fill_shape',
                     'embedding_arguments', 'embedding_max_norm', 'embedding_padding', 'embedding_training',
                     'embedding_source', 'embedding_index', 'embedding_pooling', 'embedding_out',
                     'take_along_dim_arguments', 'take_along_dim_out', 'take_along_dim_flatten',
@@ -215,8 +216,8 @@ def _safety(nodes, root, members, *, multiple_results=False):
     involved = {root, *members}
     aliases = set(involved)
     for member in members:
-        if compat.fx_kind(member) in ('gather', 'take_along_dim', 'embedding'):
-            # Index writes can change which coordinates the copy observes.
+        if compat.fx_kind(member) in ('gather', 'take_along_dim', 'embedding', 'masked_fill'):
+            # Index and mask writes can change which coordinates the copy observes.
             aliases.update(member.all_input_nodes)
     edges = []
     for node in nodes:
@@ -876,6 +877,37 @@ def _copy_regions(gm, normalized, candidates, exclusions):
         candidates.append(candidate)
 
 
+def _masked_fill_candidate(gm, nodes, originals, view, transfer):
+    import math
+    import struct
+    import torch
+
+    _require('reloc_reason' not in view.meta, view.meta.get('reloc_reason'))
+    root, mask, value = view.args
+    _require(root.op == mask.op == 'placeholder', 'masked_fill_inputs')
+    source, predicate = compat.graph_value(root), compat.graph_value(mask)
+    _require(not source.requires_grad or not torch.is_grad_enabled(), 'requires_grad')
+    _require(predicate.is_contiguous() and predicate.storage_offset() == 0, 'masked_fill_mask')
+    context = compat.SymbolicContext.from_tensor(source)
+    src = context.tensor_spec(source, require_dense=False)
+    _require(src.offset == Const(0) and src.strides == dense_strides(src.shape), 'source_layout')
+    _require(len(transfer.all_input_nodes) == 1, 'masked_fill_transfer')
+    copy, _, _, _ = _recipe(view, [transfer])
+    _require(copy.direction == 'h2d' and not copy.operations and copy.source == src, 'masked_fill_transfer')
+    _safety(nodes, root, [view, transfer])
+    # ATen converts Half via float and rejects finite overflow before rounding.
+    _require(type(value) is not int or -(1 << 63) <= value < (1 << 63), 'masked_fill_scalar')
+    _require(not math.isfinite(value) or abs(value) <= torch.finfo(source.dtype).max, 'masked_fill_scalar')
+    packed = struct.pack('<f', value)
+    if source.dtype == torch.float16:
+        packed = struct.pack('<e', struct.unpack('<f', packed)[0])
+    recipe = MaskedFillRecipe(src, tuple(predicate.shape), int.from_bytes(packed, 'little'))
+    original, _ = _extract(gm, originals[root.name], [originals[view.name], originals[transfer.name]],
+                           context, [originals[mask.name]])
+    return Candidate(root.name, transfer.name, (view.name, transfer.name), recipe, (), (), original,
+                     device=compat.graph_value(transfer).device, parameters=(mask.name,))
+
+
 def _repeated_read_candidate(gm, nodes, originals, view, transfer):
     import torch
     from .symbolic import interleave_shape, repeat_shape
@@ -1075,10 +1107,11 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
         if not _transfer(transfer) or transfer in seen:
             continue
         view = _tensor_input(transfer)
-        if view is not None and compat.fx_kind(view) in ('broadcast', 'repeat', 'interleave'):
+        if view is not None and compat.fx_kind(view) in ('masked_fill', 'broadcast', 'repeat', 'interleave'):
             seen.add(transfer)
             try:
-                independent.append(_repeated_read_candidate(gm, nodes, originals, view, transfer))
+                build = _masked_fill_candidate if compat.fx_kind(view) == 'masked_fill' else _repeated_read_candidate
+                independent.append(build(gm, nodes, originals, view, transfer))
             except (_Reject, UnsupportedSymbolicExpr) as error:
                 exclusions.append(Exclusion(transfer.name, error.reason))
             continue

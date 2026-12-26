@@ -20,8 +20,13 @@ typed weight preparation remain gated. Evidence, counts and the support matrix
 live in [Torch support](torch-support.md); this guide records how to reproduce them.
 CPU dimension-0 `index_select`, matrix `gather`, explicit-axis matrix
 `take_along_dim` and read-only `embedding` can also fuse with a blocking
-H2D transfer and an optional FP32/FP16 cast. See the examples in
-[Torch support](torch-support.md).
+H2D transfer and an optional FP32/FP16 cast. A CPU scalar `masked_fill`
+can fold into same-dtype staging with a live host predicate. See
+[Torch support](torch-support.md#host-scalar-masked-fill). Run
+`python -m bench.issue333.masked_fill --profile` for the transfer, consumer
+and GPU-resident controls. Add `--detr` with Transformers installed to run
+the DETR segmentation attention module with seeded synthetic inputs and
+randomly initialized weights.
 
 The end-to-end handoff (build from a fresh checkout, every named example,
 CPU and CUDA evidence) is [runtime-integration.md](runtime-integration.md).

@@ -204,6 +204,29 @@ bound = pyreloc.bind(plan, compiled.bind_values(source_tensor))
 This surface prepares and binds a host relocation plan only; the sections
 below describe execution.
 
+## Host scalar masked fill
+
+```python
+def scores(x, mask):
+    return x.masked_fill(mask, -float("inf")).cuda()
+```
+
+Capture with `dynamic=False`. The source and mask must be dense, zero-offset
+CPU inputs of positive static shape. Use FP16 or FP32 for the source and
+`torch.bool` for the mask. A mask of shape `[3, 1]` on `[2, 3, 5]` reads with
+strides `[0, 1, 0]`. Each invocation snapshots three predicate bytes and fills
+the selected rows directly in host staging. Only the result crosses to CUDA.
+The mask can change between calls. The fill scalar is constant and converted
+to the source type during import. Signed zero, infinities and NaNs are supported.
+
+This fold covers the out-of-place scalar form followed by a blocking H2D
+without conversion. Source expansion, tensor values, escaping intermediates,
+mutation, in-place fills and CUDA predicates stay with PyTorch. CUDA-only
+consumers can still fuse in Inductor. Backend statistics report physical
+predicate bytes in `masked_fill_mask_bytes` separately from `typed_payload_bytes`.
+The default uses one worker for row broadcasts up to 1 MiB to avoid multiple
+small uploads. Explicit thread and pool settings take precedence.
+
 ## R2: tensor, stream and lifetime adapter ([#146](https://github.com/JueonPark/sym/issues/146))
 
 `reloc_torch.transport.prepare_transfer(compiled, source, device, *,

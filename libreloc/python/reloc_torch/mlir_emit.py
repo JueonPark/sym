@@ -1,6 +1,6 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
 from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, INDEXED_OPERATIONS, Pad, Quantize, Reshape,
-                     InterleaveRecipe, RepeatedReadRecipe, RepeatRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, Transpose, Window)
+                     InterleaveRecipe, MaskedFillRecipe, RepeatedReadRecipe, RepeatRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, Transpose, Window)
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
 
@@ -167,6 +167,12 @@ def emit_mlir(recipe, *, include_contract=True):
     Layout-only recipes keep one dtype throughout; a typed recipe's dtype
     changes exactly at its value transforms and must end at the destination's.
     """
+    if isinstance(recipe, MaskedFillRecipe):
+        src = _type(recipe.source.shape, _DTYPES[recipe.source.dtype])
+        mask = _type(tuple(map(Const, recipe.mask_shape)), 'i1')
+        return (f'func.func @torch_relocation(%x: {src}, %m: {mask}) -> {src} {{\n'
+                f'  %out = reloc.masked_fill %x, %m bits {recipe.fill_bits} : {src}, {mask} -> {src}\n'
+                f'  return %out : {src}\n}}\n')
     if isinstance(recipe, RepeatedReadRecipe):
         if isinstance(recipe, InterleaveRecipe):
             axis = '' if recipe.axis is None else f' axis {recipe.axis}'

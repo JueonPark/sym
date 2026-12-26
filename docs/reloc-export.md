@@ -13,6 +13,8 @@ sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --typed
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --indexed --typed
 # Static windows over one or more host inputs, wire v3, manifest schema 4
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --windows --typed
+# Host scalar masked fill, wire v4, manifest schema 11
+sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --masked-fill
 # Attribution mode: the raw fold output without plan canonicalization.
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --no-canonicalize
 ```
@@ -347,3 +349,15 @@ Symbols bind from the physical source or index operand according to their record
 The index values remain an input to each execution. Adding
 `--indexed` to existing one-input layout/typed programs leaves their v0/v1
 bytes and manifests unchanged.
+
+## Host masked fill
+
+`--masked-fill` accepts a function with exactly two arguments, a dense
+floating-point source and a boolean mask, returning their sole
+`reloc.masked_fill` result. The exporter runs the fold and verifies
+`reloc.masked_fill_plan` before writing [wire v4](reloc-plan-format.md#wire-format-v4).
+Manifest schema 11 carries the standard versions, status, compiler identity,
+input and plan SHA-256 digests, `plan_count` (one), `shape`, `dtype`,
+`mask_shape`, `mask_dtype` (`bool`), `mask_device` (`cpu`), `mask_strides`
+and `fill_bits`. The Torch frontend checks these against the import and
+decoded plan before caching it.

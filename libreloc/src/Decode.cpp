@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -1027,6 +1028,53 @@ validateIndexedPlan(const IndexedRelocationPlan &plan) {
       (f(a, 16) && f(b, 32) && plan.policy == NumericPolicyKind::Exact))
     return std::nullopt;
   return "indexed plan has an unsupported type/policy pair";
+}
+
+std::optional<std::string> validateMaskedFillPlan(const MaskedFillPlan &plan) {
+  size_t rank = plan.shape.size(), maskRank = plan.maskShape.size();
+  if (!maskRank || maskRank > rank || rank > 64 ||
+      plan.maskStrides.size() != rank)
+    return "invalid masked fill ranks";
+  if ((plan.bitwidth != 16 && plan.bitwidth != 32) ||
+      (plan.bitwidth == 16 && plan.fillBits > 0xffff))
+    return "invalid masked fill element or bits";
+  int64_t bytes = plan.bitwidth / 8, stride = 1;
+  for (size_t i = rank; i-- > 0;) {
+    int64_t n = plan.shape[i];
+    if (n <= 0 || bytes > std::numeric_limits<int64_t>::max() / n)
+      return "invalid masked fill byte footprint";
+    bytes *= n;
+    int64_t m = i < rank - maskRank ? 1 : plan.maskShape[i - (rank - maskRank)];
+    if ((m != n && m != 1) || plan.maskStrides[i] != (m == 1 ? 0 : stride))
+      return "invalid masked fill broadcast";
+    stride *= m;
+  }
+  return std::nullopt;
+}
+
+std::variant<MaskedFillPlan, DecodeError>
+decodeMaskedFillPlan(const uint8_t *data, size_t size) {
+  ByteReader reader(data, size);
+  std::vector<std::string> symbols;
+  MaskedFillPlan plan;
+  uint32_t rank, maskRank;
+  if (!parseHeader(reader, data, kMaskedFillWireFormatVersion, symbols) ||
+      !reader.readU32(plan.bitwidth) || !reader.readU32(plan.fillBits) ||
+      !reader.readU32(rank) || !reader.readU32(maskRank))
+    return reader.error();
+  if (!symbols.empty() || !maskRank || maskRank > rank || rank > 64 ||
+      reader.remaining() != 8 * (2 * rank + maskRank))
+    return DecodeError{reader.offset(), "invalid masked fill header or length"};
+  plan.shape.resize(rank);
+  plan.maskShape.resize(maskRank);
+  plan.maskStrides.resize(rank);
+  for (auto *values : {&plan.shape, &plan.maskShape, &plan.maskStrides})
+    for (auto &v : *values)
+      if (!reader.readI64(v))
+        return reader.error();
+  if (auto error = validateMaskedFillPlan(plan))
+    return DecodeError{reader.offset(), *error};
+  return plan;
 }
 
 IndexedDecodeResult decodeIndexedPlan(const uint8_t *data, size_t size) {

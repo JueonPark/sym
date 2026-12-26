@@ -54,6 +54,9 @@ llvm::cl::opt<bool>
     indexedPlans("indexed",
                  llvm::cl::desc("Admit dimension-0 index selection with "
                                 "optional cast (wire v2, schema 3)."));
+llvm::cl::opt<bool> maskedFillPlans(
+    "masked-fill",
+    llvm::cl::desc("Admit static host masked fill (wire v4, schema 11)."));
 llvm::cl::opt<bool> windowPlans(
     "windows",
     llvm::cl::desc(
@@ -663,6 +666,54 @@ int main(int argc, char **argv) {
     return unsupported(
         "unsupported_signature",
         "expected one block, one result, and one source with optional indices");
+  if (maskedFillPlans) {
+    auto &block = function.front();
+    auto ret = dyn_cast<func::ReturnOp>(block.getTerminator());
+    auto fill = dyn_cast<reloc::MaskedFillOp>(block.front());
+    if (!fill || !ret || !llvm::hasSingleElement(block.without_terminator()) ||
+        function.getNumArguments() != 2 ||
+        ret.getOperand(0) != fill.getResult() ||
+        fill.getInput() != function.getArgument(0) ||
+        fill.getMask() != function.getArgument(1) ||
+        function.getArgAttr(1, "reloc.shape_input") ||
+        fill->hasAttr("reloc.fallback"))
+      return unsupported("masked_fill_signature",
+                         "expected one host masked fill of the two arguments");
+    PassManager passes(&context);
+    passes.addPass(reloc::createRelocFoldPass());
+    if (failed(passes.run(*module)) || failed(verify(*module)))
+      return 1;
+    auto plan = ret.getOperand(0).getDefiningOp<reloc::MaskedFillPlanOp>();
+    if (!plan)
+      return unsupported("masked_fill_chain",
+                         "expected a complete masked fill plan");
+    auto encoded = reloc::encodeMaskedFillPlan(plan);
+    StringRef blob(reinterpret_cast<const char *>(encoded.data()),
+                   encoded.size());
+    auto shape = [](Value value) {
+      json::Array result;
+      for (auto dim : cast<sym::SymbolicTensorType>(value.getType()).getShape())
+        result.push_back(cast<sym::ConstantExprAttr>(dim).getValue());
+      return result;
+    };
+    auto meta = baseManifest("ok", 11, 4);
+    meta["plan_count"] = 1;
+    meta["shape"] = shape(plan.getInput());
+    meta["dtype"] = cast<sym::SymbolicTensorType>(plan.getInput().getType())
+                            .getElementType()
+                            .isF16()
+                        ? "float16"
+                        : "float32";
+    meta["mask_shape"] = shape(plan.getMask());
+    meta["mask_device"] = "cpu";
+    meta["mask_dtype"] = "bool";
+    meta["mask_strides"] = json::Array(plan.getReads());
+    meta["fill_bits"] = plan.getBitsAttr().getInt();
+    meta["input_sha256"] = inputHash;
+    meta["plan_sha256"] = digest(blob);
+    return outputs.publish(std::move(meta), blob) ? 0 : 1;
+  }
+
   // A shape-only operand witnesses named sizes in the binding contract.
   // It has no payload and must never be consumed as an index or data tensor.
   bool shapeInput = function.getNumArguments() == 2 &&
