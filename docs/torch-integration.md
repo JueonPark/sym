@@ -18,6 +18,9 @@ accepts the casts and dequantization forms listed in the
 [typed support matrix](typed-relocation-support.md). Quantize import and
 typed weight preparation remain gated. Evidence, counts and the support matrix
 live in [Torch support](torch-support.md); this guide records how to reproduce them.
+[Integer and boolean layouts](torch-support.md#integer-and-boolean-layout-transfers)
+support blocking transfers with a materialized permutation in either direction.
+Direct copies for these types remain in PyTorch.
 CPU dimension-0 `index_select`, matrix `gather`, explicit-axis matrix
 `take_along_dim` and read-only `embedding` can also fuse with a blocking
 H2D transfer and an optional FP32/FP16 cast. A CPU scalar `masked_fill`

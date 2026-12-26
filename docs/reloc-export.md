@@ -61,6 +61,16 @@ arguments and results. The verifier checks arity, shape and element type
 against the signature. A missing stride list denotes canonical row-major
 storage. Offsets default to zero. Both use elements as their unit.
 
+Layout-only integer payloads use `i32` and `i64`. For byte storage the
+function attribute `reloc.storage_dtype = "uint8"` or
+`reloc.storage_dtype = "bool"` requires one `i8` input and one `i8` result.
+The v0 wire plan describes physical storage. The logical type appears in
+both manifest descriptors and in the hashed MLIR. In particular, byte
+storage for a boolean payload differs from the `i1` predicate used by
+`reloc.masked_fill`. The exporter accepts only transposes and reshapes for
+these four storage types. Other transforms are rejected with
+`storage_transform_unsupported`. An identity uses the identity permutation.
+
 A second argument marked `{reloc.shape_input}` supplies sizes only. For
 example, a pad can compute `target - w` from a source dimension `w` and
 `%sizes: !sym.tensor<["target"], i64> {reloc.shape_input}`. Its contract
@@ -183,7 +193,8 @@ Successful manifests additionally contain:
   the encoder itself. Bind positional symbol values using this order.
 - `logical_source` and `logical_destination`: original function descriptors,
   each with `shape`, dense row-major `strides`, zero `offset`, and `dtype`
-  (`"float32"`, `"float16"`, or `"int8"`). They retain logical rank even if the
+  (`float32`, `float16`, `bfloat16`, `int8`, `int32`, `int64`, `uint8` or `bool`).
+  They retain logical rank even if the
   encoded plan coalesces contiguous axes.
 - `constraints: {"divisibility": [{"expr": Expr, "divisor": integer}, ...]}`:
   all compiler divisibility constraints in emission order.

@@ -196,8 +196,8 @@ StringRef dtype(Type type) {
   return {};
 }
 
-// Stage parameters may also be i32 (zero points); tensors may not.
-StringRef parameterDtype(Type type) {
+// Wider integers are valid storage payloads and auxiliary operands.
+StringRef descriptorDtype(Type type) {
   if (StringRef name = dtype(type); !name.empty())
     return name;
   if (type.isSignlessInteger(32))
@@ -229,7 +229,7 @@ json::Object descriptor(sym::SymbolicTensorType type) {
   return json::Object{{"shape", std::move(shape)},
                       {"strides", std::move(strides)},
                       {"offset", json::Array{"const", 0}},
-                      {"dtype", parameterDtype(type.getElementType())}};
+                      {"dtype", descriptorDtype(type.getElementType())}};
 }
 
 std::string digest(StringRef bytes) {
@@ -263,7 +263,7 @@ json::Value parameter(Attribute attr) {
         bits.push_back(hexBits(value));
     }
     return json::Object{{"kind", "inline"},
-                        {"dtype", parameterDtype(dense.getElementType())},
+                        {"dtype", descriptorDtype(dense.getElementType())},
                         {"shape", std::move(shape)},
                         {"bits", std::move(bits)}};
   }
@@ -273,7 +273,7 @@ json::Value parameter(Attribute attr) {
     extents.push_back(expression(extent));
   return json::Object{{"kind", "binding"},
                       {"name", binding.getName()},
-                      {"dtype", parameterDtype(binding.getElementType())},
+                      {"dtype", descriptorDtype(binding.getElementType())},
                       {"extents", std::move(extents)}};
 }
 
@@ -372,7 +372,7 @@ json::Array parameterDeclarations(reloc::TypedPlanAttr plan) {
         extents.push_back(expression(extent));
       out.push_back(
           json::Object{{"name", binding.getName()},
-                       {"dtype", parameterDtype(binding.getElementType())},
+                       {"dtype", descriptorDtype(binding.getElementType())},
                        {"extents", std::move(extents)}});
     }
   }
@@ -658,6 +658,10 @@ int main(int argc, char **argv) {
     return unsupported(
         "binding_contract",
         "wire formats require implicit dense layouts and no additional guards");
+  auto storage = function->getAttrOfType<StringAttr>("reloc.storage_dtype");
+  if (storage && windowPlans)
+    return unsupported("storage_transform_unsupported",
+                       "byte storage requires a layout-only chain");
   if (windowPlans)
     return exportWindows(*module, function, outputs, inputHash, unsupported);
   if (function.isExternal() || !llvm::hasSingleElement(function.getBody()) ||
@@ -761,7 +765,7 @@ int main(int argc, char **argv) {
     auto tensor = dyn_cast<sym::SymbolicTensorType>(type);
     if (!tensor || tensor.getShape().empty())
       return "unsupported_descriptor";
-    if (dtype(tensor.getElementType()).empty())
+    if (descriptorDtype(tensor.getElementType()).empty())
       return "unsupported_dtype";
     for (Attribute extent : tensor.getShape()) {
       if (!supportedExpr(extent))
@@ -780,12 +784,18 @@ int main(int argc, char **argv) {
   size_t chainCount = 0;
   bool typedChain = false;
   bool indexedChain = false;
+  bool storageOnly = storage || source.getElementType().isSignlessInteger(32) ||
+                     source.getElementType().isSignlessInteger(64);
   auto &block = function.front();
   for (Operation &op : block.without_terminator()) {
     if (isa<reloc::PlanResultOp, reloc::TypedPlanResultOp,
             reloc::IndexedPlanResultOp, reloc::WindowPlanResultOp>(op))
       return unsupported("prefolded_input",
                          "input must contain original reloc chain operations");
+    if (storageOnly && !isa<reloc::TransposeOp, reloc::ReshapeOp>(op))
+      return unsupported(
+          "storage_transform_unsupported",
+          "integer and boolean storage supports only transpose and reshape");
     if (isa<reloc::WindowOp>(op))
       return unsupported("window_unsupported",
                          "wire v0-v2 cannot encode a window base");
@@ -855,6 +865,10 @@ int main(int argc, char **argv) {
                        "return must consume exactly the final chain result");
   auto logicalSource = descriptor(source);
   auto logicalDestination = descriptor(destination);
+  if (storage) {
+    logicalSource["dtype"] = storage.getValue();
+    logicalDestination["dtype"] = storage.getValue();
+  }
   PassManager passes(&context);
   reloc::RelocFoldPassOptions foldOptions;
   foldOptions.canonicalize = !noCanonicalize;

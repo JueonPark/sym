@@ -19,6 +19,7 @@ import threading
 from typing import Protocol
 
 from . import compat
+from .storage import ELEMENT_BYTES, STORAGE_ONLY
 from .artifact import UnsupportedRecipe
 from .resources import AUTO, TransferResources, _transfer_configuration
 from .symbolic import GuardError, expression
@@ -189,7 +190,8 @@ def source_reason(src):
             (device.type == "cpu" and device.index is not None) or
             (device.type == "cuda" and (device.index is None or device.index < 0))):
         return "unsupported_device"
-    if src.dtype not in (torch.float32, torch.float16, torch.bfloat16, torch.int8):
+    dtype = compat.dtype_name(src.dtype)
+    if dtype not in ELEMENT_BYTES:
         return "unsupported_dtype"
     if src.layout != torch.strided:
         return "unsupported_layout"
@@ -201,6 +203,11 @@ def source_reason(src):
         return "storage_offset"
     if not src.is_contiguous():
         return "unsupported_layout"
+    if dtype in STORAGE_ONLY:
+        if src.is_neg():
+            return "unsupported_layout"
+        if src.data_ptr() % ELEMENT_BYTES[dtype]:
+            return "unaligned_storage"
     return None
 
 

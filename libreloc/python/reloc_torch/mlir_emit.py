@@ -1,12 +1,13 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
 from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, INDEXED_OPERATIONS, Pad, Quantize, Reshape,
                      InterleaveRecipe, MaskedFillRecipe, RepeatedReadRecipe, RepeatRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, Transpose, Window)
+from .storage import STORAGE_ONLY
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
 
-_DTYPES = {'float32': 'f32', 'float16': 'f16', 'bfloat16': 'bf16', 'int8': 'i8'}
-# Stage parameters may also be i32 (zero points); tensors may not.
-_PARAM_DTYPES = {**_DTYPES, 'int32': 'i32'}
+_PARAM_DTYPES = {'float32': 'f32', 'float16': 'f16', 'bfloat16': 'bf16',
+                 'int8': 'i8', 'int32': 'i32'}
+_DTYPES = {**_PARAM_DTYPES, 'int64': 'i64', 'uint8': 'i8', 'bool': 'i8'}
 _WIDTHS = {'f32': 32, 'f16': 16, 'bf16': 16, 'i8': 8, 'i32': 32}
 
 
@@ -72,15 +73,13 @@ def _quant(name, op, value):
 
 def emit_contract(contract):
     """Emit the function attribute shared by single and multi-result IR."""
-    dtypes = {**_PARAM_DTYPES, 'int64': 'i64'}
-
     def descriptor(spec):
         layout = ''
         if tuple(map(expression, spec.strides)) != dense_strides(spec.shape):
             layout += f', strides = {_shape(spec.strides, quoted=True)}'
         if expression(spec.offset) != Const(0):
             layout += f', offset = {_expr(spec.offset, quoted=True)}'
-        return f'#reloc.tensor_desc<{_shape(spec.shape, quoted=True)}, {dtypes[spec.dtype]}{layout}>'
+        return f'#reloc.tensor_desc<{_shape(spec.shape, quoted=True)}, {_DTYPES[spec.dtype]}{layout}>'
 
     inputs = ', '.join(map(descriptor, contract.inputs))
     outputs = ', '.join(map(descriptor, contract.outputs))
@@ -195,6 +194,9 @@ def emit_mlir(recipe, *, include_contract=True):
         return _emit_placement(recipe)
     if recipe.source.dtype not in _DTYPES or recipe.destination.dtype not in _DTYPES:
         raise UnsupportedSymbolicExpr('unsupported dtype')
+    if recipe.source.dtype in STORAGE_ONLY and any(
+            not isinstance(op, (Transpose, Reshape)) for op in recipe.operations):
+        raise UnsupportedSymbolicExpr('storage_transform_unsupported')
     if not recipe.typed and recipe.source.dtype != recipe.destination.dtype:
         raise UnsupportedSymbolicExpr('unsupported or changed dtype')
     for descriptor, name in ((recipe.source, 'source'), (recipe.destination, 'destination')):
@@ -221,7 +223,10 @@ def emit_mlir(recipe, *, include_contract=True):
         sizes = recipe.contract.inputs[1]
         extra = f', %sizes: {_type(sizes.shape, "i64")} {{reloc.shape_input}}'
     # The pre-contract spelling is used only to revalidate saved inputs.
-    attrs = f' attributes {{reloc.contract = {emit_contract(recipe.contract)}}}' if include_contract else ''
+    attributes = [f'reloc.contract = {emit_contract(recipe.contract)}'] if include_contract else []
+    if current_dtype in ('bool', 'uint8'):
+        attributes.append(f'reloc.storage_dtype = "{current_dtype}"')
+    attrs = ' attributes {' + ', '.join(attributes) + '}' if attributes else ''
     lines = [f'func.func @torch_relocation(%x: {source_type}{extra}) -> {result_type}{attrs} {{']
     value = '%x'
     operations = recipe.operations or (Transpose(tuple(range(len(current)))),)

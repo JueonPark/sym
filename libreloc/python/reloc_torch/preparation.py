@@ -11,6 +11,7 @@ from threading import RLock
 from time import perf_counter
 
 from .compiler import CompilerClient
+from .storage import ELEMENT_BYTES
 from .resources import TransferResources, _transfer_configuration
 
 
@@ -119,8 +120,7 @@ class PreparedTransfers:
                 raise ValueError("layout preparation does not accept typed/indexed arguments")
             request = prepare_transfer(compiled, source, device)
         descriptor = request.destination
-        sizes = {"float32": 4, "float16": 2, "bfloat16": 2, "int8": 1}
-        output_bytes = sizes[descriptor.dtype]
+        output_bytes = ELEMENT_BYTES[descriptor.dtype]
         for extent in descriptor.shape:
             output_bytes *= extent
         if output_bytes > self._max_output_bytes:

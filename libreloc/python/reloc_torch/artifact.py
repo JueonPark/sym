@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 
 from .mlir_emit import emit_mlir
+from .storage import ELEMENT_BYTES
 from .recipe import (
     TYPED_OPERATIONS,
     BindingParam,
@@ -429,7 +430,7 @@ def _parse_descriptor(value, where, *, index=False):
     if not value["shape"] or len(value["shape"]) != len(value["strides"]):
         raise RuntimeError(f"compiler manifest {where} has invalid rank")
     dtype = _string(value["dtype"], f"{where}.dtype")
-    if dtype not in (("int32", "int64") if index else ("float32", "float16", "bfloat16", "int8")):
+    if dtype not in (("int32", "int64") if index else ELEMENT_BYTES):
         raise RuntimeError(f"compiler manifest {where} has unsupported dtype")
     return TensorSpec(
         tuple(_parse_expr(item, f"{where}.shape") for item in value["shape"]),
@@ -766,6 +767,11 @@ def _admit(recipe, mlir, plan, manifest):
         raise RuntimeError("compiler manifest logical source descriptor mismatch")
     if not _same_descriptor(destination, recipe.destination):
         raise RuntimeError("compiler manifest logical destination descriptor mismatch")
+    if not typed:
+        physical = 'int8' if source.dtype in ('uint8', 'bool') else source.dtype
+        if (decoded.storage_dtypes != (physical, physical) or
+                decoded.element_size != ELEMENT_BYTES[source.dtype]):
+            raise RuntimeError("plan storage disagrees with logical source")
     constraints = _parse_constraints(manifest["constraints"])
     expected_constraints = _expected_constraints(recipe)
     if sorted(constraints, key=repr) != sorted(expected_constraints, key=repr):

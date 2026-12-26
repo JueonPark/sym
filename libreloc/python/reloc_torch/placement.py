@@ -18,6 +18,7 @@ import subprocess
 import threading
 
 from .recipe import Cast, Transpose
+from .storage import ELEMENT_BYTES
 
 FORMAT = 'sym.completed-placement/1'
 PATHS = ('native', 'torch_cpu', 'torch_gpu', 'sym_cpu', 'sym_gpu')
@@ -60,7 +61,6 @@ def gpu_implementation(recipe):
 
 
 def wire_bytes(recipe, shape, path):
-    widths = {'float32': 4, 'float16': 2, 'bfloat16': 2, 'int8': 1}
     if path == 'native':
         # The saved Torch graph is intentionally opaque to this policy. For
         # casts, qualify its wire accounting with the explicit CPU replay.
@@ -70,7 +70,7 @@ def wire_bytes(recipe, shape, path):
         dtype = recipe.source.dtype if recipe.direction == 'h2d' else recipe.destination.dtype
     else:
         dtype = recipe.destination.dtype if recipe.direction == 'h2d' else recipe.source.dtype
-    return math.prod(shape) * widths[dtype]
+    return math.prod(shape) * ELEMENT_BYTES[dtype]
 
 
 @lru_cache(maxsize=8)

@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 from functools import reduce
 
+from .storage import ELEMENT_BYTES
+
 
 def interleave_shape(source, count, axis, element_size, output_size=None):
     """Resolve the consecutive-copy extent before evaluating fake tensors."""
@@ -409,8 +411,7 @@ def _required_bytes(spec, *, writable):
         raise GuardError('positive_extent')
     if spec.offset < 0 or any(s < 0 for s in spec.strides):
         raise GuardError('negative_layout')
-    width = {'int8': 1, 'float16': 2, 'bfloat16': 2, 'int32': 4,
-             'float32': 4, 'int64': 8}[spec.dtype]
+    width = ELEMENT_BYTES[spec.dtype]
     size = width
     for extent in spec.shape:
         size = _i64(size * extent)  # Even a broadcast must have a legal logical size.
@@ -506,7 +507,7 @@ def bind_recipe(recipe, sources, concrete_source, *, bindings=None):
         return result
 
     def footprint(values, dtype):
-        size = {'float32': 4, 'float16': 2, 'bfloat16': 2, 'int8': 1}.get(dtype)
+        size = ELEMENT_BYTES.get(dtype)
         if size is None:
             raise GuardError('unsupported_dtype')
         return _i64(ev(product(values)) * size)
