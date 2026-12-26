@@ -11,6 +11,8 @@ sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --typed
 # Row selection with optional cast: wire v2, manifest schema 3.
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --indexed --typed
+# Static windows over one or more host inputs, wire v3, manifest schema 4
+sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --windows --typed
 # Attribution mode: the raw fold output without plan canonicalization.
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --no-canonicalize
 ```
@@ -49,8 +51,78 @@ Exit codes:
   compiler pass/verifier error, or encoding error. Diagnostics go to stderr.
   There is no successful artifact or manifest from this invocation.
 
+## Function binding contract
+
+The Torch emitter attaches `reloc.contract` to the relocation function.
+Its ordered `#reloc.tensor_desc` lists correspond one-to-one to the function
+arguments and results. The verifier checks arity, shape and element type
+against the signature. A missing stride list denotes canonical row-major
+storage. Offsets default to zero. Both use elements as their unit.
+
+A second argument marked `{reloc.shape_input}` supplies sizes only. For
+example, a pad can compute `target - w` from a source dimension `w` and
+`%sizes: !sym.tensor<["target"], i64> {reloc.shape_input}`. Its contract
+must declare the matching descriptor. The argument has no SSA uses and
+requires no storage or transfer. Its dimensions must be distinct symbols
+that occur in the plan and are independent of the source dimensions.
+
+For these functions the manifest also carries `size_inputs` in descriptor
+order. The frontend binds these positive dimensions from the graph's scalar
+size reads on each call. Wire symbol order is still given by `symbols`.
+`reloc.pad` keeps the signed width expressions in the plan. A negative width
+returns to the original Torch region before any output allocation or launch.
+
+```mlir
+func.func private @example(!sym.tensor<[N, 4], f32>, !sym.tensor<[K], i64>)
+    -> (!sym.tensor<[K], i64>, !sym.tensor<[4, N], f32>) attributes {
+  reloc.contract = #reloc.contract<
+    inputs = [#reloc.tensor_desc<[N, 4], f32, strides = [K, 1], offset = 2>,
+              #reloc.tensor_desc<[K], i64>],
+    outputs = [#reloc.tensor_desc<[K], i64>, #reloc.tensor_desc<[4, N], f32>],
+    guards = [#reloc.guard<le, 4, K>, #reloc.guard<eq, N mod 2, 0>]>}
+```
+
+In this declaration, the leading extents of the two arguments bind `N` and
+`K`. The first input starts two elements into its allocation. Its row stride
+is the length of the second input. The guards require at least four elements
+per row and an even row count. Any direct input occurrence of a repeated
+symbol must give the same value. Symbols appearing only in derived expressions,
+output shapes, strides, offsets or guards are invalid. Guards are conjunctive
+integer comparisons (`eq`, `le`, `lt`). Floor division and modulo require a
+positive constant divisor.
+
+In Python, construct a `BindingContract` from `TensorSpec` and `ShapeGuard`
+values. Pass the concrete input specs and full allocation capacities in bytes
+to `bind_contract(contract, inputs, storage_bytes)`. For positive extents and
+nonnegative strides the exclusive storage bound in elements is
+`offset + 1 + sum((extent - 1) * stride)`. The binder checks signed 64-bit
+arithmetic, including the logical byte count for zero-stride reads. It
+returns concrete result layouts and required capacities for **separate,
+fresh allocations**. For writes, after ignoring singleton axes and sorting
+by increasing stride, each stride must cover the span of the previous axes.
+An unproved layout fails binding. Rebind on every change of layout or storage
+capacity.
+
+The example describes an IR signature. The existing v0/v1/v2 exporter still
+accepts only the chains below. Explicit strides, nonzero offsets or extra
+guards preserve the original chain with `reloc.fallback_reason =
+"binding_contract"` and cause export to return status 2 with no plan bytes.
+Dense recipes retain the existing wire formats. Portable artifacts written
+before the new function attribute remain readable.
+
+## Static window regions
+
+With `--windows`, one or more static window chains may share block arguments.
+Return order determines result order. Each result requires a distinct chain
+and an independent output buffer. See [window execution](reloc-windows.md)
+for the supported operations, capabilities and API, and the
+[wire v3 specification](reloc-plan-format.md#wire-format-v3) for framing.
+
+## Supported chains without `--windows`
+
 The input module must contain exactly one defined, single-block `func.func`
-with one `!sym.tensor` input and one `!sym.tensor` result. Its body must be one
+with one `!sym.tensor` source and one `!sym.tensor` result. Indexed chains take
+a second argument for the index vector as described below. The body must be one
 connected chain of `reloc.transpose`, `reloc.reshape`, and/or `reloc.pad`, plus,
 under `--typed`, `reloc.cast`, `reloc.quantize` and/or `reloc.dequantize`, and
 `func.return` must consume the final chain result. Every value has exactly its
@@ -230,12 +302,21 @@ a C3 frontend loads both, an older frontend rejects format 2 by version.
 
 ## Indexed export (`--indexed`, schema 3 / wire v2)
 
-`--indexed` admits a two-argument function whose first operation is
-`reloc.index_select %source, %indices axis 0`. Both operands and the result
-use existing `!sym.tensor` types. The selection preserves the source dtype,
-uses a rank-one i32/i64 index operand, and produces
-`[indices.shape[0], *source.shape[1:]]`. One following `reloc.cast` is allowed
-with `--typed`; the supported pairs are f32→f16 `ieee_rne` and f16→f32 `exact`.
+`--indexed` accepts a two-argument function starting with an indexed operation
+over `!sym.tensor` operands. Each preserves the source dtype.
+
+* `reloc.index_select %source, %indices axis 0` uses a rank-one i32/i64
+  index operand and produces `[indices.shape[0], *source.shape[1:]]`.
+* `reloc.gather %source, %indices axis 1` uses an i32/i64 matrix and a
+  matrix source. Axis 0 is also supported. The result shape equals the
+  index shape and the non-selected extent must fit the source.
+* `reloc.take_along_dim %source, %indices axis 1` requires i64 matrix indices
+  and a matrix source. Axis 0 is also supported. The verifier proves equality
+  or singleton expansion on the other axis and checks the resulting shape.
+  Binding wraps IDs modulo the selected source extent.
+
+One following `reloc.cast` is allowed with `--typed` for f32→f16 `ieee_rne`
+or f16→f32 `exact`.
 Identity f32/f16/i8 selection needs only `--indexed`.
 
 The fold pass produces `reloc.indexed_plan_result` with both SSA operands
@@ -247,17 +328,19 @@ for a cast yields `typed_unsupported`.
 
 Successful manifests have `schema_version: 3`, `wire_version: 2` and the usual
 compiler identity, plan count, symbols, digests, logical descriptors and
-constraints. `logical_source` describes the **physical** source. The added
-`index_select` object contains `axis: 0`, `policy: "exact" | "ieee_rne"`, and
+constraints. `logical_source` describes the **physical** source. Exactly one
+selection object appears, `index_select` for a vector or one of `gather` and
+`take_along_dim` for a matrix. The last mode requires `int64` indices.
+It contains the selected `axis`, `policy` (`exact` or `ieee_rne`) and
 `indices`, a descriptor with `shape`, dense `strides`, zero `offset` and
 `dtype: "int32" | "int64"`. Constraints contain an empty `divisibility` array;
-result-shape equalities and index bounds are mandatory native binding checks.
+native binding enforces the result shape and the selected index semantics.
 There are no `stages`, `fills` or `parameters` fields in this manifest.
 
 `CompiledRecipe` persists indexed recipes as portable `format_version: 3`.
-Admission compares the source, indices, result and policy against both the
-recipe and decoded wire bytes, including on reload. Symbols bind from the
-physical source or index vector according to their recorded provenance.
-The index vector's contents remain an input to each execution. Adding
+Admission compares the selection kind, axis, source, indices, result and
+policy against both the recipe and decoded wire bytes, including on reload.
+Symbols bind from the physical source or index operand according to their recorded provenance.
+The index values remain an input to each execution. Adding
 `--indexed` to existing one-input layout/typed programs leaves their v0/v1
 bytes and manifests unchanged.

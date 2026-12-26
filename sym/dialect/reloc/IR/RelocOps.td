@@ -44,6 +44,266 @@ def Reloc_TransposeOp : Reloc_Op<"transpose", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_BroadcastOp : Reloc_Op<"broadcast", [Pure]> {
+  let summary = "Materialize a trailing-axis broadcast across a transfer";
+  let arguments = (ins Reloc_SymTensor:$input);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult computeStrides(::llvm::SmallVectorImpl<int64_t> &reads,
+                                        ::llvm::SmallVectorImpl<int64_t> &writes);
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_RepeatOp : Reloc_Op<"repeat", [Pure]> {
+  let summary = "Tile a compact input into fresh dense storage across a transfer";
+  let arguments = (ins Reloc_SymTensor:$input, DenseI64ArrayAttr:$factors);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `factors` $factors attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult computeTiles(::llvm::SmallVectorImpl<int64_t> &tiles,
+                                      ::llvm::SmallVectorImpl<int64_t> &reads,
+                                      ::llvm::SmallVectorImpl<int64_t> &writes);
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_RepeatInterleaveOp : Reloc_Op<"repeat_interleave", [Pure]> {
+  let summary = "Repeat each coordinate consecutively in a fresh dense result";
+  let description = [{
+    A positive count splits the selected result coordinate into a source
+    coordinate and a copy index. Omit the axis to flatten in row-major order.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$count, OptionalAttr<I64Attr>:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `count` $count (`axis` $axis^)? attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult computeTiles(::llvm::SmallVectorImpl<int64_t> &tiles,
+                                      ::llvm::SmallVectorImpl<int64_t> &reads,
+                                      ::llvm::SmallVectorImpl<int64_t> &writes);
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_BroadcastCopyOp : Reloc_Op<"broadcast_copy", [Pure]> {
+  let summary = "Read a compact backing with repetitions into fresh dense storage";
+  let description = [{
+    Periodic tiles split a repeated dimension into [factor, source extent].
+    Interleave instead uses [source extent, count]. In both cases the copy
+    index has zero read stride.
+    The dense writes collapse to the result shape without a second copy.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, OptionalAttr<I64Attr>:$interleave,
+                       OptionalAttr<I64Attr>:$axis, OptionalAttr<DenseI64ArrayAttr>:$tiles,
+                       DenseI64ArrayAttr:$reads, DenseI64ArrayAttr:$writes);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input (`interleave` $interleave^ (`axis` $axis^)?)? (`tiles` $tiles^)? `reads` $reads `writes` $writes attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_UnbindOp : Reloc_Op<"unbind", [Pure]> {
+  let summary = "Transfer one dense backing and project its permuted views";
+  let description = [{
+    Order maps logical axes to backing axes. Result i fixes logical axis
+    axis at coordinate i and drops that dimension. All results alias the
+    same fresh backing, including when the remaining axes are permuted.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, DenseI64ArrayAttr:$order, I64Attr:$axis);
+  let results = (outs Variadic<Reloc_SymTensor>:$outputs);
+  let assemblyFormat = [{
+    $input `order` $order `axis` $axis attr-dict `:` functional-type(operands, results)
+  }];
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult computeViews(::llvm::SmallVectorImpl<int64_t> &strides,
+                                      ::llvm::SmallVectorImpl<int64_t> &offsets);
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_UnbindViewsOp : Reloc_Op<"unbind_views", [Pure]> {
+  let summary = "Ordered aliases of one transferred backing, in element units";
+  let arguments = (ins Reloc_SymTensor:$input, DenseI64ArrayAttr:$order, I64Attr:$axis,
+                       DenseI64ArrayAttr:$strides, DenseI64ArrayAttr:$offsets);
+  let results = (outs Variadic<Reloc_SymTensor>:$outputs);
+  let assemblyFormat = [{
+    $input `order` $order `axis` $axis `strides` $strides `offsets` $offsets
+    attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_SplitOp : Reloc_Op<"split", [Pure]> {
+  let summary = "Project ordered transfer results from a static partition";
+  let description = [{
+    Sizes describe the complete partition, including unused empty pieces.
+    Each index in pieces requests one nonempty result. Repeated indices
+    describe separate copies of the same source interval.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$axis,
+                       DenseI64ArrayAttr:$sizes, DenseI64ArrayAttr:$pieces);
+  let results = (outs Variadic<Reloc_SymTensor>:$outputs);
+  let assemblyFormat = [{
+    $input `axis` $axis `sizes` $sizes `pieces` $pieces attr-dict
+    `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_WindowOp : Reloc_Op<"window", [Pure]> {
+  let summary = "Read count elements along an axis at start + index * step";
+  let description = [{
+    A normalized, rank-preserving view. The caller must resolve clipping
+    and negative indices before constructing it. The step and count must be
+    positive. Folding requires a proof that every selected index is in range.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$axis,
+                       I64Attr:$start, I64Attr:$count, I64Attr:$step);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `axis` $axis `start` $start `count` $count `step` $step
+    attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_WindowPlanResultOp : Reloc_Op<"window_plan_result", [Pure]> {
+  let summary = "A folded address map relative to a full source allocation";
+  let description = [{
+    The plan's source describes the full input. Base is an element displacement
+    from that input's origin to the first valid read, independent of padding.
+    For each valid output coordinate, subtract the leading pad widths, then
+    take the dot product with the source strides and add base. Coordinates
+    in pad regions use the staged fill and never dereference the input.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$base, AnyAttr:$plan);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `base` $base `plan` `(` $plan `)` attr-dict `:`
+    qualified(type($input)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_CopyRegionsOp : Reloc_Op<"copy_regions", [Pure]> {
+  let summary = "Update disjoint rectangles of the first tensor in source order";
+  let description = [{
+    The first operand supplies all untouched cells. Each following input
+    supplies one dense rectangle across its leading planes, starting at
+    (plane, row, column) in the flattened destination. This SSA operation
+    models the value after the writes. Reusing the initial storage requires
+    the caller to prove freshness and no intervening observers.
+  }];
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, DenseI64ArrayAttr:$origins);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `origins` $origins attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult getByteOffsets(::llvm::SmallVectorImpl<int64_t> &offsets);
+  }];
+}
+
+def Reloc_CopyPlanOp : Reloc_Op<"copy_plan", [Pure]> {
+  let summary = "Verified rectangular copies into a dense initial tensor";
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, DenseI64ArrayAttr:$origins,
+                       DenseI64ArrayAttr:$offsets);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `origins` $origins `offsets` $offsets attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_ConcatOp : Reloc_Op<"concat", [Pure]> {
+  let summary = "Concatenate ordered dense tensors along a normalized axis";
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, I64Attr:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `axis` $axis attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    ::mlir::LogicalResult getRowOffsets(::llvm::SmallVectorImpl<int64_t> &offsets);
+  }];
+}
+
+def Reloc_ConcatPlanOp : Reloc_Op<"concat_plan", [Pure]> {
+  let summary = "Place each source in a disjoint interval of every output row";
+  let description = [{
+    Flatten dimensions before axis into rows. The remaining dimensions make
+    a contiguous row. Offsets are byte prefixes within a row in input order.
+  }];
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, I64Attr:$axis,
+                       DenseI64ArrayAttr:$offsets);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `axis` $axis `offsets` $offsets attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_StackOp : Reloc_Op<"stack", [Pure]> {
+  let summary = "Stack equal static tensors into a fresh leading batch axis";
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, I64Attr:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `axis` $axis attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_StackPlanOp : Reloc_Op<"stack_plan", [Pure]> {
+  let summary = "Place ordered window results at disjoint byte offsets in one batch";
+  let description = [{
+    Window plans describe writes relative to the start of their slots.
+    The offsets partition the fresh dense result in operand order. No
+    intermediate tensor allocation or additional stack copy is implied.
+  }];
+  let arguments = (ins Variadic<Reloc_SymTensor>:$inputs, DenseI64ArrayAttr:$offsets);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $inputs `offsets` $offsets attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+}
+
+def Reloc_GatherOp : Reloc_Op<"gather", [Pure]> {
+  let summary = "Gather one scalar per matrix index along a selected axis";
+  let description = [{
+    The result has exactly the index shape. The unselected coordinate is
+    preserved and must fit the source. Index values are checked at binding.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, Reloc_SymTensor:$indices,
+                       I64Attr:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = "$input `,` $indices `axis` $axis attr-dict `:` qualified(type($input)) `,` qualified(type($indices)) `->` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
+def Reloc_TakeAlongDimOp : Reloc_Op<"take_along_dim", [Pure]> {
+  let summary = "Select matrix elements with singleton broadcasting and wrapped IDs";
+  let description = [{
+    The selected extent comes from the indices. On the other axis the
+    extents must agree or one must be one. Each signed i64 index is reduced
+    modulo the selected source extent before use.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, Reloc_SymTensor:$indices,
+                       I64Attr:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = "$input `,` $indices `axis` $axis attr-dict `:` qualified(type($input)) `,` qualified(type($indices)) `->` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
 def Reloc_IndexSelectOp : Reloc_Op<"index_select", [Pure]> {
   let summary = "Select rows using a runtime signed integer index tensor";
   let description = [{

@@ -18,7 +18,8 @@ using namespace mlir::reloc;
 LogicalResult
 IndexedPlanAttr::verify(function_ref<InFlightDiagnostic()> emitError,
                         TensorDescAttr source, TensorDescAttr indices,
-                        TensorDescAttr result, StringRef policy) {
+                        TensorDescAttr result, StringRef policy,
+                        IntegerAttr gatherAxis, IntegerAttr takeAlongAxis) {
   for (auto desc : {source, indices, result}) {
     if (desc.getExtents().empty() || !desc.getStrides().empty() ||
         !sym::UnificationSolver::isConstantValue(desc.getOffset(), 0))
@@ -30,16 +31,51 @@ IndexedPlanAttr::verify(function_ref<InFlightDiagnostic()> emitError,
         return emitError() << "indexed plan extents must be positive";
   }
   Type indexType = indices.getElementType();
-  if (indices.getExtents().size() != 1 ||
-      !(indexType.isSignlessInteger(32) || indexType.isSignlessInteger(64)))
-    return emitError() << "indices must be a rank-one i32/i64 tensor";
   auto src = source.getExtents(), dst = result.getExtents();
-  if (src.size() != dst.size())
-    return emitError() << "index_select preserves source rank";
-  for (size_t i = 0; i < dst.size(); ++i)
-    if (proveEqual(dst[i], i == 0 ? indices.getExtents()[0] : src[i]) ==
-        Proof::Disproven)
-      return emitError() << "index_select result extent mismatch at axis " << i;
+  bool integer =
+      indexType.isSignlessInteger(32) || indexType.isSignlessInteger(64);
+  if (takeAlongAxis) {
+    auto ids = indices.getExtents();
+    if (gatherAxis || !takeAlongAxis.getType().isSignlessInteger(64) ||
+        takeAlongAxis.getInt() < 0 || takeAlongAxis.getInt() > 1 ||
+        !indexType.isSignlessInteger(64) || src.size() != 2 ||
+        ids.size() != 2 || dst.size() != 2)
+      return emitError()
+             << "take_along_dim requires matrices, i64 indices and axis 0 or 1";
+    size_t axis = takeAlongAxis.getInt(), other = 1 - axis;
+    auto extent = ids[other];
+    if (sym::UnificationSolver::isConstantValue(extent, 1))
+      extent = src[other];
+    else if (extent != src[other] &&
+             !sym::UnificationSolver::isConstantValue(src[other], 1))
+      return emitError() << "cannot prove take_along_dim broadcast";
+    if (dst[axis] != ids[axis] || dst[other] != extent)
+      return emitError()
+             << "take_along_dim result must have the broadcast shape";
+  } else if (gatherAxis) {
+    if (!gatherAxis.getType().isSignlessInteger(64) ||
+        gatherAxis.getInt() < 0 || gatherAxis.getInt() > 1 || !integer ||
+        src.size() != 2 || indices.getExtents().size() != 2)
+      return emitError()
+             << "gather requires matrices, i32/i64 indices and axis 0 or 1";
+    if (dst != indices.getExtents())
+      return emitError() << "gather result must have the index shape";
+    size_t other = 1 - gatherAxis.getInt();
+    auto available = dyn_cast<sym::ConstantExprAttr>(src[other]);
+    auto requested = dyn_cast<sym::ConstantExprAttr>(dst[other]);
+    if (available && requested && requested.getValue() > available.getValue())
+      return emitError() << "gather exceeds the non-selected source dimension";
+  } else {
+    if (indices.getExtents().size() != 1 || !integer)
+      return emitError() << "indices must be a rank-one i32/i64 tensor";
+    if (src.size() != dst.size())
+      return emitError() << "index_select preserves source rank";
+    for (size_t i = 0; i < dst.size(); ++i)
+      if (proveEqual(dst[i], i == 0 ? indices.getExtents()[0] : src[i]) ==
+          Proof::Disproven)
+        return emitError() << "index_select result extent mismatch at axis "
+                           << i;
+  }
   Type from = source.getElementType(), to = result.getElementType();
   bool identity =
       from == to && (from.isF32() || from.isF16() || from.isSignlessInteger(8));

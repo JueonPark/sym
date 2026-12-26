@@ -54,6 +54,10 @@ llvm::cl::opt<bool>
     indexedPlans("indexed",
                  llvm::cl::desc("Admit dimension-0 index selection with "
                                 "optional cast (wire v2, schema 3)."));
+llvm::cl::opt<bool> windowPlans(
+    "windows",
+    llvm::cl::desc(
+        "Export static windows and placements (wire v3, schemas 4-7)."));
 // Attribution mode (bench/beat_torch): export the raw fold output without
 // plan canonicalization. Same transfer, same wire format and manifest; the
 // manifest does not record the mode, so consumers that must tell the two
@@ -371,6 +375,236 @@ json::Array parameterDeclarations(reloc::TypedPlanAttr plan) {
   }
   return out;
 }
+// Validate the entire original region before folding. Block arguments can
+// feed multiple chains, but intermediates and results have exactly one use.
+int exportBacking(ModuleOp module, func::FuncOp function, Outputs &outputs,
+                  StringRef inputHash, Operation *op,
+                  llvm::function_ref<int(StringRef, StringRef)> unsupported) {
+  bool repeat = isa<reloc::RepeatOp, reloc::RepeatInterleaveOp>(op);
+  bool broadcast = repeat || isa<reloc::BroadcastOp>(op);
+  auto ret = dyn_cast<func::ReturnOp>(function.front().getTerminator());
+  if (!ret || function.getNumArguments() != 1 ||
+      !llvm::hasSingleElement(function.front().without_terminator()) ||
+      !llvm::equal(ret.getOperands(), op->getResults()) ||
+      op->hasAttr("reloc.fallback"))
+    return unsupported(repeat      ? "repeat_signature"
+                       : broadcast ? "broadcast_signature"
+                                   : "unbind_signature",
+                       "expected ordered results of one packed input");
+  StringRef badInput = repeat      ? "repeat_input"
+                       : broadcast ? "broadcast_input"
+                                   : "unbind_input";
+  auto source =
+      cast<sym::SymbolicTensorType>(function.getArgument(0).getType());
+  auto element = source.getElementType();
+  if (source.getShape().size() > 64 ||
+      !(element.isF16() || element.isF32() || element.isBF16()))
+    return unsupported(badInput, "expected a packed f16, bf16 or f32 input");
+
+  PassManager passes(module.getContext());
+  passes.addPass(reloc::createRelocFoldPass());
+  if (failed(passes.run(module)) || failed(verify(module)))
+    return 1;
+  auto views = ret.getOperand(0).getDefiningOp<reloc::UnbindViewsOp>();
+  auto copy = ret.getOperand(0).getDefiningOp<reloc::BroadcastCopyOp>();
+  if (broadcast && (!copy || repeat != static_cast<bool>(copy.getTilesAttr())))
+    return unsupported("broadcast_copy", "expected a dense broadcast copy");
+  if (!broadcast &&
+      (!views || !llvm::equal(ret.getOperands(), views.getOutputs())))
+    return unsupported("unbind_views", "expected a complete unbind view plan");
+  auto backing = (broadcast ? copy.getInput() : views.getInput())
+                     .getDefiningOp<reloc::PlanResultOp>();
+  if (!backing || backing.getInput() != function.getArgument(0))
+    return unsupported(badInput, "expected one backing transfer");
+  std::vector<std::string> names;
+  auto encoded = reloc::encodePlan(backing.getPlan(), backing.getLoc(), &names);
+  if (failed(encoded) || !names.empty())
+    return 1;
+  StringRef blob(reinterpret_cast<const char *>(encoded->data()),
+                 encoded->size());
+  auto array = [](ArrayRef<int64_t> values) {
+    json::Array result;
+    for (auto value : values)
+      result.push_back(value);
+    return result;
+  };
+  auto meta = baseManifest("ok", repeat ? 10 : broadcast ? 9 : 8, 0);
+  meta["plan_count"] = 1;
+  meta["symbols"] = json::Array{};
+  meta["logical_source"] = descriptor(source);
+  meta["logical_destination"] = descriptor(source);
+  meta["constraints"] = json::Object{{"divisibility", json::Array{}}};
+  if (broadcast) {
+    json::Array shape;
+    auto result = cast<sym::SymbolicTensorType>(copy.getResult().getType());
+    for (auto extent : result.getShape())
+      shape.push_back(cast<sym::ConstantExprAttr>(extent).getValue());
+    json::Object mapping{{"shape", std::move(shape)},
+                         {"reads", array(copy.getReads())},
+                         {"writes", array(copy.getWrites())}};
+    if (repeat)
+      mapping["tiles"] = array(copy.getTilesAttr().asArrayRef());
+    meta["broadcast"] = std::move(mapping);
+  } else
+    meta["views"] =
+        json::Object{{"order", array(views.getOrder())},
+                     {"axis", static_cast<int64_t>(views.getAxis())},
+                     {"strides", array(views.getStrides())},
+                     {"offsets", array(views.getOffsets())}};
+  meta["plan_sha256"] = digest(blob);
+  meta["input_sha256"] = inputHash;
+  return outputs.publish(std::move(meta), blob) ? 0 : 1;
+}
+
+int exportWindows(ModuleOp module, func::FuncOp function, Outputs &outputs,
+                  StringRef inputHash,
+                  llvm::function_ref<int(StringRef, StringRef)> unsupported) {
+  if (function.isExternal() || !llvm::hasSingleElement(function.getBody()) ||
+      !function.getNumArguments() || !function.getNumResults())
+    return unsupported("window_signature",
+                       "expected a nonempty single-block window region");
+  if (isa<reloc::UnbindOp, reloc::BroadcastOp, reloc::RepeatOp,
+          reloc::RepeatInterleaveOp>(function.front().front()))
+    return exportBacking(module, function, outputs, inputHash,
+                         &function.front().front(), unsupported);
+  auto supported = [](Type t) {
+    auto tensor = dyn_cast<sym::SymbolicTensorType>(t);
+    return tensor && tensor.getShape().size() <= 64 &&
+           (tensor.getElementType().isF32() ||
+            tensor.getElementType().isF16()) &&
+           reloc::staticElementCount(tensor).has_value();
+  };
+  for (auto arg : function.getArguments())
+    if (!supported(arg.getType()) || arg.use_empty())
+      return unsupported("window_input",
+                         "expected live static f16/f32 input tensors");
+  auto &block = function.front();
+  auto ret = dyn_cast<func::ReturnOp>(block.getTerminator());
+  if (!ret)
+    return unsupported("window_signature", "expected func.return");
+  Operation *root =
+      ret.getNumOperands() == 1 ? ret.getOperand(0).getDefiningOp() : nullptr;
+  bool stacked = isa_and_nonnull<reloc::StackOp>(root);
+  bool concatenated = isa_and_nonnull<reloc::ConcatOp>(root);
+  bool copies = isa_and_nonnull<reloc::CopyRegionsOp>(root);
+  for (auto &op : block.without_terminator()) {
+    if (auto split = dyn_cast<reloc::SplitOp>(op)) {
+      if (!isa<BlockArgument>(split.getInput()) ||
+          op.hasAttr("reloc.fallback") ||
+          !llvm::equal(split.getOutputs(), ret.getOperands()) ||
+          llvm::any_of(split.getOutputs(), [&](Value v) {
+            return !v.hasOneUse() || !supported(v.getType());
+          }))
+        return unsupported("split_results",
+                           "expected ordered independent split results");
+      continue;
+    }
+    if (concatenated || copies) {
+      if (&op != root)
+        return unsupported(copies ? "copy_input" : "concat_input",
+                           "expected dense placement arguments");
+    } else if (stacked) {
+      if (&op != root && !isa<reloc::PadOp>(op))
+        return unsupported("stack_chain", "expected only pads before stack");
+    } else if (!isa<reloc::WindowOp, reloc::TransposeOp, reloc::ReshapeOp,
+                    reloc::PadOp, reloc::CastOp>(op))
+      return unsupported(
+          "window_operation",
+          "expected original window, layout and cast operations");
+    if (isa<reloc::CastOp>(op) && !typedPlans)
+      return unsupported("typed_unsupported", "window casts require --typed");
+    if (!supported(op.getResult(0).getType()) || op.hasAttr("reloc.fallback") ||
+        !op.getResult(0).hasOneUse())
+      return unsupported(
+          "window_chain",
+          "expected independent bounded chains without fallback markers");
+  }
+  PassManager passes(module.getContext());
+  reloc::RelocFoldPassOptions options;
+  options.canonicalize = !noCanonicalize;
+  passes.addPass(reloc::createRelocFoldPass(options));
+  if (failed(passes.run(module)) || failed(verify(module)))
+    return 1;
+  auto batch = stacked ? ret.getOperand(0).getDefiningOp<reloc::StackPlanOp>()
+                       : reloc::StackPlanOp{};
+  auto concat = concatenated
+                    ? ret.getOperand(0).getDefiningOp<reloc::ConcatPlanOp>()
+                    : reloc::ConcatPlanOp{};
+  auto copy = copies ? ret.getOperand(0).getDefiningOp<reloc::CopyPlanOp>()
+                     : reloc::CopyPlanOp{};
+  if (copies && !copy)
+    return unsupported("copy_input", "expected complete copy placement");
+  if (concatenated && !concat)
+    return unsupported("concat_input", "expected complete concat placement");
+  if (stacked && !batch)
+    return unsupported("stack_chain", "expected complete batch placement");
+  for (Operation &op : block.without_terminator())
+    if (!isa<reloc::WindowPlanResultOp, reloc::StackPlanOp, reloc::ConcatPlanOp,
+             reloc::CopyPlanOp>(op)) {
+      auto reason = op.getAttrOfType<StringAttr>("reloc.fallback_reason");
+      return unsupported(reason ? reason.getValue() : StringRef("window_chain"),
+                         "every result must fold to a complete window");
+    }
+  auto describe = [](Type t) {
+    auto tensor = cast<sym::SymbolicTensorType>(t);
+    json::Array dims;
+    for (auto dim : tensor.getShape())
+      dims.push_back(cast<sym::ConstantExprAttr>(dim).getValue());
+    return json::Object{{"shape", std::move(dims)},
+                        {"dtype", dtype(tensor.getElementType())}};
+  };
+  json::Array inputs, results;
+  for (auto arg : function.getArguments())
+    inputs.push_back(describe(arg.getType()));
+  SmallVector<reloc::WindowPlanResultOp> plans;
+  auto values = copy     ? copy.getInputs()
+                : concat ? concat.getInputs()
+                : batch  ? batch.getInputs()
+                         : ret.getOperands();
+  for (Value result : values) {
+    auto op = result.getDefiningOp<reloc::WindowPlanResultOp>();
+    if (!op || !isa<BlockArgument>(op.getInput()) || !result.hasOneUse())
+      return unsupported("window_chain",
+                         "each return must be a distinct window rooted at a "
+                         "function argument");
+    auto entry = describe(result.getType());
+    entry["input"] =
+        static_cast<int64_t>(cast<BlockArgument>(op.getInput()).getArgNumber());
+    entry["base"] = op.getBase();
+    entry["typed"] = isa<reloc::TypedPlanAttr>(op.getPlan());
+    results.push_back(std::move(entry));
+    plans.push_back(op);
+  }
+  auto encoded = reloc::encodeWindowPlans(function.getNumArguments(), plans,
+                                          function.getLoc());
+  if (failed(encoded))
+    return 1;
+  StringRef blob(reinterpret_cast<const char *>(encoded->data()),
+                 encoded->size());
+  auto meta = baseManifest("ok",
+                           copies         ? 7
+                           : concatenated ? 6
+                           : stacked      ? 5
+                                          : 4,
+                           3);
+  if (batch || concat || copy) {
+    meta["batch"] = describe(ret.getOperand(0).getType());
+    if (concat)
+      meta["axis"] = static_cast<int64_t>(concat.getAxis());
+    json::Array offsets;
+    for (int64_t offset : copy     ? copy.getOffsets()
+                          : concat ? concat.getOffsets()
+                                   : batch.getOffsets())
+      offsets.push_back(offset);
+    meta["offsets"] = std::move(offsets);
+  }
+  meta["inputs"] = std::move(inputs);
+  meta["results"] = std::move(results);
+  meta["plan_count"] = static_cast<int64_t>(plans.size());
+  meta["plan_sha256"] = digest(blob);
+  meta["input_sha256"] = inputHash;
+  return outputs.publish(std::move(meta), blob) ? 0 : 1;
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -415,13 +649,47 @@ int main(int argc, char **argv) {
     return unsupported("invalid_function_count",
                        "expected exactly one function");
   func::FuncOp function = functions.front();
+  if (auto contract =
+          function->getAttrOfType<reloc::ContractAttr>("reloc.contract");
+      contract && !contract.hasImplicitLayoutsAndNoGuards())
+    return unsupported(
+        "binding_contract",
+        "wire formats require implicit dense layouts and no additional guards");
+  if (windowPlans)
+    return exportWindows(*module, function, outputs, inputHash, unsupported);
   if (function.isExternal() || !llvm::hasSingleElement(function.getBody()) ||
       (function.getNumArguments() != 1 && function.getNumArguments() != 2) ||
       function.getNumResults() != 1)
     return unsupported(
         "unsupported_signature",
         "expected one block, one result, and one source with optional indices");
-  bool indexedSignature = function.getNumArguments() == 2;
+  // A shape-only operand witnesses named sizes in the binding contract.
+  // It has no payload and must never be consumed as an index or data tensor.
+  bool shapeInput = function.getNumArguments() == 2 &&
+                    function.getArgAttrOfType<UnitAttr>(1, "reloc.shape_input");
+  SmallVector<StringRef> sizeNames;
+  if (shapeInput) {
+    auto sizes =
+        dyn_cast<sym::SymbolicTensorType>(function.getArgument(1).getType());
+    if (!sizes || !sizes.getElementType().isInteger(64) ||
+        sizes.getShape().empty() ||
+        !llvm::all_of(sizes.getShape(),
+                      [](Attribute extent) {
+                        return isa<sym::SymbolExprAttr>(extent);
+                      }) ||
+        !function.getArgument(1).use_empty() ||
+        !function->getAttrOfType<reloc::ContractAttr>("reloc.contract"))
+      return unsupported(
+          "unsupported_signature",
+          "expected unused contracted shape input with named dimensions");
+    for (Attribute dim : sizes.getShape()) {
+      StringRef name = cast<sym::SymbolExprAttr>(dim).getName();
+      if (llvm::is_contained(sizeNames, name))
+        return unsupported("unsupported_signature", "duplicate shape input");
+      sizeNames.push_back(name);
+    }
+  }
+  bool indexedSignature = function.getNumArguments() == 2 && !shapeInput;
   if (indexedSignature && !indexedPlans)
     return unsupported("indexed_unsupported",
                        "index selection needs --indexed");
@@ -432,6 +700,11 @@ int main(int argc, char **argv) {
   if (!source || !destination)
     return unsupported("unsupported_signature",
                        "input and result must be symbolic tensors");
+  for (Attribute dim : source.getShape())
+    if (auto symbol = dyn_cast<sym::SymbolExprAttr>(dim);
+        symbol && llvm::is_contained(sizeNames, symbol.getName()))
+      return unsupported("unsupported_signature",
+                         "shape input repeats a source dimension");
   // Validate every intermediate too, before PlanBuilder can assert on rank 0.
   auto validateType = [&](Type type) -> StringRef {
     auto tensor = dyn_cast<sym::SymbolicTensorType>(type);
@@ -459,18 +732,20 @@ int main(int argc, char **argv) {
   auto &block = function.front();
   for (Operation &op : block.without_terminator()) {
     if (isa<reloc::PlanResultOp, reloc::TypedPlanResultOp,
-            reloc::IndexedPlanResultOp>(op))
+            reloc::IndexedPlanResultOp, reloc::WindowPlanResultOp>(op))
       return unsupported("prefolded_input",
                          "input must contain original reloc chain operations");
-    if (auto select = dyn_cast<reloc::IndexSelectOp>(op)) {
+    if (isa<reloc::WindowOp>(op))
+      return unsupported("window_unsupported",
+                         "wire v0-v2 cannot encode a window base");
+    if (isa<reloc::IndexSelectOp, reloc::GatherOp, reloc::TakeAlongDimOp>(op)) {
+      Value index = op.getOperand(1);
       if (!indexedSignature || chainCount != 0 ||
-          select.getIndices() != function.getArgument(1) ||
-          !select.getIndices().hasOneUse())
+          index != function.getArgument(1) || !index.hasOneUse())
         return unsupported(
             "indexed_chain_unsupported",
             "selection must consume the second argument at the chain root");
-      auto indices =
-          cast<sym::SymbolicTensorType>(select.getIndices().getType());
+      auto indices = cast<sym::SymbolicTensorType>(index.getType());
       for (Attribute extent : indices.getShape())
         if (!supportedExpr(extent))
           return unsupported("unsupported_expression",
@@ -520,7 +795,7 @@ int main(int argc, char **argv) {
     return unsupported("empty_chain", "expected at least one reloc operation");
   if (indexedSignature != indexedChain)
     return unsupported("unsupported_signature",
-                       "second argument must be the index_select operand");
+                       "second argument must be the index operand");
   auto ret = dyn_cast<func::ReturnOp>(block.getTerminator());
   if (!ret || ret.getNumOperands() != 1 || ret.getOperand(0) != previous ||
       !previous.hasOneUse())
@@ -580,8 +855,13 @@ int main(int argc, char **argv) {
     meta["symbols"] = std::move(symbols);
     meta["logical_source"] = std::move(logicalSource);
     meta["logical_destination"] = std::move(logicalDestination);
-    meta["index_select"] =
-        json::Object{{"axis", 0},
+    auto axis = plan.getTakeAlongAxis() ? plan.getTakeAlongAxis()
+                                        : plan.getGatherAxis();
+    const char *selection = plan.getTakeAlongAxis() ? "take_along_dim"
+                            : plan.getGatherAxis()  ? "gather"
+                                                    : "index_select";
+    meta[selection] =
+        json::Object{{"axis", axis ? axis.getInt() : 0},
                      {"policy", plan.getPolicy()},
                      {"indices", descriptor(cast<sym::SymbolicTensorType>(
                                      function.getArgument(1).getType()))}};
@@ -631,6 +911,15 @@ int main(int argc, char **argv) {
   for (const auto &name : symbolNames)
     symbols.push_back(name);
   auto meta = typedResult ? baseManifest("ok", 2, 1) : baseManifest("ok");
+  if (shapeInput) {
+    json::Array sizeInputs;
+    for (StringRef name : sizeNames) {
+      if (!llvm::is_contained(symbolNames, name))
+        return unsupported("unsupported_signature", "unused shape input");
+      sizeInputs.push_back(name);
+    }
+    meta["size_inputs"] = std::move(sizeInputs);
+  }
   meta["plan_count"] = 1;
   meta["symbols"] = std::move(symbols);
   meta["logical_source"] = std::move(logicalSource);

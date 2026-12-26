@@ -17,10 +17,10 @@ import threading
 import weakref
 
 from . import compat
-from .artifact import UnsupportedRecipe
+from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
-from .recipe import Recipe, TensorSpec
+from .recipe import RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec, UnbindRecipe
 from .resources import AUTO, _transfer_configuration
 from .runtime import ExecutionEntry, TransportAdapter
 from .symbolic import Add, Const, FloorDiv, Mod, Mul, Symbol, dense_strides, expression
@@ -56,10 +56,11 @@ def identity_recipe(rank, dtype, direction):
 class GraphCallable:
     """Owns graph handles and an optional inference-only Inductor executor."""
 
-    def __init__(self, original, rewritten, registrations, *, executor=None, backend=None):
+    def __init__(self, original, rewritten, registrations, *, executor=None, backend=None, guards=()):
         self.original = original
         self.rewritten = rewritten
         self._registrations = list(registrations)
+        self._guards = guards
         self._executor = executor
         self._backend = backend
 
@@ -72,6 +73,25 @@ class GraphCallable:
             self._backend._require_open()
         if self._executor is not None:
             _require_inference()
+        # Direct FX callers may change the backing layout or expand_as
+        # shape. Replay the whole graph before submitting any transfers.
+        for position, name, spec, reason in self._guards:
+            source = args[position] if position < len(args) else kwargs.get(name)
+            if reason == "broadcast_witness":
+                if (compat.is_plain_tensor_or_parameter(source) and not source.is_nested
+                        and tuple(source.shape) == spec):
+                    continue
+                self._backend.diagnostics.record_fallback(reason)
+                return self.original(*args, **kwargs)
+            if (not compat.is_plain_tensor_or_parameter(source) or source.device.type != "cpu"
+                    or source.is_nested or not source.is_contiguous()
+                    or compat.dtype_name(source.dtype) != spec.dtype
+                    or tuple(source.shape) != tuple(d.value for d in spec.shape)
+                    or tuple(source.stride()) != tuple(s.value for s in spec.strides)
+                    or source.storage_offset() != 0):
+                self._backend.diagnostics.record_fallback(reason)
+                return self.original(*args, **kwargs)
+        if self._executor is not None:
             self._backend.diagnostics.increment("inductor_executions")
             return self._executor(*args, **kwargs)
         if (
@@ -288,12 +308,59 @@ class RelocBackend:
     def compile_recipe(self, recipe):
         """Compile through the bounded cache; rejections raise ``UnsupportedRecipe``."""
         self._require_open()
+        if isinstance(recipe, (RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
+            from .compiler import CompilerClient
+            from .mlir_emit import emit_mlir
+            from .window_artifact import (BroadcastArtifact, PlacementArtifact, SplitArtifact,
+                                          UnbindArtifact, admit_placement)
+
+            def compile_placement():
+                compiled = self.compiler.compile(recipe)
+                expected = (BroadcastArtifact if isinstance(recipe, RepeatedReadRecipe) else
+                            UnbindArtifact if isinstance(recipe, UnbindRecipe) else
+                            SplitArtifact if isinstance(recipe, SplitRecipe) else PlacementArtifact)
+                if not isinstance(compiled, expected):
+                    raise UnsupportedRecipe("missing_artifact", "expected a compiled placement")
+                artifact = compiled if isinstance(compiled, (BroadcastArtifact, UnbindArtifact)) else compiled.window
+                if not artifact.plan:
+                    raise UnsupportedRecipe("missing_artifact", "empty placement plan")
+                if compiled.recipe != recipe:
+                    raise UnsupportedRecipe("invalid_artifact", "input or placement mismatch")
+                if type(self.compiler) is CompilerClient:
+                    return compiled
+                return admit_placement(recipe, emit_mlir(recipe).encode(), artifact.plan,
+                                       artifact.manifest)
+
+            key = (recipe, self.compiler.identity, self.runtime.capability_identity)
+            return self._cache.get_or_compile(key, compile_placement, self.diagnostics)
+
         key = artifact_key(
             recipe,
             compiler_identity=self.compiler.identity,
             runtime_capability=self.runtime.capability_identity,
         )
-        return self._cache.get_or_compile(key, lambda: self.compiler.compile(recipe), self.diagnostics)
+
+        def compile_checked():
+            from .compiler import CompilerClient
+
+            compiled = self.compiler.compile(recipe)
+            if not isinstance(compiled, CompiledRecipe) or not compiled.plan_bytes:
+                raise UnsupportedRecipe("missing_artifact", "no compiled plan for this recipe")
+            if compiled.recipe != recipe or compiled.wire_version != key.wire_version:
+                raise UnsupportedRecipe("invalid_artifact", "compiled recipe or wire version mismatch")
+            # CompilerClient admits both fresh and disk-backed artifacts. Apply
+            # the same decoder and manifest checks to injected compiler results
+            # before caching them or registering a handle.
+            if type(self.compiler) is not CompilerClient:
+                try:
+                    checked = CompiledRecipe.from_bytes(compiled.to_bytes())
+                except (RuntimeError, ValueError, TypeError, KeyError) as error:
+                    raise UnsupportedRecipe("invalid_artifact", str(error)) from error
+                if checked != compiled:
+                    raise UnsupportedRecipe("invalid_artifact", "compiled metadata mismatch")
+            return compiled
+
+        return self._cache.get_or_compile(key, compile_checked, self.diagnostics)
 
     def eager_entry(self, src, device, original, direction=None):
         """Identity entry for an eligible eager transfer of the current source descriptor."""
@@ -331,7 +398,7 @@ class RelocBackend:
         report = self.importer(layout_graph, example_inputs)
         for exclusion in report.exclusions:
             self.diagnostics.record_exclusion(exclusion.reason)
-        rewritten, registrations = self._rewrite(layout_graph, report.candidates)
+        rewritten, registrations, guards = self._rewrite(layout_graph, report.candidates)
         if self._compute_backend == "inductor":
             try:
                 # Inductor/AOT may mutate their input graph. Keep both our
@@ -350,21 +417,35 @@ class RelocBackend:
                     registration.release()
                 raise
             self.diagnostics.increment("inductor_compiles")
-            return GraphCallable(gm, rewritten, registrations, executor=executor, backend=self)
+            return GraphCallable(gm, rewritten, registrations, executor=executor, backend=self, guards=guards)
         return GraphCallable(gm, rewritten, registrations,
-                             backend=self if layout_graph is not gm else None)
+                             backend=self if guards or layout_graph is not gm else None, guards=guards)
 
     def _rewrite(self, gm, candidates):
         from torch.fx import GraphModule
 
         if not candidates:
-            return gm, ()
+            return gm, (), ()
         originals = {node.name: node for node in gm.graph.nodes}
         graph = None
         nodes = None
         registrations = []
+        guards = []
         replaced = 0
         for candidate in candidates:
+            self.diagnostics.increment("fx_matches")
+            if not isinstance(getattr(candidate, "recipe", None), (Recipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
+                self.diagnostics.record_fold_failure("missing_recipe")
+                continue
+            if isinstance(candidate.recipe, (RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)) and (
+                    type(self.runtime) is not TransportAdapter or not self.runtime.available):
+                kind = (candidate.recipe.kind if isinstance(candidate.recipe, RepeatedReadRecipe) else
+                        "unbind" if isinstance(candidate.recipe, UnbindRecipe) else
+                        "split" if isinstance(candidate.recipe, SplitRecipe) else
+                        "copy" if isinstance(candidate.recipe, CopyRecipe) else
+                        "concat" if isinstance(candidate.recipe, ConcatRecipe) else "stack")
+                self.diagnostics.record_exclusion(kind + "_runtime")
+                continue
             # Cheap structural checks first, on the untouched graph; compile
             # and copy only for a region that can actually be replaced.
             reason = _region_reason(originals, candidate)
@@ -374,7 +455,7 @@ class RelocBackend:
             try:
                 compiled = self.compile_recipe(candidate.recipe)
             except UnsupportedRecipe as error:
-                self.diagnostics.record_exclusion(error.reason)
+                self.diagnostics.record_fold_failure(error.reason)
                 continue
             if graph is None:
                 graph = copy.deepcopy(gm.graph)
@@ -402,18 +483,40 @@ class RelocBackend:
                 extent_guards=candidate.extent_guards,
                 closed_event=self._execution_closed,
                 indexed=candidate.index is not None,
-                lookup=candidate.lookup,
             )
+            entry.fx_region = True
             with self._lock:
                 self._require_open()
                 registration = self._registry.register(entry)
                 self._live[registration] = entry
+            if isinstance(candidate.recipe, SplitRecipe):
+                _insert_split(graph, root, members, compiled.recipe, registration.handle, device)
+                registrations.append(registration)
+                replaced += 1
+                continue
+            if isinstance(candidate.recipe, (RepeatedReadRecipe, UnbindRecipe)):
+                inputs = [n for n in graph.nodes if n.op == "placeholder"]
+                spec = compiled.recipe.source
+                if isinstance(candidate.recipe, RepeatedReadRecipe):
+                    if candidate.recipe.scalar:
+                        spec = TensorSpec((), (), Const(0), spec.dtype)
+                    guards.append((inputs.index(root), root.target, spec, candidate.recipe.kind + "_source"))
+                    for name in candidate.parameters:
+                        witness = nodes[name]
+                        guards.append((inputs.index(witness), witness.target,
+                                       candidate.recipe.shape, "broadcast_witness"))
+                    _insert_broadcast(graph, root, members, compiled, registration.handle, device)
+                else:
+                    guards.append((inputs.index(root), root.target, spec, "unbind_source"))
+                    _insert_unbind(graph, root, members, compiled, registration.handle, device)
+                registrations.append(registration)
+                replaced += 1
+                continue
             with graph.inserting_before(tail):
                 op_node = _insert_transfer(
                     graph, root, tail, compiled, registration.handle, device,
                     [nodes[name] for name in candidate.parameters],
                     nodes[candidate.index] if candidate.index is not None else None,
-                    candidate.lookup,
                 )
             tail.replace_all_uses_with(op_node)
             for member in reversed(members):
@@ -423,12 +526,12 @@ class RelocBackend:
             registrations.append(registration)
             replaced += 1
         if not replaced:
-            return gm, ()
+            return gm, (), ()
         graph.lint()
         rewritten = GraphModule(gm, graph)
         with self._lock:
             self._replaced += replaced
-        return rewritten, registrations
+        return rewritten, registrations, guards
 
 
 def _require_inference():
@@ -445,18 +548,121 @@ def _region_reason(nodes, candidate):
     members = [nodes.get(name) for name in candidate.members]
     if root is None or any(member is None for member in members):
         return "graph_mismatch"
+    if isinstance(candidate.recipe, CopyRecipe) and members[-1].users:
+        return "escaping_copy"
+    if isinstance(candidate.recipe, SplitRecipe):
+        return None if len(members) == len(candidate.recipe.pieces) else "graph_mismatch"
+    if isinstance(candidate.recipe, RepeatedReadRecipe):
+        # Other users retain the original CPU view, including its aliases.
+        return None if len(members) == 2 else "graph_mismatch"
     member_set = set(members)
     if any(user not in member_set for member in members[:-1] for user in member.users):
         return "escaping_intermediate"
     return None
 
 
-def _insert_transfer(graph, root, tail, compiled, handle, device, parameters=(), index=None, lookup=None):
+def _insert_broadcast(graph, root, members, compiled, handle, device):
     import torch
-    from .ops import OP, TYPED_OP, INDEX_SELECT_OP
+    from .ops import BROADCAST_OP
 
+    view, transfer = members
+    recipe = compiled.recipe
+    compact = [d.value for d in recipe.source.shape]
+    with graph.inserting_before(transfer):
+        if recipe.scalar:
+            root = graph.call_function(torch.ops.aten.view.default, (root, compact))
+        backing = graph.call_function(BROADCAST_OP, ([root], handle, compact, device))
+        repeated = graph.call_function(torch.ops.aten.as_strided.default,
+                                       (backing, list(compiled.tiles), list(compiled.reads), 0))
+        # Admission proves the write map is exactly contiguous. Clone gives
+        # the result fresh storage even if no compute consumer is fused.
+        dense = graph.call_function(torch.ops.aten.clone.default, (repeated,),
+                                    {"memory_format": torch.contiguous_format})
+        if compiled.tiles != recipe.shape:
+            # The dense temporary has no other users. Collapse tile axes
+            # without exposing a view of the backing or allocating again.
+            dense = graph.call_function(torch.ops.aten._unsafe_view.default, (dense, list(recipe.shape)))
+    transfer.replace_all_uses_with(dense)
+    graph.erase_node(transfer)
+    if not view.users:
+        graph.erase_node(view)
+
+
+def _insert_unbind(graph, root, members, compiled, handle, device):
+    import torch
+    from .ops import UNBIND_OP
+
+    tail = members[-1]
+    shape = [d.value for d in compiled.recipe.view_shape]
+    views = {}
+    with graph.inserting_before(members[0]):
+        packed_shape = [d.value for d in compiled.recipe.source.shape]
+        backing = graph.call_function(UNBIND_OP, ([root], handle, packed_shape, device))
+        backing.meta = dict(members[0].meta)
+
+        def view(index):
+            index %= len(compiled.offsets)
+            if index not in views:
+                views[index] = graph.call_function(
+                    torch.ops.aten.as_strided.default,
+                    (backing, shape, list(compiled.strides), compiled.offsets[index]))
+            return views[index]
+
+        for user in list(tail.users):
+            if user.op != 'output':
+                result = view(user.args[1])
+                result.meta = dict(user.meta)
+                user.replace_all_uses_with(result)
+                graph.erase_node(user)
+        if tail.users:
+            constructor = list if tail.target is torch.ops.aten.unbind.int else tuple
+            outputs = [view(i) for i in range(len(compiled.offsets))]
+            tail.replace_all_uses_with(graph.call_function(constructor, (outputs,)))
+    for member in reversed(members):
+        graph.erase_node(member)
+
+
+def _insert_split(graph, root, members, recipe, handle, device):
+    from .ops import SPLIT_OP
+
+    views = list(dict.fromkeys(member.args[0] for member in members))
+    split = views[0].args[0]
+    sizes = [recipe.sizes[i] for i in recipe.pieces]
+    with graph.inserting_before(members[0]):
+        args = (root, handle, recipe.axis, sizes, device)
+        outputs = graph.call_function(SPLIT_OP, (*args, True) if recipe.drop_axis else args)
+        for i, member in enumerate(members):
+            result = graph.call_function(operator.getitem, (outputs, i))
+            result.meta = dict(member.meta)
+            member.replace_all_uses_with(result)
+    for node in [*members, *views, split]:
+        if not node.users:
+            graph.erase_node(node)
+
+
+def _insert_transfer(graph, root, tail, compiled, handle, device, parameters=(), index=None):
+    import torch
+    from .ops import OP, TYPED_OP, INDEX_SELECT_OP, STACK_OP, CONCAT_OP, COPY_OP
+
+    if isinstance(compiled.recipe, CopyRecipe):
+        # Keep the factory and every post-write use of its tensor. Only the
+        # dead copy_ results and their private views may be erased.
+        return graph.call_function(COPY_OP, (root, list(parameters), handle))
+
+    if isinstance(compiled.recipe, PlacementRecipe):
+        shape = [d.value for d in compiled.recipe.destination.shape]
+        target = CONCAT_OP if isinstance(compiled.recipe, ConcatRecipe) else STACK_OP
+        node = graph.call_function(target, ([root, *parameters], handle, shape, torch.device(device)))
+        node.meta = dict(tail.meta)
+        return node
+
+    size_count = len(compiled.recipe.size_inputs)
+    sizes, parameters = parameters[:size_count], parameters[size_count:]
     symbol_nodes = {}
     for source in compiled.symbol_sources:
+        if source.operand == 'size':
+            symbol_nodes[source.name] = sizes[source.axis]
+            continue
         operand = index if source.operand == 'indices' else root
         symbol_nodes[source.name] = graph.call_function(torch.ops.aten.sym_size.int, (operand, source.axis))
 
@@ -485,8 +691,6 @@ def _insert_transfer(graph, root, tail, compiled, handle, device, parameters=(),
     destination = compiled.logical_destination
     out_shape = [emit(dim) for dim in destination.shape]
     out_strides = [emit(dim) for dim in destination.strides]
-    if lookup is not None:
-        out_shape, out_strides = list(lookup.shape), list(lookup.strides)
     if index is not None:
         node = graph.call_function(
             INDEX_SELECT_OP,

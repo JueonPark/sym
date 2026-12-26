@@ -20,6 +20,9 @@
 namespace mlir {
 namespace reloc {
 
+/// Number of elements in a positive static shape with an i64 byte span.
+std::optional<int64_t> staticElementCount(sym::SymbolicTensorType type);
+
 //===----------------------------------------------------------------------===//
 // Compact expression syntax (moved to sym, issue #31)
 //===----------------------------------------------------------------------===//
