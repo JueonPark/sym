@@ -4,7 +4,7 @@ import hashlib
 import json
 
 from .artifact import _exact_keys, _integer, _validate_base
-from .recipe import BroadcastRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, UnbindRecipe
+from .recipe import RepeatedReadRecipe, RepeatRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, UnbindRecipe
 
 
 @dataclass(frozen=True)
@@ -99,9 +99,10 @@ class UnbindArtifact:
 
 @dataclass(frozen=True)
 class BroadcastArtifact:
-    recipe: BroadcastRecipe
+    recipe: RepeatedReadRecipe
     plan: bytes
     layout: object
+    tiles: tuple
     reads: tuple
     writes: tuple
     manifest: dict
@@ -111,12 +112,26 @@ def _check_broadcast(recipe, mapping):
     from .symbolic import Const, broadcast_shape, dense_strides
 
     src = tuple(d.value for d in recipe.source.shape)
-    shape = broadcast_shape(src, recipe.shape, 4 if recipe.source.dtype == "float32" else 2)
+    shape = recipe.shape
     padded = (1,) * (len(shape) - len(src)) + src
     strides = dense_strides(tuple(map(Const, padded)))
-    reads = [s.value if n == m else 0 for s, n, m in zip(strides, padded, shape)]
-    writes = [s.value for s in dense_strides(tuple(map(Const, shape)))]
-    expected = dict(shape=list(shape), reads=reads, writes=writes)
+    expected = dict(shape=list(shape))
+    if isinstance(recipe, RepeatRecipe):
+        tiles, reads = [], []
+        for n, stride, factor in zip(padded, strides, recipe.factors):
+            # Reconstruct the quotient and remainder axes independently.
+            if factor > 1:
+                tiles.append(factor)
+                reads.append(0)
+            if n > 1 or factor == 1:
+                tiles.append(n)
+                reads.append(stride.value)
+        expected["tiles"] = tiles
+    else:
+        tiles = broadcast_shape(src, shape, 4 if recipe.source.dtype == "float32" else 2)
+        reads = [s.value if n == m else 0 for s, n, m in zip(strides, padded, shape)]
+    expected["reads"] = reads
+    expected["writes"] = [s.value for s in dense_strides(tuple(map(Const, tiles)))]
     if _canonical(mapping) != _canonical(expected):
         raise RuntimeError("broadcast map disagrees with the recipe")
 
@@ -125,8 +140,9 @@ def _decode_backing(recipe, mlir, plan, manifest):
     import pyreloc
     from .artifact import _admit
 
-    broadcast = isinstance(recipe, BroadcastRecipe)
-    _validate_base(manifest, (9 if broadcast else 8, 0))
+    broadcast = isinstance(recipe, RepeatedReadRecipe)
+    schema = 10 if isinstance(recipe, RepeatRecipe) else 9 if broadcast else 8
+    _validate_base(manifest, (schema, 0))
     layout = dict(manifest)
     views = layout.pop("broadcast" if broadcast else "views")
     src = recipe.source
@@ -140,7 +156,8 @@ def _decode_backing(recipe, mlir, plan, manifest):
     direct = pyreloc.PlacementLayout.bind_backing(bound, [d.value for d in src.shape])
     if broadcast:
         _check_broadcast(recipe, views)
-        return BroadcastArtifact(recipe, plan, direct, tuple(views["reads"]), tuple(views["writes"]), manifest)
+        return BroadcastArtifact(recipe, plan, direct, tuple(views.get("tiles", views["shape"])),
+                                 tuple(views["reads"]), tuple(views["writes"]), manifest)
 
     strides = [src.strides[d].value for d in recipe.order]
     step = strides.pop(recipe.axis)
@@ -184,7 +201,7 @@ def admit_placement(recipe, mlir, plan, manifest):
     from .artifact import UnsupportedRecipe
 
     try:
-        if isinstance(recipe, (BroadcastRecipe, UnbindRecipe)):
+        if isinstance(recipe, (RepeatedReadRecipe, UnbindRecipe)):
             return _decode_backing(recipe, mlir, plan, manifest)
         if isinstance(recipe, SplitRecipe):
             return _decode_split(recipe, mlir, plan, manifest)

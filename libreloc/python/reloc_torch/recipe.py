@@ -214,6 +214,26 @@ class BroadcastRecipe:
     shape: tuple[int, ...]
     scalar: bool = False
     direction = "h2d"
+    kind = "broadcast"
+
+
+@dataclass(frozen=True)
+class RepeatRecipe:
+    """A compact H2D followed by a periodic read into fresh dense storage."""
+    source: TensorSpec
+    factors: tuple[int, ...]
+    scalar: bool = False
+    direction = "h2d"
+    kind = "repeat"
+
+    @property
+    def shape(self):
+        from .symbolic import repeat_shape
+        return repeat_shape(tuple(d.value for d in self.source.shape), self.factors,
+                            _TENSOR_DTYPES[self.source.dtype] // 8)
+
+
+RepeatedReadRecipe = BroadcastRecipe | RepeatRecipe
 
 
 @dataclass(frozen=True)

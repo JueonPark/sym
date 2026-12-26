@@ -1,4 +1,4 @@
-"""Compare compact and expanded H2D copies with the same dense output."""
+"""Compare broadcast and repeat H2D copies with the same dense output."""
 import argparse
 import json
 
@@ -21,15 +21,26 @@ def destination_side(x):
     return x.to("cuda:0").expand(16, -1, -1).contiguous()
 
 
-def request(x, bias):
-    return (transfer(x) + bias).relu()
+def repeat_transfer(x):
+    return x.repeat(2, 4, 4).to("cuda:0")
 
 
-def compare(fn, args, profile):
+def repeat_destination(x):
+    return x.to("cuda:0").repeat(2, 4, 4)
+
+
+def request(x, bias, move):
+    return (move(x) + bias).relu()
+
+
+def compare(fn, args, profile, kind):
     expected = fn(*args)
     arms = ["eager", "inductor", "sym"]
     if fn is transfer:
         arms.extend(["source", "destination"])
+    elif fn is repeat_transfer:
+        # Eager repeat already materializes the CPU control.
+        arms.append("destination")
     for arm in arms:
         torch._dynamo.reset()
         backend = RelocBackend(compute_backend="inductor")
@@ -46,7 +57,8 @@ def compare(fn, args, profile):
                 run = torch.compile(fn, backend="inductor" if arm == "inductor" else capture,
                                     dynamic=False, fullgraph=True)
             else:
-                run = {"eager": fn, "source": source_side, "destination": destination_side}[arm]
+                destination = repeat_destination if kind == "repeat" else destination_side
+                run = {"eager": fn, "source": source_side, "destination": destination}[arm]
             return run(*args)
 
         run = None
@@ -59,11 +71,11 @@ def compare(fn, args, profile):
             stats = backend.stats()
             if arm == "sym":
                 assert stats["dynamo_compiles"] == stats["replaced_regions"] == 1
-                assert stats["folded_executions"] == stats["broadcast_transfers"] == 24
-                assert stats["broadcast_payload_bytes"] == 24 * args[0].nbytes
+                assert stats["folded_executions"] == stats[kind + "_transfers"] == 24
+                assert stats[kind + "_payload_bytes"] == 24 * args[0].nbytes
                 assert not stats["fallbacks"]
             events = device_events(lambda: run(*args)) if profile else None
-            print(json.dumps(dict(case=fn.__name__, arm=arm, cold_ms=cold, **measurements,
+            print(json.dumps(dict(case=fn.__name__, kind=kind, arm=arm, cold_ms=cold, **measurements,
                                   source_bytes=args[0].nbytes, output_bytes=expected.nbytes,
                                   cuda_events=events, graphs=graphs, stats=stats)), flush=True)
         finally:
@@ -73,13 +85,20 @@ def compare(fn, args, profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--repeat", action="store_true", help="Tile two axes and prepend a batch axis")
     args = parser.parse_args()
-    torch.manual_seed(346)
+    torch.manual_seed(349 if args.repeat else 346)
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
-        x = torch.randn(1, 1024, 64)
-        bias = torch.randn(16, 1024, 64, device="cuda:0")
-        compare(transfer, (x,), args.profile)
-        compare(request, (x, bias), args.profile)
+        if args.repeat:
+            x = torch.randn(512, 64)
+            bias = torch.randn(2, 2048, 256, device="cuda:0")
+            move, kind = repeat_transfer, "repeat"
+        else:
+            x = torch.randn(1, 1024, 64)
+            bias = torch.randn(16, 1024, 64, device="cuda:0")
+            move, kind = transfer, "broadcast"
+        compare(move, (x,), args.profile, kind)
+        compare(request, (x, bias, move), args.profile, kind)
 
 
 if __name__ == "__main__":
