@@ -177,7 +177,8 @@ struct TypedRelocationPlan {
   std::vector<TypedFill> fills;
 };
 
-/// Wire v2: a data-dependent row selection followed by optional f32/f16 cast.
+/// Wire v2: vector indices select complete rows. Matrix indices gather one
+/// element per coordinate along axis 0 or 1. Both support an optional cast.
 /// The source is the physical feature store; indices are a separate operand.
 struct IndexedRelocationPlan {
   std::vector<std::string> symbols;
@@ -186,6 +187,8 @@ struct IndexedRelocationPlan {
   TensorDesc result;
   uint32_t axis = 0;
   NumericPolicyKind policy = NumericPolicyKind::Exact;
+  bool takeAlong = false; // Broadcast the other axis and wrap signed i64 IDs.
+  bool embedding = false; // Append the table width to the original ID shape.
 };
 
 } // namespace reloc

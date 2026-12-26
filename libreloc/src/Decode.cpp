@@ -3,6 +3,7 @@
 #include "reloc/Decode.h"
 #include "reloc/TypedValue.h"
 #include "reloc/Version.h"
+#include "reloc/Window.h"
 
 #include <cmath>
 #include <cstring>
@@ -959,16 +960,57 @@ validateIndexedPlan(const IndexedRelocationPlan &plan) {
       if (e.size() == 1 && e[0].op == ExprOp::PushConst && e[0].value <= 0)
         return "indexed plan extents must be positive";
   }
-  if (plan.axis != 0 || plan.indices.extents.size() != 1 ||
+  const bool gather = !plan.embedding && plan.indices.extents.size() == 2;
+  if (plan.embedding &&
+      (plan.axis != 0 || plan.takeAlong || plan.source.extents.size() != 2 ||
+       plan.result.extents.size() != plan.indices.extents.size() + 1))
+    return "embedding requires a matrix table, axis 0 and one result axis "
+           "after the IDs";
+  if (plan.takeAlong && (!gather || plan.indices.elementType.bitwidth != 64))
+    return "take_along_dim requires matrix i64 indices";
+  if (gather && (plan.axis > 1 || plan.source.extents.size() != 2))
+    return "gather requires a matrix source and axis 0 or 1";
+  if ((!gather && !plan.embedding &&
+       (plan.axis != 0 || plan.indices.extents.size() != 1)) ||
       plan.indices.elementType.kind != ElementTypeKind::Integer ||
       (plan.indices.elementType.bitwidth != 32 &&
        plan.indices.elementType.bitwidth != 64))
-    return "indexed plan requires axis 0 and rank-one i32/i64 indices";
-  if (plan.source.extents.size() != plan.result.extents.size())
+    return "indexed plan requires i32/i64 indices and a valid axis";
+  if (!plan.embedding &&
+      plan.source.extents.size() != plan.result.extents.size())
     return "indexed plan source/result rank mismatch";
   for (size_t i = 0; i < plan.result.extents.size(); ++i) {
     const auto &a = plan.result.extents[i];
-    const auto &b = i == 0 ? plan.indices.extents[0] : plan.source.extents[i];
+    if (plan.embedding) {
+      const auto &expected = i < plan.indices.extents.size()
+                                 ? plan.indices.extents[i]
+                                 : plan.source.extents[1];
+      if (a.size() == 1 && expected.size() == 1 &&
+          a[0].op == ExprOp::PushConst && expected[0].op == ExprOp::PushConst &&
+          a[0].value != expected[0].value)
+        return "embedding result extent mismatch";
+      continue;
+    }
+    const auto &b =
+        gather || i == 0 ? plan.indices.extents[i] : plan.source.extents[i];
+    const auto &src = plan.source.extents[i];
+    if (plan.takeAlong && i != plan.axis) {
+      // Symbolic compatibility is checked again with concrete bindings.
+      if (b.size() == 1 && src.size() == 1 && b[0].op == ExprOp::PushConst &&
+          src[0].op == ExprOp::PushConst) {
+        auto x = src[0].value, y = b[0].value;
+        if (x != y && x != 1 && y != 1)
+          return "incompatible take_along_dim broadcast";
+        if (a.size() == 1 && a[0].op == ExprOp::PushConst &&
+            a[0].value != std::max(x, y))
+          return "take_along_dim result extent mismatch";
+      }
+      continue;
+    }
+    if (gather && i != plan.axis && b.size() == 1 && src.size() == 1 &&
+        b[0].op == ExprOp::PushConst && src[0].op == ExprOp::PushConst &&
+        b[0].value > src[0].value)
+      return "gather exceeds the non-selected source dimension";
     if (a.size() == 1 && b.size() == 1 && a[0].op == ExprOp::PushConst &&
         b[0].op == ExprOp::PushConst && a[0].value != b[0].value)
       return "indexed plan result extent mismatch";
@@ -996,6 +1038,11 @@ IndexedDecodeResult decodeIndexedPlan(const uint8_t *data, size_t size) {
       !parseTensorDesc(reader, plan.symbols.size(), plan.result) ||
       !reader.readU32(plan.axis))
     return reader.error();
+  constexpr uint32_t takeAlongFlag = 1u << 31;
+  plan.takeAlong = (plan.axis & takeAlongFlag) != 0;
+  constexpr uint32_t embeddingFlag = 1u << 30;
+  plan.embedding = (plan.axis & embeddingFlag) != 0;
+  plan.axis &= ~(takeAlongFlag | embeddingFlag);
   uint8_t policy = 0;
   if (!reader.readU8(policy))
     return reader.error();
@@ -1009,6 +1056,67 @@ IndexedDecodeResult decodeIndexedPlan(const uint8_t *data, size_t size) {
     return reader.error();
   }
   return plan;
+}
+
+std::variant<WindowProgram, DecodeError, BindError>
+WindowProgram::load(const uint8_t *data, size_t size) {
+  ByteReader reader(data, size);
+  std::vector<std::string> symbols;
+  uint32_t inputs, count;
+  if (!parseHeader(reader, data, kWindowWireFormatVersion, symbols) ||
+      !reader.readCount(inputs, "input count") ||
+      !reader.readCount(count, "window count"))
+    return reader.error();
+  // Each record needs a slot, base, rank, at least one extent, length
+  // and an embedded header. All source slots must be used.
+  if (!symbols.empty() || !inputs || inputs > count ||
+      count > reader.remaining() / 40)
+    return DecodeError{reader.offset(), "invalid static window signature"};
+  WindowProgram program;
+  program.sources.resize(inputs);
+  for (uint32_t i = 0; i < count; ++i) {
+    WindowResult result{};
+    uint32_t rank, length;
+    if (!reader.readU32(result.input) || !reader.readI64(result.base) ||
+        !reader.readCount(rank, "window rank"))
+      return reader.error();
+    if (result.input >= inputs || result.base < 0 || !rank || rank > 64)
+      return DecodeError{reader.offset(), "invalid window input, base or rank"};
+    result.tensor.shape.resize(rank);
+    for (auto &extent : result.tensor.shape)
+      if (!reader.readI64(extent))
+        return reader.error();
+    if (!reader.readCount(length, "window plan length"))
+      return reader.error();
+    const auto start = reader.offset();
+    const auto version = peekWireVersion(data + start, length);
+    std::optional<std::string> error;
+    if (version == kWireFormatVersion) {
+      auto decoded = decodePlan(data + start, length);
+      if (auto *e = std::get_if<DecodeError>(&decoded))
+        return DecodeError{start + e->offset, e->message};
+      error = program.append(std::move(result),
+                             std::get<RelocationPlan>(decoded), nullptr);
+    } else if (version == kTypedWireFormatVersion) {
+      auto decoded = decodeTypedPlan(data + start, length);
+      if (auto *e = std::get_if<DecodeError>(&decoded))
+        return DecodeError{start + e->offset, e->message};
+      auto &plan = std::get<TypedRelocationPlan>(decoded);
+      result.typed = true;
+      error = program.append(std::move(result), plan.layout, &plan);
+    } else
+      return DecodeError{start, "expected embedded layout or typed plan"};
+    if (error)
+      return BindError{*error};
+    if (!reader.skip(length))
+      return reader.error();
+  }
+  if (reader.remaining())
+    return DecodeError{reader.offset(), "trailing window data"};
+  for (const auto &source : program.sources)
+    if (!source.width)
+      return BindError{"unused window input"};
+  return program;
 }
 
 } // namespace reloc

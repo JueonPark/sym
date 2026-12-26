@@ -54,7 +54,10 @@ def test_pending_h2d_consumer_event_and_owned_inputs(compiler, cuda_device):
             output, = handle.wait_stream()
             actual = output + 1
             handle.release()
-        assert torch.equal(actual.cpu(), expected + 1)
+            # release() records an event without making the default stream
+            # wait. Enqueue the readback after the add on the same stream.
+            actual_cpu = actual.cpu()
+        assert torch.equal(actual_cpu, expected + 1)
         assert handle.done()
         handle.close()
         gc.collect()

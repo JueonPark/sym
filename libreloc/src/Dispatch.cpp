@@ -194,9 +194,8 @@ std::optional<TransferError> checkView(const Program &program,
     return std::nullopt;
   }
   if (isSource && program.indexedSourceRows) {
-    auto extents = program.plan.sourceExtents;
-    extents.front() = program.indexedSourceRows;
-    if (direction != TransferDirection::HostToDevice || view.extents != extents)
+    if (direction != TransferDirection::HostToDevice ||
+        view.extents != program.indexedSourceExtents)
       return fail("plan_mismatch",
                   "indexed source requires the prepared host row shape");
     return std::nullopt; // viewSpanBytes already proved the full allocation.
@@ -1235,11 +1234,13 @@ DispatchRequest makeRequest(const Program &program, const BufferView &source,
   report.placementReason = choice.reason;
   report.method = choice.row.method;
   report.wireBoundary = choice.row.wireBoundary;
-  report.sourceBytes = program.indexedSourceRows
-                           ? program.indexedSourceRows *
-                                 program.indexedRowElements *
-                                 typed::widthAt(program, 0)
-                           : program.plan.sourceBytes;
+  report.sourceBytes =
+      program.indexedSourceRows
+          ? program.indexedSourceRows *
+                (program.gatherAxis >= 0 ? program.gatherColumns
+                                         : program.indexedRowElements) *
+                typed::widthAt(program, 0)
+          : program.plan.sourceBytes;
   report.wireBytes = choice.row.wireBytes;
   report.destinationBytes = program.plan.destinationBytes;
   report.parameterBytes = program.plan.parameterBytes;
@@ -1274,8 +1275,23 @@ prepareIndexSelect(const IndexedBoundPlan &bound, const BufferView &source) {
   if (bound.sourceExtents.empty() || bound.indices.empty())
     return fail("plan_mismatch",
                 "indexed binding requires nonempty source and indices");
+  // An embedding's logical result may have more axes than the table.
+  program.indexedSourceExtents = bound.sourceExtents;
   program.indexedSourceRows = bound.sourceExtents.front();
   program.indexedRowElements = bound.rowElements;
+  if (bound.gatherAxis >= 0) {
+    if (bound.gatherAxis > 1 || bound.sourceExtents.size() != 2 ||
+        bound.selected.resultExtents.size() != 2 || bound.rowElements != 1)
+      return fail("plan_mismatch", "expected a matrix gather binding");
+    program.gatherAxis = bound.gatherAxis;
+    program.gatherColumns = bound.sourceExtents[1];
+    program.broadcastIndices =
+        static_cast<int64_t>(bound.indices.size()) != program.plan.layout.L;
+    if (program.broadcastIndices &&
+        static_cast<int64_t>(bound.indices.size()) !=
+            bound.selected.resultExtents[bound.gatherAxis])
+      return fail("plan_mismatch", "invalid compact matrix index count");
+  }
   program.rowIndices = bound.indices;
   if (auto error =
           checkView(program, source, true, TransferDirection::HostToDevice))

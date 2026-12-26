@@ -733,33 +733,59 @@ IndexedBindResult bindIndexed(const IndexedRelocationPlan &plan,
       indices.elementType.kind != plan.indices.elementType.kind ||
       indices.elementType.bitwidth != plan.indices.elementType.bitwidth)
     return BindError{"index operand dtype/extents do not match the plan"};
+  const bool gather = !plan.embedding && indexExtents.size() == 2;
   auto selectedShape = bound.sourceExtents;
-  selectedShape[0] = indexExtents[0];
+  int64_t indexCount = 1;
+  for (int64_t extent : indexExtents)
+    if (!mulOk(indexCount, extent, indexCount))
+      return BindError{"index count overflow"};
+  if (plan.embedding) {
+    selectedShape = indexExtents;
+    selectedShape.push_back(bound.sourceExtents[1]);
+  } else if (gather) {
+    auto other = 1 - plan.axis;
+    int64_t src = bound.sourceExtents[other], ids = indexExtents[other];
+    if (plan.takeAlong) {
+      if (src != ids && src != 1 && ids != 1)
+        return BindError{"incompatible take_along_dim broadcast"};
+    } else if (ids > src) {
+      return BindError{"gather exceeds the non-selected source dimension"};
+    }
+    selectedShape = indexExtents;
+    if (plan.takeAlong)
+      selectedShape[other] = std::max(src, ids);
+    bound.gatherAxis = static_cast<int>(plan.axis);
+  } else {
+    selectedShape[0] = indexExtents[0];
+  }
   if (selectedShape != out.resultExtents)
     return BindError{"indexed result shape does not match source and indices"};
+  int64_t rowCount = indexCount;
+  if (plan.takeAlong && !mulOk(selectedShape[0], selectedShape[1], rowCount))
+    return BindError{"take_along_dim result size overflow"};
   int64_t indexBytes;
   const uint32_t indexWidth = typed::byteWidth(indices.elementType);
-  if (!mulOk(indexExtents[0], indexWidth, indexBytes) ||
+  if (!mulOk(indexCount, indexWidth, indexBytes) ||
       static_cast<uint64_t>(indexBytes) != indexDataBytes)
     return BindError{"index operand byte size mismatch or overflow"};
-  bound.rowElements = 1;
+  int64_t physicalRow = 1;
   for (size_t i = 1; i < bound.sourceExtents.size(); ++i)
-    if (!mulOk(bound.rowElements, bound.sourceExtents[i], bound.rowElements))
+    if (!mulOk(physicalRow, bound.sourceExtents[i], physicalRow))
       return BindError{"indexed row size overflow"};
+  bound.rowElements = gather ? 1 : physicalRow;
   out.sourceType = plan.source.elementType;
   out.resultType = plan.result.elementType;
   int64_t physicalElements, physicalBytes, elements;
-  if (!mulOk(bound.sourceExtents[0], bound.rowElements, physicalElements) ||
+  if (!mulOk(bound.sourceExtents[0], physicalRow, physicalElements) ||
       !mulOk(physicalElements, typed::byteWidth(out.sourceType),
              physicalBytes) ||
-      !mulOk(indexExtents[0], bound.rowElements, elements) ||
+      !mulOk(rowCount, bound.rowElements, elements) ||
       !mulOk(elements, typed::byteWidth(out.sourceType), out.sourceBytes) ||
       !mulOk(elements, typed::byteWidth(out.resultType), out.destinationBytes))
     return BindError{"indexed tensor size overflow"};
-  const int64_t rowCount = indexExtents[0];
-  const int64_t sourceRows = bound.sourceExtents[0];
+  const int64_t sourceRows = bound.sourceExtents[plan.axis];
   const auto *raw = static_cast<const uint8_t *>(indexData);
-  bound.indices.resize(static_cast<size_t>(rowCount));
+  bound.indices.resize(static_cast<size_t>(indexCount));
   bool inRange = true;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
   // Native little-endian widths decode with one copy; the range check stays
@@ -769,7 +795,7 @@ IndexedBindResult bindIndexed(const IndexedRelocationPlan &plan,
     for (int64_t value : bound.indices)
       inRange &= value >= 0 && value < sourceRows;
   } else if (indexWidth == 4 && indices.elementType.bitwidth == 32) {
-    for (int64_t i = 0; i < rowCount; ++i) {
+    for (int64_t i = 0; i < indexCount; ++i) {
       int32_t value;
       std::memcpy(&value, raw + i * 4, 4);
       bound.indices[static_cast<size_t>(i)] = value;
@@ -778,7 +804,7 @@ IndexedBindResult bindIndexed(const IndexedRelocationPlan &plan,
   } else
 #endif
   {
-    for (int64_t i = 0; i < rowCount; ++i) {
+    for (int64_t i = 0; i < indexCount; ++i) {
       uint64_t bits = 0;
       for (uint32_t b = 0; b < indexWidth; ++b)
         bits |= uint64_t(raw[i * indexWidth + b]) << (8 * b);
@@ -787,14 +813,24 @@ IndexedBindResult bindIndexed(const IndexedRelocationPlan &plan,
       inRange &= value >= 0 && value < sourceRows;
     }
   }
-  if (!inRange)
+  if (!inRange && plan.takeAlong) {
+    // Torch 2.14 applies remainder for explicit dim. Only the compact
+    // snapshot needs normalization, even when many outputs share an ID.
+    for (auto &id : bound.indices) {
+      id %= sourceRows;
+      if (id < 0)
+        id += sourceRows;
+    }
+  } else if (!inRange)
     return BindError{
-        "index_out_of_range: index_select row is outside the source"};
+        gather ? "index_out_of_range: gather index is outside the selected "
+                 "dimension"
+               : "index_out_of_range: selected row is outside the source"};
   out.sourceExtents = selectedShape;
   out.parameterBytes = indexBytes;
   // Preserve selected-row boundaries for the typed staging scheduler. A
   // flattened affine identity would allow a chunk to split an indexed row.
-  out.layout.extents = {indexExtents[0], bound.rowElements};
+  out.layout.extents = {rowCount, bound.rowElements};
   out.layout.srcStrides = {bound.rowElements, 1};
   out.layout.dstStrides = {bound.rowElements, 1};
   out.layout.perm = {0, 1};

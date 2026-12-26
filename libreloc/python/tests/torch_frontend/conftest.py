@@ -77,6 +77,7 @@ class CountingRuntime:
     """
 
     capability_identity = "cpu-test-adapter/1"
+    execution_kind = "native"  # calls pyreloc.relocate
 
     def __init__(self, *, fail_execution=None):
         self.executions = 0
@@ -221,25 +222,3 @@ def h2d_record():
         aliases_source=False,
         layout_history=(),
     )
-
-
-@pytest.fixture
-def capture_upload():
-    """Propagate a no-argument .cuda() without a CUDA build of Torch."""
-    import torch
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
-    class Propagate(FakeTensorProp):
-        def call_method(self, target, args, kwargs):
-            # Tensor.cuda() checks the build before reaching fake dispatch.
-            # Evaluate its metadata with ATen and keep the original FX call.
-            if target == "cuda" and len(args) == 1 and not kwargs:
-                return torch.ops.aten._to_copy.default(args[0], device=torch.device("cuda"))
-            return super().call_method(target, args, kwargs)
-
-    def capture(fn, args):
-        gm = torch.fx.symbolic_trace(fn)
-        Propagate(gm).propagate(*args)
-        return gm
-
-    return capture

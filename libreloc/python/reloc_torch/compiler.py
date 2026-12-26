@@ -1,4 +1,5 @@
 """Subprocess bridge for the supported R1/C3 relocation-plan exporter."""
+import functools
 import hashlib
 import os
 from pathlib import Path
@@ -92,6 +93,12 @@ class CompilerClient:
         return self._binary_digest if self.canonicalize else self._binary_digest + "+no-canonicalize"
 
     def compile(self, recipe):
+        from .recipe import RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe
+        if isinstance(recipe, (RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
+            from .window_artifact import admit_placement
+            mlir = emit_mlir(recipe).encode()
+            plan, manifest = self._export(mlir, ["--windows"])
+            return admit_placement(recipe, mlir, plan, manifest)
         if self._store is None:
             return self._compile(recipe)
         identity = self._content_identity()
@@ -107,8 +114,38 @@ class CompilerClient:
             raise RuntimeError("compiler changed during cache lookup; retry preparation")
         return result
 
+    def compile_windows(self, mlir):
+        """Compile static window MLIR with a separate, bounded in-memory cache."""
+        if not isinstance(mlir, bytes):
+            raise TypeError("window MLIR must be bytes")
+        if not hasattr(self, "_window_cache"):
+            self._window_cache = functools.lru_cache(maxsize=16)(self._compile_windows)
+        identity = self._content_identity()
+        result = self._window_cache(identity, mlir)
+        if identity != self._content_identity():
+            raise RuntimeError("compiler changed during window lookup")
+        return result
+
+    def _compile_windows(self, identity, mlir):
+        from .window_artifact import admit_windows
+        plan, manifest = self._export(mlir, ["--windows", "--typed"])
+        if identity != self._content_identity():
+            raise RuntimeError("compiler changed during window compilation")
+        return admit_windows(mlir, plan, manifest)
+
     def _compile(self, recipe):
         mlir = emit_mlir(recipe).encode("utf-8")
+        flags = []
+        if recipe.windowed:
+            flags.append("--windows")
+        if recipe.typed:
+            flags.append("--typed")
+        if recipe.indexed:
+            flags.append("--indexed")
+        plan, manifest = self._export(mlir, flags)
+        return _admit(recipe, mlir, plan, manifest)
+
+    def _export(self, mlir, flags):
         with tempfile.TemporaryDirectory(prefix="reloc-compile-") as directory:
             root = Path(directory)
             input_path = root / "recipe.mlir"
@@ -123,11 +160,7 @@ class CompilerClient:
                 "--manifest",
                 str(manifest_path),
             ]
-            if recipe.typed:
-                # Value transforms are opt-in, including a cast after selection.
-                arguments.append("--typed")
-            if recipe.indexed:
-                arguments.append('--indexed')
+            arguments.extend(flags)
             if not self.canonicalize:
                 arguments.append('--no-canonicalize')
             try:
@@ -150,7 +183,7 @@ class CompilerClient:
                 raise RuntimeError("compiler succeeded without a complete plan/manifest pair")
             plan = plan_path.read_bytes()
             manifest = _read_manifest(manifest_path)
-        return _admit(recipe, mlir, plan, manifest)
+        return plan, manifest
 
 
 __all__ = ("CompilerClient", "CompiledRecipe", "UnsupportedRecipe")

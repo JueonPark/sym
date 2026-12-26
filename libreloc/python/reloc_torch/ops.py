@@ -1,4 +1,4 @@
-"""Functional relocation custom ops with exact, metadata-only fake kernels.
+"""Relocation custom ops with exact, metadata-only fake kernels.
 
 ``reloc_torch::transfer`` (T3) is the layout-only op: output dtype equals the
 source dtype. ``reloc_torch::typed_transfer`` (C4, issue #144) carries a
@@ -143,6 +143,80 @@ def _define_index_select():
     return index_select_transfer
 
 
+def _define_split():
+    name = 'reloc_torch::split_transfer'
+    existing = compat.existing_custom_op(name)
+    if existing is not None:
+        return existing
+
+    @library.custom_op(name, mutates_args=(), schema=(
+        '(Tensor src, str handle, int axis, int[] sizes, Device device, bool drop_axis=False) -> Tensor[]'
+    ))
+    def split(src, handle, axis, sizes, device, drop_axis=False):
+        from .transport import execute_split
+        return execute_split(lookup_handle(handle), src, axis, sizes, torch.device(device), drop_axis)
+
+    @split.register_fake
+    def split_fake(src, handle, axis, sizes, device, drop_axis=False):
+        shape = list(src.shape)
+        outputs = []
+        for size in sizes:
+            shape[axis] = size
+            result = shape[:axis] + shape[axis + 1:] if drop_axis else shape
+            outputs.append(torch.empty(result, dtype=src.dtype, device=device))
+        return outputs
+
+    split.register_autograd(_no_backward, setup_context=_reject_autograd)
+    return split
+
+
+def _define_placement(name):
+    existing = compat.existing_custom_op(name)
+    if existing is not None:
+        return existing
+
+    @library.custom_op(name, mutates_args=(), schema=(
+        '(Tensor[] sources, str handle, SymInt[] out_shape, Device device) -> Tensor'
+    ))
+    def placement(sources, handle, out_shape, device):
+        from .transport import execute_placement
+        return execute_placement(lookup_handle(handle), sources, out_shape, torch.device(device))
+
+    @placement.register_fake
+    def placement_fake(sources, handle, out_shape, device):
+        return torch.empty(out_shape, dtype=sources[0].dtype, device=device)
+
+    placement.register_autograd(_no_backward, setup_context=_reject_autograd)
+    return placement
+
+
+# Declare the mutation explicitly and let the implementation own version
+# increments. custom_op would add one extra bump to replayed Torch copies.
+if not hasattr(torch.ops.reloc_torch, 'copy_regions_'):
+    library.define('reloc_torch::copy_regions_', '(Tensor(a!) dst, Tensor[] sources, str handle) -> ()')
+
+    @library.impl('reloc_torch::copy_regions_', 'default')
+    def _copy_regions(dst, sources, handle):
+        from .transport import execute_copies
+        execute_copies(lookup_handle(handle), dst, sources)
+
+    @library.register_fake('reloc_torch::copy_regions_')
+    def _copy_fake(dst, sources, handle):
+        return None
+
+
+copy_regions = torch.ops.reloc_torch.copy_regions_
+COPY_OP = torch.ops.reloc_torch.copy_regions_.default
+split_transfer = _define_split()
+SPLIT_OP = torch.ops.reloc_torch.split_transfer.default
+broadcast_backing = _define_placement('reloc_torch::broadcast_backing')
+BROADCAST_OP = torch.ops.reloc_torch.broadcast_backing.default
+unbind_backing = _define_placement('reloc_torch::unbind_backing')
+UNBIND_OP = torch.ops.reloc_torch.unbind_backing.default
+stack_transfer = _define_placement('reloc_torch::stack_transfer')
+concat_transfer = _define_placement('reloc_torch::concat_transfer')
+CONCAT_OP = torch.ops.reloc_torch.concat_transfer.default
+STACK_OP = torch.ops.reloc_torch.stack_transfer.default
 index_select_transfer = _define_index_select()
 INDEX_SELECT_OP = torch.ops.reloc_torch.index_select_transfer.default
 OP = torch.ops.reloc_torch.transfer.default
@@ -150,4 +224,6 @@ TYPED_OP = torch.ops.reloc_torch.typed_transfer.default
 
 
 __all__ = ("OP", "QUALIFIED_NAME", "SCHEMA", "TYPED_OP", "TYPED_QUALIFIED_NAME", "TYPED_SCHEMA",
-           "transfer", "typed_transfer", "INDEX_SELECT_OP", "index_select_transfer")
+           "transfer", "typed_transfer", "INDEX_SELECT_OP", "index_select_transfer",
+           "BROADCAST_OP", "broadcast_backing",
+           "UNBIND_OP", "unbind_backing", "SPLIT_OP", "split_transfer", "STACK_OP", "stack_transfer", "CONCAT_OP", "concat_transfer", "COPY_OP", "copy_regions")

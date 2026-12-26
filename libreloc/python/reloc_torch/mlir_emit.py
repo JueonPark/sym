@@ -1,6 +1,6 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
-from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, IndexSelect, Pad, Quantize, Reshape,
-                     Transpose)
+from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, INDEXED_OPERATIONS, Pad, Quantize, Reshape,
+                     InterleaveRecipe, RepeatedReadRecipe, RepeatRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, Transpose, Window)
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
 
@@ -70,12 +70,123 @@ def _quant(name, op, value):
     return text + f' policy {op.policy}'
 
 
-def emit_mlir(recipe):
+def emit_contract(contract):
+    """Emit the function attribute shared by single and multi-result IR."""
+    dtypes = {**_PARAM_DTYPES, 'int64': 'i64'}
+
+    def descriptor(spec):
+        layout = ''
+        if tuple(map(expression, spec.strides)) != dense_strides(spec.shape):
+            layout += f', strides = {_shape(spec.strides, quoted=True)}'
+        if expression(spec.offset) != Const(0):
+            layout += f', offset = {_expr(spec.offset, quoted=True)}'
+        return f'#reloc.tensor_desc<{_shape(spec.shape, quoted=True)}, {dtypes[spec.dtype]}{layout}>'
+
+    inputs = ', '.join(map(descriptor, contract.inputs))
+    outputs = ', '.join(map(descriptor, contract.outputs))
+    guards = ', '.join(
+        f'#reloc.guard<{g.predicate}, {_expr(g.lhs, quoted=True)}, {_expr(g.rhs, quoted=True)}>'
+        for g in contract.guards)
+    return f'#reloc.contract<inputs = [{inputs}], outputs = [{outputs}], guards = [{guards}]>'
+
+
+def _emit_unbind(recipe):
+    dtype = _DTYPES[recipe.source.dtype]
+    src = _type(recipe.source.shape, dtype)
+    count = recipe.count
+    types = ', '.join([_type(recipe.view_shape, dtype)] * count)
+    lhs = f'%parts:{count}' if count > 1 else '%parts'
+    values = ', '.join(f'%parts#{i}' for i in range(count)) if count > 1 else lhs
+    return (f'func.func @torch_relocation(%x: {src}) -> ({types}) {{\n'
+            f'  {lhs} = reloc.unbind %x order {list(recipe.order)} axis {recipe.axis} '
+            f': ({src}) -> ({types})\n'
+            f'  return {values} : {types}\n}}\n')
+
+
+def _emit_split(recipe):
+    dtype = _DTYPES[recipe.source.dtype]
+    src = _type(recipe.source.shape, dtype)
+    types = ', '.join(_type(spec.shape, dtype) for spec in recipe.destinations)
+    if recipe.drop_axis:
+        # Independent H2D copies consume a window at a fixed coordinate.
+        singleton = list(recipe.source.shape)
+        singleton[recipe.axis] = Const(1)
+        mid = _type(singleton, dtype)
+        lines = [f'func.func @torch_relocation(%x: {src}) -> ({types}) attributes '
+                 f'{{reloc.contract = {emit_contract(recipe.contract)}}} {{']
+        values = []
+        for i, (piece, dst) in enumerate(zip(recipe.pieces, recipe.destinations)):
+            lines.append(f'  %w{i} = reloc.window %x axis {recipe.axis} start {piece} '
+                         f'count 1 step 1 : {src} -> {mid}')
+            lines.append(f'  %v{i} = reloc.reshape %w{i} to {_shape(dst.shape)} : '
+                         f'{mid} -> {_type(dst.shape, dtype)}')
+            values.append(f'%v{i}')
+        lines.extend([f'  return {", ".join(values)} : {types}', '}'])
+        return '\n'.join(lines) + '\n'
+    count = len(recipe.pieces)
+    lhs = f'%parts:{count}' if count > 1 else '%parts'
+    values = ', '.join(f'%parts#{i}' for i in range(count)) if count > 1 else lhs
+    return (f'func.func @torch_relocation(%x: {src}) -> ({types}) attributes '
+            f'{{reloc.contract = {emit_contract(recipe.contract)}}} {{\n'
+            f'  {lhs} = reloc.split %x axis {recipe.axis} sizes {list(recipe.sizes)} '
+            f'pieces {list(recipe.pieces)} : ({src}) -> ({types})\n'
+            f'  return {values} : {types}\n}}\n')
+
+
+def _emit_placement(recipe):
+    dtype = _DTYPES[recipe.destination.dtype]
+    args = ', '.join(f'%x{i}: {_type(slot.source.shape, dtype)}'
+                     for i, slot in enumerate(recipe.slots))
+    result = _type(recipe.destination.shape, dtype)
+    lines = [f'func.func @torch_relocation({args}) -> {result} attributes '
+             f'{{reloc.contract = {emit_contract(recipe.contract)}}} {{']
+    values, types = [], []
+    for i, slot in enumerate(recipe.slots):
+        shape, value = slot.source.shape, f'%x{i}'
+        for j, op in enumerate(slot.operations):
+            target = operation_shape(shape, op)
+            lines.append(f'  %v{i}_{j} = reloc.pad {value} axis {op.axis} lo {_expr(op.lo)} '
+                         f'hi {_expr(op.hi)} value {_fill(op.fill)} : '
+                         f'{_type(shape, dtype)} -> {_type(target, dtype)}')
+            shape, value = target, f'%v{i}_{j}'
+        values.append(value)
+        types.append(_type(shape, dtype))
+    if isinstance(recipe, CopyRecipe):
+        origins = ', '.join(str(x) for origin in recipe.origins for x in origin)
+        name, attrs = 'copy_regions', f'origins [{origins}]'
+    else:
+        name, attrs = ('concat', f'axis {recipe.axis}') if isinstance(recipe, ConcatRecipe) else ('stack', 'axis 0')
+    lines.append(f'  %batch = reloc.{name} {", ".join(values)} {attrs} : ({", ".join(types)}) -> {result}')
+    lines.extend([f'  return %batch : {result}', '}'])
+    return '\n'.join(lines) + '\n'
+
+
+def emit_mlir(recipe, *, include_contract=True):
     """Emit one function retaining the destination's original logical shape.
 
     Layout-only recipes keep one dtype throughout; a typed recipe's dtype
     changes exactly at its value transforms and must end at the destination's.
     """
+    if isinstance(recipe, RepeatedReadRecipe):
+        if isinstance(recipe, InterleaveRecipe):
+            axis = '' if recipe.axis is None else f' axis {recipe.axis}'
+            operation = f'repeat_interleave %x count {recipe.count}{axis}'
+        elif isinstance(recipe, RepeatRecipe):
+            operation = f'repeat %x factors {list(recipe.factors)}'
+        else:
+            operation = 'broadcast %x'
+        dtype = _DTYPES[recipe.source.dtype]
+        src = _type(recipe.source.shape, dtype)
+        dst = _type(tuple(map(Const, recipe.shape)), dtype)
+        return (f'func.func @torch_relocation(%x: {src}) -> {dst} {{\n'
+                f'  %out = reloc.{operation} : {src} -> {dst}\n'
+                f'  return %out : {dst}\n}}\n')
+    if isinstance(recipe, UnbindRecipe):
+        return _emit_unbind(recipe)
+    if isinstance(recipe, SplitRecipe):
+        return _emit_split(recipe)
+    if isinstance(recipe, PlacementRecipe):
+        return _emit_placement(recipe)
     if recipe.source.dtype not in _DTYPES or recipe.destination.dtype not in _DTYPES:
         raise UnsupportedSymbolicExpr('unsupported dtype')
     if not recipe.typed and recipe.source.dtype != recipe.destination.dtype:
@@ -90,15 +201,22 @@ def emit_mlir(recipe):
     result_type = _type(recipe.destination.shape, _DTYPES[recipe.destination.dtype])
     index_type = None
     if recipe.indexed:
-        if (not isinstance(recipe.operations[0], IndexSelect) or len(recipe.operations) > 2
+        if (not isinstance(recipe.operations[0], INDEXED_OPERATIONS) or len(recipe.operations) > 2
                 or any(not isinstance(op, Cast) for op in recipe.operations[1:])):
-            raise UnsupportedSymbolicExpr('index_select must precede at most one cast')
+            raise UnsupportedSymbolicExpr('indexed selection must precede at most one cast')
         index = recipe.operations[0].indices
         if tuple(expression(s) for s in index.strides) != dense_strides(index.shape) or expression(index.offset) != Const(0):
             raise UnsupportedSymbolicExpr('index operand must describe a dense snapshot')
         index_type = _type(index.shape, {'int32': 'i32', 'int64': 'i64'}[index.dtype])
     extra = '' if index_type is None else f', %indices: {index_type}'
-    lines = [f'func.func @torch_relocation(%x: {source_type}{extra}) -> {result_type} {{']
+    if recipe.size_inputs:
+        if not include_contract:
+            raise UnsupportedSymbolicExpr("shape input requires a binding contract")
+        sizes = recipe.contract.inputs[1]
+        extra = f', %sizes: {_type(sizes.shape, "i64")} {{reloc.shape_input}}'
+    # The pre-contract spelling is used only to revalidate saved inputs.
+    attrs = f' attributes {{reloc.contract = {emit_contract(recipe.contract)}}}' if include_contract else ''
+    lines = [f'func.func @torch_relocation(%x: {source_type}{extra}) -> {result_type}{attrs} {{']
     value = '%x'
     operations = recipe.operations or (Transpose(tuple(range(len(current)))),)
     for index, op in enumerate(operations):
@@ -107,8 +225,10 @@ def emit_mlir(recipe):
         if target_dtype not in _DTYPES:
             raise UnsupportedSymbolicExpr('unsupported dtype')
         match op:
-            case IndexSelect(_, axis):
-                text = f'reloc.index_select {value}, %indices axis {axis}'
+            case Window(axis, start, count, step):
+                text = f'reloc.window {value} axis {axis} start {start} count {count} step {step}'
+            case _ if isinstance(op, INDEXED_OPERATIONS):
+                text = f'reloc.{op.kind} {value}, %indices axis {op.axis}'
             case Transpose(perm):
                 text = f'reloc.transpose {value} perm [{", ".join(map(str, perm))}]'
             case Reshape(_):
@@ -124,7 +244,7 @@ def emit_mlir(recipe):
             case _:
                 raise UnsupportedSymbolicExpr('unknown operation')
         next_value = f'%v{index}'
-        index_operand_type = f', {index_type}' if isinstance(op, IndexSelect) else ''
+        index_operand_type = f', {index_type}' if isinstance(op, INDEXED_OPERATIONS) else ''
         lines.append(f'  {next_value} = {text} : {_type(current, _DTYPES[current_dtype])}{index_operand_type}'
                      f' -> {_type(target, _DTYPES[target_dtype])}')
         value, current, current_dtype = next_value, target, target_dtype

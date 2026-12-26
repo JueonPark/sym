@@ -211,6 +211,7 @@ struct IndexedBoundPlan {
   std::vector<int64_t> sourceExtents;
   std::vector<int64_t> indices;
   int64_t rowElements = 0;
+  int gatherAxis = -1; // -1 selects complete rows.
 };
 using IndexedBindResult = std::variant<IndexedBoundPlan, BindError>;
 /// Bind a wire-v2 plan and snapshot its index operand. Checks descriptors,

@@ -46,6 +46,36 @@ enum : uint8_t { kParamNone = 0, kParamInline = 1, kParamBinding = 2 };
 class PlanEncoder {
 public:
   explicit PlanEncoder(Location loc) : loc(loc) {}
+  FailureOr<std::vector<uint8_t>>
+  encodeWindows(uint32_t inputs, ArrayRef<WindowPlanResultOp> results) {
+    emitU32(inputs);
+    emitU32(results.size());
+    for (auto op : results) {
+      auto arg = dyn_cast<BlockArgument>(op.getInput());
+      auto shape =
+          cast<sym::SymbolicTensorType>(op.getResult().getType()).getShape();
+      if (!arg || arg.getArgNumber() >= inputs)
+        return failure();
+      emitU32(arg.getArgNumber());
+      emitI64(op.getBase());
+      emitU32(shape.size());
+      for (Attribute dim : shape) {
+        auto c = dyn_cast<sym::ConstantExprAttr>(dim);
+        if (!c)
+          return failure();
+        emitI64(c.getValue());
+      }
+      auto typed = dyn_cast<TypedPlanAttr>(op.getPlan());
+      auto blob =
+          typed ? encodeTypedPlan(typed, op.getLoc())
+                : encodePlan(dyn_cast<PlanAttr>(op.getPlan()), op.getLoc());
+      if (failed(blob) || blob->size() > UINT32_MAX)
+        return failure();
+      emitU32(blob->size());
+      body.insert(body.end(), blob->begin(), blob->end());
+    }
+    return assemble(3, nullptr);
+  }
 
   FailureOr<std::vector<uint8_t>> encode(PlanAttr plan,
                                          std::vector<std::string> *symbolNames);
@@ -57,7 +87,13 @@ public:
         failed(emitDesc(plan.getIndices())) ||
         failed(emitDesc(plan.getResult())))
       return failure();
-    emitU32(0); // selection axis
+    // Older v2 readers reject flagged modes as unsupported axes.
+    if (plan.getEmbeddingAxis())
+      emitU32(1u << 30); // Whole table rows with the original ID shape.
+    else if (auto axis = plan.getTakeAlongAxis())
+      emitU32((1u << 31) | static_cast<uint32_t>(axis.getInt()));
+    else
+      emitU32(plan.getGatherAxis() ? plan.getGatherAxis().getInt() : 0);
     emitU8(plan.getPolicy() == "ieee_rne" ? 0 : 1);
     return assemble(2, symbolNames);
   }
@@ -538,6 +574,11 @@ PlanEncoder::assemble(uint32_t version, std::vector<std::string> *symbolNames) {
 }
 
 } // namespace
+
+FailureOr<std::vector<uint8_t>> mlir::reloc::encodeWindowPlans(
+    uint32_t inputs, ArrayRef<WindowPlanResultOp> results, Location loc) {
+  return PlanEncoder(loc).encodeWindows(inputs, results);
+}
 
 FailureOr<std::vector<uint8_t>>
 mlir::reloc::encodeIndexedPlan(IndexedPlanAttr plan, Location loc,
