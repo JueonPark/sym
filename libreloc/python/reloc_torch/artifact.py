@@ -27,6 +27,7 @@ from .recipe import (
     Cast,
     Dequantize,
     InlineParam,
+    Gather,
     IndexSelect,
     Pad,
     Quantize,
@@ -854,8 +855,9 @@ def _encode_recipe(recipe):
         if isinstance(operation, Window):
             operations.append(dict(kind="window", axis=operation.axis, start=operation.start,
                                    count=operation.count, step=operation.step))
-        elif isinstance(operation, IndexSelect):
-            operations.append({'kind': 'index_select', 'axis': operation.axis,
+        elif isinstance(operation, (IndexSelect, Gather)):
+            kind = 'gather' if isinstance(operation, Gather) else 'index_select'
+            operations.append({'kind': kind, 'axis': operation.axis,
                                'indices': _encode_descriptor(operation.indices)})
         elif isinstance(operation, Transpose):
             operations.append({"kind": "transpose", "perm": list(operation.perm)})
@@ -952,10 +954,11 @@ def _decode_recipe(value):
             if kind == "window":
                 _exact_keys(item, ("kind", "axis", "start", "count", "step"), "window")
                 operations.append(Window(item["axis"], item["start"], item["count"], item["step"]))
-            elif kind == 'index_select':
-                _exact_keys(item, ('kind', 'axis', 'indices'), 'index_select')
-                operations.append(IndexSelect(_parse_descriptor(item['indices'], 'indices', index=True),
-                                              _integer(item['axis'], 'index_select axis')))
+            elif kind in ('index_select', 'gather'):
+                _exact_keys(item, ('kind', 'axis', 'indices'), kind)
+                selection = Gather if kind == 'gather' else IndexSelect
+                operations.append(selection(_parse_descriptor(item['indices'], 'indices', index=True),
+                                            _integer(item['axis'], kind + ' axis')))
             elif kind == "transpose":
                 _exact_keys(item, ("kind", "perm"), "transpose")
                 if type(item["perm"]) is not list:

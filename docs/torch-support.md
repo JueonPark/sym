@@ -105,8 +105,28 @@ rounding, dynamic CUDA capture and stale index snapshots. The runnable
 fused feature transfers with the GNN example's 128-column shape. Any measured
 gain applies to that region; it is not an end-to-end GNN speedup.
 
-The indexed executor uses the retained typed transform/H2D ring: chunks contain
-whole selected rows and write directly to local wire-format staging. Configure
+`torch.gather`, `Tensor.gather` and `aten.gather.default` support blocking
+H2D from a CPU FP32 or FP16 matrix with an optional FP32↔FP16 cast. Both
+the source and the CPU int32/int64 index matrix must be nonempty, dense
+row-major and zero-offset. Either axis works, including negative spellings.
+
+```python
+def load_samples(features, columns):
+    return torch.gather(features, -1, columns).half().cuda()
+```
+
+The result has exactly the index shape. On the other axis the index extent
+may be smaller than the source extent. No broadcasting occurs. The compiler
+folds `reloc.gather` and the optional cast into one indexed plan. Each call
+snapshots the current indices and checks bounds before dispatch. Invalid
+indices return to PyTorch for its bounds error. Empty inputs, `sparse_grad=True`,
+`out=`, mutation inside the region and unsupported layouts stay in PyTorch.
+Run `python -m bench.issue333.gather_rows --profile` for transfer and request
+timings, including a separate native index preparation measurement.
+
+The indexed executor uses the retained typed transform/H2D ring. Chunks contain
+whole selected rows for `index_select` or individual elements for `gather`.
+Both write directly to local wire-format staging. Configure
 `pinning="pinned"` in `RelocBackend(transfer_options=...)` to permit asynchronous
 DMA; unconfigured automatic pinning remains pageable. Source descriptors and
 symbolic metadata proofs are reused. Each call snapshots and validates current

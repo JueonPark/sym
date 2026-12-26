@@ -738,15 +738,14 @@ int main(int argc, char **argv) {
     if (isa<reloc::WindowOp>(op))
       return unsupported("window_unsupported",
                          "wire v0-v2 cannot encode a window base");
-    if (auto select = dyn_cast<reloc::IndexSelectOp>(op)) {
+    if (isa<reloc::IndexSelectOp, reloc::GatherOp>(op)) {
+      Value index = op.getOperand(1);
       if (!indexedSignature || chainCount != 0 ||
-          select.getIndices() != function.getArgument(1) ||
-          !select.getIndices().hasOneUse())
+          index != function.getArgument(1) || !index.hasOneUse())
         return unsupported(
             "indexed_chain_unsupported",
             "selection must consume the second argument at the chain root");
-      auto indices =
-          cast<sym::SymbolicTensorType>(select.getIndices().getType());
+      auto indices = cast<sym::SymbolicTensorType>(index.getType());
       for (Attribute extent : indices.getShape())
         if (!supportedExpr(extent))
           return unsupported("unsupported_expression",
@@ -796,7 +795,7 @@ int main(int argc, char **argv) {
     return unsupported("empty_chain", "expected at least one reloc operation");
   if (indexedSignature != indexedChain)
     return unsupported("unsupported_signature",
-                       "second argument must be the index_select operand");
+                       "second argument must be the index operand");
   auto ret = dyn_cast<func::ReturnOp>(block.getTerminator());
   if (!ret || ret.getNumOperands() != 1 || ret.getOperand(0) != previous ||
       !previous.hasOneUse())
@@ -856,11 +855,11 @@ int main(int argc, char **argv) {
     meta["symbols"] = std::move(symbols);
     meta["logical_source"] = std::move(logicalSource);
     meta["logical_destination"] = std::move(logicalDestination);
-    meta["index_select"] =
-        json::Object{{"axis", 0},
-                     {"policy", plan.getPolicy()},
-                     {"indices", descriptor(cast<sym::SymbolicTensorType>(
-                                     function.getArgument(1).getType()))}};
+    meta[plan.getGatherAxis() ? "gather" : "index_select"] = json::Object{
+        {"axis", plan.getGatherAxis() ? plan.getGatherAxis().getInt() : 0},
+        {"policy", plan.getPolicy()},
+        {"indices", descriptor(cast<sym::SymbolicTensorType>(
+                        function.getArgument(1).getType()))}};
     meta["constraints"] = json::Object{{"divisibility", json::Array{}}};
     meta["plan_sha256"] = digest(blob);
     meta["input_sha256"] = inputHash;

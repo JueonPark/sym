@@ -746,6 +746,17 @@ executeHostWindow(const Program &program, uint32_t from, uint32_t to,
                    outputWidth = widthAt(program, to);
     const int64_t columns = program.indexedRowElements;
     const int64_t rowCount = static_cast<int64_t>(program.rowIndices.size());
+    // Use the global output coordinate even when staging starts mid-row.
+    // IDs are already range-checked against the selected source axis.
+    auto sourceRow = [&](int64_t row) {
+      int64_t id = program.rowIndices[row];
+      if (program.gatherAxis < 0)
+        return id;
+      int64_t width = program.plan.resultExtents[1];
+      return program.gatherAxis == 0
+                 ? id * program.gatherColumns + row % width
+                 : (row / width) * program.gatherColumns + id;
+    };
     const int64_t rowBytes = columns * outputWidth;
     int64_t first = 0, last = rowCount;
     if (chunk) {
@@ -768,12 +779,12 @@ executeHostWindow(const Program &program, uint32_t from, uint32_t to,
       for (int64_t row = begin; row < end; ++row) {
         if (ahead > 0 && row + ahead < end) {
           const auto *next = static_cast<const uint8_t *>(src) +
-                             program.rowIndices[row + ahead] * rowInputBytes;
+                             sourceRow(row + ahead) * rowInputBytes;
           for (int64_t b = 0; b < rowInputBytes; b += 64)
             __builtin_prefetch(next + b, 0, 1);
         }
         const auto *input = static_cast<const uint8_t *>(src) +
-                            program.rowIndices[row] * columns * inputWidth;
+                            sourceRow(row) * columns * inputWidth;
         auto *output = static_cast<uint8_t *>(dst) + (row - first) * rowBytes;
         if (stageCount == 0) {
           std::memcpy(output, input, columns * inputWidth);

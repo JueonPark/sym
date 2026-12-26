@@ -75,6 +75,9 @@ struct Program {
   // describes the selected logical tensor; indices are owned by this request.
   int64_t indexedSourceRows = 0;
   int64_t indexedRowElements = 0;
+  // Matrix gather uses scalar staging rows and retains the original IDs.
+  int gatherAxis = -1;
+  int64_t gatherColumns = 0;
   std::vector<int64_t> rowIndices;
   // Fused embedding-bag producer: result row b holds, per table t, the
   // float32 sum of that table's rows in bag b (indices[offsets[b] ..

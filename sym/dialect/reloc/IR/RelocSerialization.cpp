@@ -87,7 +87,7 @@ public:
         failed(emitDesc(plan.getIndices())) ||
         failed(emitDesc(plan.getResult())))
       return failure();
-    emitU32(0); // selection axis
+    emitU32(plan.getGatherAxis() ? plan.getGatherAxis().getInt() : 0);
     emitU8(plan.getPolicy() == "ieee_rne" ? 0 : 1);
     return assemble(2, symbolNames);
   }

@@ -960,16 +960,26 @@ validateIndexedPlan(const IndexedRelocationPlan &plan) {
       if (e.size() == 1 && e[0].op == ExprOp::PushConst && e[0].value <= 0)
         return "indexed plan extents must be positive";
   }
-  if (plan.axis != 0 || plan.indices.extents.size() != 1 ||
+  const bool gather = plan.indices.extents.size() == 2;
+  if (gather && (plan.axis > 1 || plan.source.extents.size() != 2))
+    return "gather requires a matrix source and axis 0 or 1";
+  if ((!gather && (plan.axis != 0 || plan.indices.extents.size() != 1)) ||
       plan.indices.elementType.kind != ElementTypeKind::Integer ||
       (plan.indices.elementType.bitwidth != 32 &&
        plan.indices.elementType.bitwidth != 64))
-    return "indexed plan requires axis 0 and rank-one i32/i64 indices";
+    return "indexed plan requires vector or matrix i32/i64 indices and a valid "
+           "axis";
   if (plan.source.extents.size() != plan.result.extents.size())
     return "indexed plan source/result rank mismatch";
   for (size_t i = 0; i < plan.result.extents.size(); ++i) {
     const auto &a = plan.result.extents[i];
-    const auto &b = i == 0 ? plan.indices.extents[0] : plan.source.extents[i];
+    const auto &b =
+        gather || i == 0 ? plan.indices.extents[i] : plan.source.extents[i];
+    const auto &src = plan.source.extents[i];
+    if (gather && i != plan.axis && b.size() == 1 && src.size() == 1 &&
+        b[0].op == ExprOp::PushConst && src[0].op == ExprOp::PushConst &&
+        b[0].value > src[0].value)
+      return "gather exceeds the non-selected source dimension";
     if (a.size() == 1 && b.size() == 1 && a[0].op == ExprOp::PushConst &&
         b[0].op == ExprOp::PushConst && a[0].value != b[0].value)
       return "indexed plan result extent mismatch";

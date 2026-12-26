@@ -302,12 +302,17 @@ a C3 frontend loads both, an older frontend rejects format 2 by version.
 
 ## Indexed export (`--indexed`, schema 3 / wire v2)
 
-`--indexed` admits a two-argument function whose first operation is
-`reloc.index_select %source, %indices axis 0`. Both operands and the result
-use existing `!sym.tensor` types. The selection preserves the source dtype,
-uses a rank-one i32/i64 index operand, and produces
-`[indices.shape[0], *source.shape[1:]]`. One following `reloc.cast` is allowed
-with `--typed`; the supported pairs are f32→f16 `ieee_rne` and f16→f32 `exact`.
+`--indexed` accepts a two-argument function starting with either selection
+over `!sym.tensor` operands. Both preserve the source dtype.
+
+* `reloc.index_select %source, %indices axis 0` uses a rank-one i32/i64
+  index operand and produces `[indices.shape[0], *source.shape[1:]]`.
+* `reloc.gather %source, %indices axis 1` uses an i32/i64 matrix and a
+  matrix source. Axis 0 is also supported. The result shape equals the
+  index shape and the non-selected extent must fit the source.
+
+One following `reloc.cast` is allowed with `--typed` for f32→f16 `ieee_rne`
+or f16→f32 `exact`.
 Identity f32/f16/i8 selection needs only `--indexed`.
 
 The fold pass produces `reloc.indexed_plan_result` with both SSA operands
@@ -319,17 +324,18 @@ for a cast yields `typed_unsupported`.
 
 Successful manifests have `schema_version: 3`, `wire_version: 2` and the usual
 compiler identity, plan count, symbols, digests, logical descriptors and
-constraints. `logical_source` describes the **physical** source. The added
-`index_select` object contains `axis: 0`, `policy: "exact" | "ieee_rne"`, and
+constraints. `logical_source` describes the **physical** source. Exactly one
+selection object appears, `index_select` for a vector or `gather` for a matrix.
+It contains the selected `axis`, `policy` (`exact` or `ieee_rne`) and
 `indices`, a descriptor with `shape`, dense `strides`, zero `offset` and
 `dtype: "int32" | "int64"`. Constraints contain an empty `divisibility` array;
 result-shape equalities and index bounds are mandatory native binding checks.
 There are no `stages`, `fills` or `parameters` fields in this manifest.
 
 `CompiledRecipe` persists indexed recipes as portable `format_version: 3`.
-Admission compares the source, indices, result and policy against both the
-recipe and decoded wire bytes, including on reload. Symbols bind from the
-physical source or index vector according to their recorded provenance.
-The index vector's contents remain an input to each execution. Adding
+Admission compares the selection kind, axis, source, indices, result and
+policy against both the recipe and decoded wire bytes, including on reload.
+Symbols bind from the physical source or index operand according to their recorded provenance.
+The index values remain an input to each execution. Adding
 `--indexed` to existing one-input layout/typed programs leaves their v0/v1
 bytes and manifests unchanged.

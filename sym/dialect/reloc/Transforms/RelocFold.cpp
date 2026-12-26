@@ -362,10 +362,11 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
             if (isFoldableChainOp(downstream))
               return markFallback(chain, "structural");
 
-    if (llvm::any_of(chain,
-                     [](Operation *op) { return isa<IndexSelectOp>(op); })) {
-      auto select = dyn_cast<IndexSelectOp>(chain.front());
-      if (!select || chain.size() > 2 ||
+    if (llvm::any_of(chain, [](Operation *op) {
+          return isa<IndexSelectOp, GatherOp>(op);
+        })) {
+      auto *select = chain.front();
+      if (!isa<IndexSelectOp, GatherOp>(select) || chain.size() > 2 ||
           (chain.size() == 2 && !isa<CastOp>(tail)))
         return markFallback(chain, "indexed_chain_unsupported");
       auto descriptor = [&](Type type) {
@@ -380,15 +381,17 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
               : stringifyNumericPolicy(cast<CastOp>(tail).getPolicy());
       auto plan = IndexedPlanAttr::getChecked(
           [&] { return tail->emitError(); }, &getContext(),
-          descriptor(select.getInput().getType()),
-          descriptor(select.getIndices().getType()),
-          descriptor(tail->getResult(0).getType()), policy);
+          descriptor(select->getOperand(0).getType()),
+          descriptor(select->getOperand(1).getType()),
+          descriptor(tail->getResult(0).getType()), policy,
+          isa<GatherOp>(select) ? cast<GatherOp>(select).getAxisAttr()
+                                : IntegerAttr{});
       if (!plan)
         return failure();
       OpBuilder rewriter(tail);
       auto result = rewriter.create<IndexedPlanResultOp>(
-          tail->getLoc(), tail->getResult(0).getType(), select.getInput(),
-          select.getIndices(), plan);
+          tail->getLoc(), tail->getResult(0).getType(), select->getOperand(0),
+          select->getOperand(1), plan);
       tail->getResult(0).replaceAllUsesWith(result.getResult());
       for (Operation *op : llvm::reverse(chain))
         op->erase();

@@ -277,6 +277,19 @@ def Reloc_StackPlanOp : Reloc_Op<"stack_plan", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_GatherOp : Reloc_Op<"gather", [Pure]> {
+  let summary = "Gather one scalar per matrix index along a selected axis";
+  let description = [{
+    The result has exactly the index shape. The unselected coordinate is
+    preserved and must fit the source. Index values are checked at binding.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, Reloc_SymTensor:$indices,
+                       I64Attr:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = "$input `,` $indices `axis` $axis attr-dict `:` qualified(type($input)) `,` qualified(type($indices)) `->` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
 def Reloc_IndexSelectOp : Reloc_Op<"index_select", [Pure]> {
   let summary = "Select rows using a runtime signed integer index tensor";
   let description = [{

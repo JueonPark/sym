@@ -19,7 +19,7 @@ import math
 import struct
 
 from . import compat
-from .recipe import (BindingParam, Cast, Dequantize, Fill, InlineParam, IndexSelect, Pad, Recipe, Reshape,
+from .recipe import (BindingParam, Cast, Dequantize, Fill, Gather, InlineParam, IndexSelect, Pad, Recipe, Reshape,
                      BroadcastRecipe, InterleaveRecipe, RepeatRecipe, RepeatedReadRecipe,
                      ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe,
                      TensorSpec, Transpose, Window)
@@ -134,6 +134,8 @@ def normalize_graph(gm, example_inputs=None):
                 # unsupported call look like an unknown target.
                 reason = str(error)
                 node.meta['reloc_reason'] = reason if reason in {
+                    'gather_arguments', 'gather_axis', 'gather_index', 'gather_rank', 'gather_shape',
+                    'gather_out', 'gather_sparse_grad',
                     'interleave_arguments', 'interleave_axis', 'interleave_count', 'interleave_rank',
                     'interleave_output_size', 'interleave_tensor', 'interleave_cuda_source', 'symbolic_interleave',
                     'repeat_arguments', 'repeat_factor', 'repeat_rank', 'repeat_source', 'symbolic_repeat',
@@ -168,7 +170,7 @@ def _tensor_input(node):
 
 def _layout(node):
     return compat.fx_kind(node) in {'slice', 'permute', 'transpose', 'reshape', 'squeeze',
-                                    'unsqueeze', 'flatten', 'materialize', 'pad', 'index_select'}
+                                    'unsqueeze', 'flatten', 'materialize', 'pad', 'index_select', 'gather'}
 
 
 def _transfer(node):
@@ -207,6 +209,10 @@ def _safety(nodes, root, members, *, multiple_results=False):
     the tail is an unknown side effect in the scan below."""
     involved = {root, *members}
     aliases = set(involved)
+    for member in members:
+        if compat.fx_kind(member) == 'gather':
+            # Index writes can change which coordinates the copy observes.
+            aliases.update(member.all_input_nodes)
     edges = []
     for node in nodes:
         if compat.graph_may_alias_inputs(node):
@@ -620,7 +626,8 @@ def _indexed_recipe(root, members):
     import torch
     source = compat.graph_value(root)
     select = members[0]
-    _require(compat.fx_kind(select) == 'index_select', 'unsupported_index_select')
+    gather = compat.fx_kind(select) == 'gather'
+    _require(gather or compat.fx_kind(select) == 'index_select', 'unsupported_index_select')
     _require('reloc_reason' not in select.meta, select.meta.get('reloc_reason'))
     _require(compat.is_tensor(source) and source.device.type == 'cpu', 'unsupported_index_select')
     _require(not source.requires_grad or not torch.is_grad_enabled(), 'requires_grad')
@@ -630,11 +637,14 @@ def _indexed_recipe(root, members):
     spec = ctx.tensor_spec(source, require_dense=False)
     _require(spec.offset == Const(0) and spec.strides == dense_strides(spec.shape), 'source_layout')
     opts = _options(select)
-    _require(type(opts['dim']) is int and opts['dim'] in (0, -source.dim()), 'unsupported_index_select_dim')
+    if gather:
+        _require(source.dim() == 2 and source.dtype in (torch.float16, torch.float32), 'gather_source')
+    else:
+        _require(type(opts['dim']) is int and opts['dim'] in (0, -source.dim()), 'unsupported_index_select_dim')
     index = opts['index']
     _require(hasattr(index, 'op') and index.op in ('placeholder', 'get_attr'), 'unsupported_index_select')
     value = compat.graph_value(index)
-    _require(compat.is_tensor(value) and value.device.type == 'cpu' and value.dim() == 1
+    _require(compat.is_tensor(value) and value.device.type == 'cpu' and value.dim() == (2 if gather else 1)
              and value.dtype in (torch.int32, torch.int64) and value.layout == torch.strided,
              'unsupported_index_select')
     _require(all(compat.fx_kind(n) == 'transfer' for n in members[1:]), 'unsupported_index_select')
@@ -644,9 +654,13 @@ def _indexed_recipe(root, members):
     ctx.add_tensor(value, 'indices')
     index_shape = tuple(ctx.expression(d) for d in value.shape)
     index_spec = TensorSpec(index_shape, dense_strides(index_shape), Const(0), compat.dtype_name(value.dtype))
-    shape = (index_shape[0], *spec.shape[1:])
+    if gather:
+        _require(ctx.tensor_spec(value, require_dense=False) == index_spec, 'gather_index_layout')
+        selection, shape = Gather(index_spec, opts['dim']), index_shape
+    else:
+        selection, shape = IndexSelect(index_spec), (index_shape[0], *spec.shape[1:])
     destination = TensorSpec(shape, dense_strides(shape), Const(0), recipe.destination.dtype)
-    return Recipe(spec, (IndexSelect(index_spec), *recipe.operations), destination, 'h2d'), ctx, guards, (index,)
+    return Recipe(spec, (selection, *recipe.operations), destination, 'h2d'), ctx, guards, (index,)
 
 
 def _placement_candidate(gm, nodes, originals, join, tails):
@@ -1090,7 +1104,7 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
         try:
             _require(root is not None, 'metadata_unavailable')
             _safety(nodes, root, members)
-            indexed = any(compat.fx_kind(n) == 'index_select' for n in members)
+            indexed = any(compat.fx_kind(n) in ('index_select', 'gather') for n in members)
             recipe, context, extent_guards, parameters = (
                 _indexed_recipe(root, members) if indexed else _recipe(root, members))
             original, bindings = _extract(gm, originals[root.name], [originals[n.name] for n in members], context,

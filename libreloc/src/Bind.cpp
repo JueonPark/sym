@@ -733,31 +733,42 @@ IndexedBindResult bindIndexed(const IndexedRelocationPlan &plan,
       indices.elementType.kind != plan.indices.elementType.kind ||
       indices.elementType.bitwidth != plan.indices.elementType.bitwidth)
     return BindError{"index operand dtype/extents do not match the plan"};
+  const bool gather = indexExtents.size() == 2;
   auto selectedShape = bound.sourceExtents;
-  selectedShape[0] = indexExtents[0];
+  int64_t rowCount = indexExtents[0];
+  if (gather) {
+    if (indexExtents[1 - plan.axis] > bound.sourceExtents[1 - plan.axis])
+      return BindError{"gather exceeds the non-selected source dimension"};
+    if (!mulOk(rowCount, indexExtents[1], rowCount))
+      return BindError{"gather index count overflow"};
+    selectedShape = indexExtents;
+    bound.gatherAxis = static_cast<int>(plan.axis);
+  } else {
+    selectedShape[0] = indexExtents[0];
+  }
   if (selectedShape != out.resultExtents)
     return BindError{"indexed result shape does not match source and indices"};
   int64_t indexBytes;
   const uint32_t indexWidth = typed::byteWidth(indices.elementType);
-  if (!mulOk(indexExtents[0], indexWidth, indexBytes) ||
+  if (!mulOk(rowCount, indexWidth, indexBytes) ||
       static_cast<uint64_t>(indexBytes) != indexDataBytes)
     return BindError{"index operand byte size mismatch or overflow"};
-  bound.rowElements = 1;
+  int64_t physicalRow = 1;
   for (size_t i = 1; i < bound.sourceExtents.size(); ++i)
-    if (!mulOk(bound.rowElements, bound.sourceExtents[i], bound.rowElements))
+    if (!mulOk(physicalRow, bound.sourceExtents[i], physicalRow))
       return BindError{"indexed row size overflow"};
+  bound.rowElements = gather ? 1 : physicalRow;
   out.sourceType = plan.source.elementType;
   out.resultType = plan.result.elementType;
   int64_t physicalElements, physicalBytes, elements;
-  if (!mulOk(bound.sourceExtents[0], bound.rowElements, physicalElements) ||
+  if (!mulOk(bound.sourceExtents[0], physicalRow, physicalElements) ||
       !mulOk(physicalElements, typed::byteWidth(out.sourceType),
              physicalBytes) ||
-      !mulOk(indexExtents[0], bound.rowElements, elements) ||
+      !mulOk(rowCount, bound.rowElements, elements) ||
       !mulOk(elements, typed::byteWidth(out.sourceType), out.sourceBytes) ||
       !mulOk(elements, typed::byteWidth(out.resultType), out.destinationBytes))
     return BindError{"indexed tensor size overflow"};
-  const int64_t rowCount = indexExtents[0];
-  const int64_t sourceRows = bound.sourceExtents[0];
+  const int64_t sourceRows = bound.sourceExtents[plan.axis];
   const auto *raw = static_cast<const uint8_t *>(indexData);
   bound.indices.resize(static_cast<size_t>(rowCount));
   bool inRange = true;
@@ -789,12 +800,14 @@ IndexedBindResult bindIndexed(const IndexedRelocationPlan &plan,
   }
   if (!inRange)
     return BindError{
-        "index_out_of_range: index_select row is outside the source"};
+        gather ? "index_out_of_range: gather index is outside the selected "
+                 "dimension"
+               : "index_out_of_range: index_select row is outside the source"};
   out.sourceExtents = selectedShape;
   out.parameterBytes = indexBytes;
   // Preserve selected-row boundaries for the typed staging scheduler. A
   // flattened affine identity would allow a chunk to split an indexed row.
-  out.layout.extents = {indexExtents[0], bound.rowElements};
+  out.layout.extents = {rowCount, bound.rowElements};
   out.layout.srcStrides = {bound.rowElements, 1};
   out.layout.dstStrides = {bound.rowElements, 1};
   out.layout.perm = {0, 1};

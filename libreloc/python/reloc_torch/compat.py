@@ -691,6 +691,7 @@ def fx_kind(node):
         torch.cat: 'concat', torch.concat: 'concat', torch.concatenate: 'concat',
         aten.cat.default: 'concat', aten.concat.default: 'concat', aten.concatenate.default: 'concat',
         aten.cat.out: 'concat',
+        torch.gather: 'gather', aten.gather.default: 'gather', aten.gather.out: 'gather',
         aten.index_select.default: 'index_select', torch.index_select: 'index_select',
         aten.clone.default: 'materialize', aten.contiguous.default: 'materialize',
         aten.constant_pad_nd.default: 'pad', aten.sym_size.int: 'scalar',
@@ -724,7 +725,7 @@ def fx_kind(node):
                 'permute': 'permute', 'transpose': 'transpose', 't': 'transpose', 'view': 'reshape',
                 'reshape': 'reshape', 'contiguous': 'materialize', 'select': 'slice',
                 'squeeze': 'squeeze', 'unsqueeze': 'unsqueeze', 'flatten': 'flatten',
-                'narrow': 'slice', 'index_select': 'index_select',
+                'narrow': 'slice', 'index_select': 'index_select', 'gather': 'gather',
                 'size': 'scalar'}.get(node.target)
     return None
 
@@ -971,6 +972,36 @@ def fx_canonical_call(node, source_value):
         if 'out' in node.kwargs:
             raise ValueError('unrecognized_fx_target')
         return aten.stack.default, node.args, dict(node.kwargs)
+    if kind == 'gather':
+        args, kwargs = list(node.args), dict(node.kwargs)
+        if 'out' in kwargs or node.target is aten.gather.out:
+            raise ValueError('gather_out')
+        if kwargs.pop('sparse_grad', False) is not False:
+            raise ValueError('gather_sparse_grad')
+        if not args:
+            args.append(kwargs.pop('input' if 'input' in kwargs else 'self', None))
+        if len(args) == 1:
+            key = 'axis' if node.target is not aten.gather.default and 'axis' in kwargs else 'dim'
+            args.append(kwargs.pop(key, None))
+        if len(args) == 2:
+            args.append(kwargs.pop('index', None))
+        if len(args) != 3 or kwargs or not is_tensor(source_value):
+            raise ValueError('gather_arguments')
+        root, dim, index = args
+        ids = graph_value(index) if hasattr(index, 'meta') else None
+        if not is_tensor(ids) or ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError('gather_index')
+        if source_value.ndim != 2 or ids.ndim != 2:
+            raise ValueError('gather_rank')
+        if type(dim) is not int or not -2 <= dim < 2:
+            raise ValueError('gather_axis')
+        axis = dim % 2
+        if any(type(n) is int and not n for n in (*source_value.shape, *ids.shape)):
+            raise ValueError('empty_tensor')
+        available, requested = source_value.size(1-axis), ids.size(1-axis)
+        if type(available) is int and type(requested) is int and requested > available:
+            raise ValueError('gather_shape')
+        return aten.gather.default, (root, axis, index), {}
     if kind == 'index_select':
         args, kwargs = node.args, dict(node.kwargs)
         if 'out' in kwargs:

@@ -1,11 +1,12 @@
 """Admission and two-operand metadata binding for compiler wire-v2 artifacts."""
 import dataclasses
 import hashlib
+import math
 
 from .artifact import (CompiledRecipe, _exact_keys, _integer, _parse_constraints,
                        _parse_descriptor, _parse_expr, _same_descriptor,
                        _validate_base, _wire_symbols)
-from .recipe import Cast, IndexSelect, TensorSpec
+from .recipe import Cast, Gather, IndexSelect, TensorSpec
 from .symbolic import Const, GuardError, SymbolSource, bind_recipe, dense_strides, expression
 
 
@@ -26,7 +27,7 @@ def sources_for(recipe):
 def bind_values(compiled, source, index):
     """Bind already-normalized immutable TensorSpec descriptors."""
     declared = compiled.recipe.operations[0].indices
-    if len(index.shape) != 1 or index.dtype != declared.dtype:
+    if len(index.shape) != len(declared.shape) or index.dtype != declared.dtype:
         raise GuardError('index_descriptor')
     bindings = {}
     for provenance in compiled.symbol_sources:
@@ -39,7 +40,14 @@ def bind_values(compiled, source, index):
         tuple(s for s in compiled.symbol_sources if s.operand == 'source'), source, bindings=bindings)
     if tuple(expression(d).evaluate(bindings, checked=True) for d in declared.shape) != index.shape:
         raise GuardError('index_descriptor')
-    if index.shape[0] * (4 if index.dtype == 'int32' else 8) >= 2**63:
+    select = compiled.recipe.operations[0]
+    if isinstance(select, Gather):
+        other = 1 - select.axis
+        if len(source.shape) != 2 or index.shape[other] > source.shape[other]:
+            raise GuardError('gather_shape')
+        if index.offset != 0 or index.strides != (index.shape[1], 1):
+            raise GuardError('gather_index_layout')
+    if math.prod(index.shape) * (4 if index.dtype == 'int32' else 8) >= 2**63:
         raise GuardError('integer_overflow')
     return {name: bindings[name] for name in compiled.symbols}
 
@@ -47,20 +55,21 @@ def bind_values(compiled, source, index):
 def admit(recipe, mlir, plan, manifest):
     import pyreloc
 
+    kind = 'gather' if isinstance(recipe.operations[0], Gather) else 'index_select'
     _exact_keys(manifest, ('schema_version', 'wire_version', 'status', 'compiler', 'plan_count',
-        'symbols', 'logical_source', 'logical_destination', 'constraints', 'index_select',
+        'symbols', 'logical_source', 'logical_destination', 'constraints', kind,
         'plan_sha256', 'input_sha256'), 'indexed manifest')
     compiler = _validate_base(manifest, (3, 2))
     if manifest['status'] != 'ok' or _integer(manifest['plan_count'], 'plan_count') != 1:
         raise RuntimeError('indexed manifest must describe exactly one plan')
-    if (not isinstance(recipe.operations[0], IndexSelect) or len(recipe.operations) > 2
+    if (not isinstance(recipe.operations[0], (IndexSelect, Gather)) or len(recipe.operations) > 2
             or any(not isinstance(op, Cast) for op in recipe.operations[1:])):
         raise RuntimeError('unsupported indexed recipe chain')
     select = recipe.operations[0]
-    entry = manifest['index_select']
-    _exact_keys(entry, ('axis', 'indices', 'policy'), 'index_select')
+    entry = manifest[kind]
+    _exact_keys(entry, ('axis', 'indices', 'policy'), kind)
     policy = recipe.operations[1].policy if len(recipe.operations) == 2 else 'exact'
-    if _integer(entry['axis'], 'index_select axis') != select.axis or entry['policy'] != policy:
+    if _integer(entry['axis'], kind + ' axis') != select.axis or entry['policy'] != policy:
         raise RuntimeError('indexed manifest selection/policy mismatch')
     declared = (
         _parse_descriptor(manifest['logical_source'], 'logical_source'),

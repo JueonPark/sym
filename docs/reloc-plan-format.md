@@ -286,7 +286,7 @@ positions and is not encoded separately.
 
 ## Wire Format v2: indexed plans
 
-`#reloc.indexed_plan` describes dense dimension-0 row selection, optionally
+`#reloc.indexed_plan` describes dense row selection or matrix gather, optionally
 followed by one FP32↔FP16 cast. It is a separate plan kind, not an affine
 inverse map: addresses depend on runtime index values. Encoding is
 `encodeIndexedPlan`; the standalone decoder is `decodeIndexedPlan`.
@@ -299,7 +299,7 @@ The existing v0 and v1 encodings remain frozen.
 3. source           tensor_desc       (physical input, before selection)
 4. indices          tensor_desc       (separate runtime operand)
 5. result           tensor_desc
-6. axis             u32 = 0
+6. axis             u32              (0 for vectors, 0 or 1 for matrices)
 7. policy           u8                (0 = ieee_rne, 1 = exact)
 ```
 
@@ -308,8 +308,16 @@ first-use order across source, indices, then result. No bytes follow section 7.
 Index values are never serialized in the plan or compiler manifest.
 
 All descriptors have positive rank, elided canonical row-major strides
-(`stride_count = 0`) and a single `PUSH_CONST 0` offset. Indices have rank one
-and signless i32/i64 storage interpreted as signed two's-complement values.
+(`stride_count = 0`) and a single `PUSH_CONST 0` offset. Indices use signless
+i32/i64 storage interpreted as signed two's-complement values. The index rank identifies the operation.
+
+* A vector selects rows on axis 0. The result shape is
+  `[indices.shape[0], *source.shape[1:]]`.
+* A matrix selects one element per result coordinate from a matrix source.
+  The result has the exact index shape. On the other axis, the index extent
+  cannot exceed the source extent. There is no broadcasting. Older v2 readers
+  reject matrix indices through their vector-only rank check.
+
 Source and result ranks match. The source/result type pair and policy must be
 one of:
 
@@ -322,20 +330,23 @@ one of:
 The decoder rejects malformed expressions, invalid symbol references,
 nonpositive literal extents, unsupported descriptors/axis/type/policy pairs,
 and statically unequal result dimensions. `bindIndexed` evaluates symbolic
-extents with checked int64 arithmetic and requires
-`result.shape == [indices.shape[0], *source.shape[1:]]`. It validates the
-exact symbol set, supplied index dtype/extents/byte count, every tensor byte
-footprint, and `0 <= index[i] < source.shape[0]` before execution. The bound
-plan owns a snapshot of the supplied little-endian index bytes as signed row
-numbers. Ordering and duplicate rows are preserved; selection may be longer
-than the source.
+extents with checked int64 arithmetic and enforces those shape rules. It
+validates the exact symbol set, supplied index dtype/extents/byte count,
+every tensor byte footprint and `0 <= id < source.shape[axis]` before
+execution. The bound plan owns a snapshot of the supplied little-endian
+indices. Order and duplicates are preserved. The selected dimension may
+be longer than the corresponding source dimension.
 
-The initial executor reads the bound rows from a dense host source directly
-into destination-type staging and uploads the result. Only the H2D
-`cpu_reference` dispatch implementation is eligible. A host destination is
-also supported for standalone reference execution. Empty selections, other
-axes, strided physical sources, and composed layout/quantization chains are
-outside v2's current contract.
+For a matrix, let `q` be the global row-major output ordinal, `id` its
+index value, `S` the source width and `I` the index width. The source
+element offset is `id * S + q % I` on axis 0 and `(q // I) * S + id` on
+axis 1. A chunk can start inside a logical result row. Vector selection
+continues to transfer whole rows.
+
+The executor reads directly into destination-type staging and uploads the
+result using H2D `cpu_reference` dispatch. A host destination is also
+supported for standalone reference execution. Empty selections, strided
+physical sources and composed layout/quantization chains are outside v2.
 
 Python consumers choose `load_indexed_plan` when `wire_version(blob) == 2`,
 then call `bind_indexed(plan, symbols, (dtype, extents, bytes))` and

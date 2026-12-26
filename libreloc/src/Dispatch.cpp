@@ -196,6 +196,8 @@ std::optional<TransferError> checkView(const Program &program,
   if (isSource && program.indexedSourceRows) {
     auto extents = program.plan.sourceExtents;
     extents.front() = program.indexedSourceRows;
+    if (program.gatherAxis >= 0)
+      extents[1] = program.gatherColumns;
     if (direction != TransferDirection::HostToDevice || view.extents != extents)
       return fail("plan_mismatch",
                   "indexed source requires the prepared host row shape");
@@ -1235,11 +1237,13 @@ DispatchRequest makeRequest(const Program &program, const BufferView &source,
   report.placementReason = choice.reason;
   report.method = choice.row.method;
   report.wireBoundary = choice.row.wireBoundary;
-  report.sourceBytes = program.indexedSourceRows
-                           ? program.indexedSourceRows *
-                                 program.indexedRowElements *
-                                 typed::widthAt(program, 0)
-                           : program.plan.sourceBytes;
+  report.sourceBytes =
+      program.indexedSourceRows
+          ? program.indexedSourceRows *
+                (program.gatherAxis >= 0 ? program.gatherColumns
+                                         : program.indexedRowElements) *
+                typed::widthAt(program, 0)
+          : program.plan.sourceBytes;
   report.wireBytes = choice.row.wireBytes;
   report.destinationBytes = program.plan.destinationBytes;
   report.parameterBytes = program.plan.parameterBytes;
@@ -1276,6 +1280,13 @@ prepareIndexSelect(const IndexedBoundPlan &bound, const BufferView &source) {
                 "indexed binding requires nonempty source and indices");
   program.indexedSourceRows = bound.sourceExtents.front();
   program.indexedRowElements = bound.rowElements;
+  if (bound.gatherAxis >= 0) {
+    if (bound.gatherAxis > 1 || bound.sourceExtents.size() != 2 ||
+        bound.selected.resultExtents.size() != 2 || bound.rowElements != 1)
+      return fail("plan_mismatch", "expected a matrix gather binding");
+    program.gatherAxis = bound.gatherAxis;
+    program.gatherColumns = bound.sourceExtents[1];
+  }
   program.rowIndices = bound.indices;
   if (auto error =
           checkView(program, source, true, TransferDirection::HostToDevice))

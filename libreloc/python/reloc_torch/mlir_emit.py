@@ -1,5 +1,5 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
-from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, IndexSelect, Pad, Quantize, Reshape,
+from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, Gather, IndexSelect, Pad, Quantize, Reshape,
                      InterleaveRecipe, RepeatedReadRecipe, RepeatRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, Transpose, Window)
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
@@ -201,9 +201,9 @@ def emit_mlir(recipe, *, include_contract=True):
     result_type = _type(recipe.destination.shape, _DTYPES[recipe.destination.dtype])
     index_type = None
     if recipe.indexed:
-        if (not isinstance(recipe.operations[0], IndexSelect) or len(recipe.operations) > 2
+        if (not isinstance(recipe.operations[0], (Gather, IndexSelect)) or len(recipe.operations) > 2
                 or any(not isinstance(op, Cast) for op in recipe.operations[1:])):
-            raise UnsupportedSymbolicExpr('index_select must precede at most one cast')
+            raise UnsupportedSymbolicExpr('indexed selection must precede at most one cast')
         index = recipe.operations[0].indices
         if tuple(expression(s) for s in index.strides) != dense_strides(index.shape) or expression(index.offset) != Const(0):
             raise UnsupportedSymbolicExpr('index operand must describe a dense snapshot')
@@ -227,6 +227,8 @@ def emit_mlir(recipe, *, include_contract=True):
         match op:
             case Window(axis, start, count, step):
                 text = f'reloc.window {value} axis {axis} start {start} count {count} step {step}'
+            case Gather(_, axis):
+                text = f'reloc.gather {value}, %indices axis {axis}'
             case IndexSelect(_, axis):
                 text = f'reloc.index_select {value}, %indices axis {axis}'
             case Transpose(perm):
@@ -244,7 +246,7 @@ def emit_mlir(recipe, *, include_contract=True):
             case _:
                 raise UnsupportedSymbolicExpr('unknown operation')
         next_value = f'%v{index}'
-        index_operand_type = f', {index_type}' if isinstance(op, IndexSelect) else ''
+        index_operand_type = f', {index_type}' if isinstance(op, (Gather, IndexSelect)) else ''
         lines.append(f'  {next_value} = {text} : {_type(current, _DTYPES[current_dtype])}{index_operand_type}'
                      f' -> {_type(target, _DTYPES[target_dtype])}')
         value, current, current_dtype = next_value, target, target_dtype

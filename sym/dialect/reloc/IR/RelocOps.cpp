@@ -554,6 +554,16 @@ static TensorDescAttr indexedDescriptor(Type type) {
                              tensor.getElementType());
 }
 
+LogicalResult GatherOp::verify() {
+  auto source = indexedDescriptor(getInput().getType());
+  auto result = indexedDescriptor(getResult().getType());
+  if (source.getElementType() != result.getElementType())
+    return emitOpError("gather must preserve element type");
+  return IndexedPlanAttr::verify([&] { return emitOpError(); }, source,
+                                 indexedDescriptor(getIndices().getType()),
+                                 result, "exact", getAxisAttr());
+}
+
 LogicalResult IndexSelectOp::verify() {
   if (getAxis() != 0)
     return emitOpError("only dimension 0 is supported");
@@ -563,7 +573,7 @@ LogicalResult IndexSelectOp::verify() {
     return emitOpError("index_select must preserve element type");
   return IndexedPlanAttr::verify([&] { return emitOpError(); }, source,
                                  indexedDescriptor(getIndices().getType()),
-                                 result, "exact");
+                                 result, "exact", {});
 }
 
 LogicalResult IndexedPlanResultOp::verify() {
