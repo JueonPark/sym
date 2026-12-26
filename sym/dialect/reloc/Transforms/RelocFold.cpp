@@ -40,7 +40,7 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   void runOnOperation() override {
     SmallVector<Operation *> backings;
     getOperation().walk([&](Operation *op) {
-      if (isa<BroadcastOp, RepeatOp, UnbindOp>(op))
+      if (isa<BroadcastOp, RepeatOp, RepeatInterleaveOp, UnbindOp>(op))
         backings.push_back(op);
     });
     for (Operation *op : backings)
@@ -93,8 +93,8 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
     bool typed = llvm::any_of(chain, [](Operation *op) {
       return isTypedValueTransformOp(op) ||
-             isa<WindowOp, BroadcastOp, RepeatOp, UnbindOp, SplitOp, StackOp,
-                 ConcatOp, CopyRegionsOp>(op);
+             isa<WindowOp, BroadcastOp, RepeatOp, RepeatInterleaveOp, UnbindOp,
+                 SplitOp, StackOp, ConcatOp, CopyRegionsOp>(op);
     });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
@@ -109,9 +109,10 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   LogicalResult processBacking(Operation *op) {
     auto input = op->getOperand(0);
     if (op->hasAttr(kFallbackAttrName) || !isa<BlockArgument>(input))
-      return markFallback({op}, isa<RepeatOp>(op)      ? "repeat_input"
-                                : isa<BroadcastOp>(op) ? "broadcast_input"
-                                                       : "unbind_input");
+      return markFallback({op}, isa<RepeatInterleaveOp>(op) ? "interleave_input"
+                                : isa<RepeatOp>(op)         ? "repeat_input"
+                                : isa<BroadcastOp>(op)      ? "broadcast_input"
+                                                            : "unbind_input");
     for (auto *parent = op->getParentOp(); parent;
          parent = parent->getParentOp()) {
       auto contract = parent->getAttrOfType<ContractAttr>("reloc.contract");
@@ -136,19 +137,26 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
           builder.getDenseI64ArrayAttr(offsets));
       op->replaceAllUsesWith(views.getResults());
     } else {
-      SmallVector<int64_t> reads, writes;
-      DenseI64ArrayAttr tileAttr;
-      if (auto repeat = dyn_cast<RepeatOp>(op)) {
-        SmallVector<int64_t> tiles;
+      SmallVector<int64_t> tiles, reads, writes;
+      IntegerAttr count, axis;
+      if (auto interleave = dyn_cast<RepeatInterleaveOp>(op)) {
+        count = interleave.getCountAttr();
+        axis = interleave.getAxisAttr();
+        if (failed(interleave.computeTiles(tiles, reads, writes)))
+          return failure();
+      } else if (auto repeat = dyn_cast<RepeatOp>(op)) {
         if (failed(repeat.computeTiles(tiles, reads, writes)))
           return failure();
-        tileAttr = builder.getDenseI64ArrayAttr(tiles);
       } else if (failed(cast<BroadcastOp>(op).computeStrides(reads, writes))) {
         return failure();
       }
+      DenseI64ArrayAttr tileAttr;
+      if (!tiles.empty())
+        tileAttr = builder.getDenseI64ArrayAttr(tiles);
       auto copy = BroadcastCopyOp::create(
           builder, op->getLoc(), op->getResult(0).getType(),
-          backing.getResult(), tileAttr, builder.getDenseI64ArrayAttr(reads),
+          backing.getResult(), count, axis, tileAttr,
+          builder.getDenseI64ArrayAttr(reads),
           builder.getDenseI64ArrayAttr(writes));
       op->replaceAllUsesWith(copy->getResults());
     }

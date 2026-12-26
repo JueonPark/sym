@@ -4,7 +4,7 @@ import hashlib
 import json
 
 from .artifact import _exact_keys, _integer, _validate_base
-from .recipe import RepeatedReadRecipe, RepeatRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, UnbindRecipe
+from .recipe import InterleaveRecipe, RepeatedReadRecipe, RepeatRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, UnbindRecipe
 
 
 @dataclass(frozen=True)
@@ -116,7 +116,17 @@ def _check_broadcast(recipe, mapping):
     padded = (1,) * (len(shape) - len(src)) + src
     strides = dense_strides(tuple(map(Const, padded)))
     expected = dict(shape=list(shape))
-    if isinstance(recipe, RepeatRecipe):
+    if isinstance(recipe, InterleaveRecipe):
+        # The new inner axis enumerates copies of the same source element.
+        if recipe.axis is None:
+            from math import prod
+            tiles, reads, index = [prod(src)], [1], 1
+        else:
+            tiles, reads, index = list(src), [s.value for s in strides], recipe.axis + 1
+        tiles.insert(index, recipe.count)
+        reads.insert(index, 0)
+        expected["tiles"] = tiles
+    elif isinstance(recipe, RepeatRecipe):
         tiles, reads = [], []
         for n, stride, factor in zip(padded, strides, recipe.factors):
             # Reconstruct the quotient and remainder axes independently.
@@ -141,7 +151,7 @@ def _decode_backing(recipe, mlir, plan, manifest):
     from .artifact import _admit
 
     broadcast = isinstance(recipe, RepeatedReadRecipe)
-    schema = 10 if isinstance(recipe, RepeatRecipe) else 9 if broadcast else 8
+    schema = 10 if isinstance(recipe, (RepeatRecipe, InterleaveRecipe)) else 9 if broadcast else 8
     _validate_base(manifest, (schema, 0))
     layout = dict(manifest)
     views = layout.pop("broadcast" if broadcast else "views")

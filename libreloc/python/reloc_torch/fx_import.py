@@ -20,7 +20,9 @@ import struct
 
 from . import compat
 from .recipe import (BindingParam, Cast, Dequantize, Fill, InlineParam, IndexSelect, Pad, Recipe, Reshape,
-                     BroadcastRecipe, RepeatRecipe, RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe, TensorSpec, Transpose, Window)
+                     BroadcastRecipe, InterleaveRecipe, RepeatRecipe, RepeatedReadRecipe,
+                     ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe,
+                     TensorSpec, Transpose, Window)
 from .symbolic import (Const, SymbolSource, UnsupportedSymbolicExpr, dense_strides,
                        add, expression, infer_reshape, mul, operation_shape, product)
 
@@ -132,6 +134,8 @@ def normalize_graph(gm, example_inputs=None):
                 # unsupported call look like an unknown target.
                 reason = str(error)
                 node.meta['reloc_reason'] = reason if reason in {
+                    'interleave_arguments', 'interleave_axis', 'interleave_count', 'interleave_rank',
+                    'interleave_output_size', 'interleave_tensor', 'interleave_cuda_source', 'symbolic_interleave',
                     'repeat_arguments', 'repeat_factor', 'repeat_rank', 'repeat_source', 'symbolic_repeat',
                     'broadcast_arguments', 'broadcast_shape', 'broadcast_source', 'broadcast_rank',
                     'broadcast_witness', 'symbolic_broadcast', 'integer_overflow',
@@ -849,7 +853,7 @@ def _copy_regions(gm, normalized, candidates, exclusions):
 
 def _repeated_read_candidate(gm, nodes, originals, view, transfer):
     import torch
-    from .symbolic import repeat_shape
+    from .symbolic import interleave_shape, repeat_shape
 
     kind = compat.fx_kind(view)
 
@@ -861,7 +865,10 @@ def _repeated_read_candidate(gm, nodes, originals, view, transfer):
              source.dtype in (torch.float16, torch.float32, torch.bfloat16), kind + '_source')
     _require(not source.requires_grad or not torch.is_grad_enabled(), 'requires_grad')
     expand_as = view.target is torch.ops.aten.expand_as.default
-    if kind == 'repeat':
+    if kind == 'interleave':
+        _, count, axis = view.args
+        shape = interleave_shape(source.shape, count, axis, source.element_size())
+    elif kind == 'repeat':
         factors = tuple(view.args[1])
         shape = repeat_shape(source.shape, factors, source.element_size())
     else:
@@ -893,7 +900,12 @@ def _repeated_read_candidate(gm, nodes, originals, view, transfer):
     _safety(nodes, root, [view, transfer], multiple_results=True)
     original, _ = _extract(gm, originals[view.name], [originals[transfer.name]], context, ())
     witness = (view.args[1].name,) if expand_as else ()
-    recipe = RepeatRecipe(src, factors, scalar) if kind == 'repeat' else BroadcastRecipe(src, shape, scalar)
+    if kind == 'interleave':
+        recipe = InterleaveRecipe(src, count, axis, scalar)
+    elif kind == 'repeat':
+        recipe = RepeatRecipe(src, factors, scalar)
+    else:
+        recipe = BroadcastRecipe(src, shape, scalar)
     return Candidate(root.name, transfer.name, (view.name, transfer.name),
                      recipe, (), (), original,
                      device=result.device, parameters=witness)
@@ -1038,7 +1050,7 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
         if not _transfer(transfer) or transfer in seen:
             continue
         view = _tensor_input(transfer)
-        if view is not None and compat.fx_kind(view) in ('broadcast', 'repeat'):
+        if view is not None and compat.fx_kind(view) in ('broadcast', 'repeat', 'interleave'):
             seen.add(transfer)
             try:
                 independent.append(_repeated_read_candidate(gm, nodes, originals, view, transfer))

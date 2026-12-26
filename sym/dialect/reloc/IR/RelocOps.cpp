@@ -19,6 +19,52 @@ using namespace mlir;
 using namespace mlir::reloc;
 
 namespace {
+LogicalResult interleaveLayout(Operation *op, int64_t count, IntegerAttr axis,
+                               SmallVectorImpl<int64_t> &tiles,
+                               SmallVectorImpl<int64_t> &reads,
+                               SmallVectorImpl<int64_t> &writes) {
+  auto input = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
+  auto output = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  auto elements = staticElementCount(input);
+  auto src = input.getShape();
+  auto dst = output.getShape();
+  if (!elements || !staticElementCount(output) ||
+      input.getElementType() != output.getElementType() || count <= 0 ||
+      dst.size() != (axis ? src.size() : 1) || dst.size() >= 64)
+    return op->emitOpError(
+        "expected a positive interleave count and static compatible shapes");
+  size_t selected = axis ? axis.getInt() : 0;
+  if (selected >= dst.size())
+    return op->emitOpError("interleave axis out of range");
+
+  // Splitting j into [j / count, j % count] makes the remainder a
+  // zero-stride read. The verified output bounds every write product.
+  tiles.resize(dst.size() + 1);
+  reads.resize(tiles.size());
+  writes.resize(tiles.size());
+  int64_t read = 1, write = 1;
+  for (size_t i = dst.size(); i-- > 0;) {
+    int64_t n =
+        axis ? cast<sym::ConstantExprAttr>(src[i]).getValue() : *elements;
+    int64_t m = cast<sym::ConstantExprAttr>(dst[i]).getValue();
+    if (m % n || m / n != (i == selected ? count : 1))
+      return op->emitOpError("interleave result disagrees with count or axis");
+    if (i == selected) {
+      tiles[i + 1] = count;
+      reads[i + 1] = 0;
+      writes[i + 1] = write;
+      write *= count;
+    }
+    size_t pos = i > selected ? i + 1 : i;
+    tiles[pos] = n;
+    reads[pos] = read;
+    writes[pos] = write;
+    read *= n;
+    write *= n;
+  }
+  return success();
+}
+
 LogicalResult broadcastLayout(Operation *op, SmallVectorImpl<int64_t> &reads,
                               SmallVectorImpl<int64_t> &writes,
                               SmallVectorImpl<int64_t> *tiles = nullptr) {
@@ -94,11 +140,34 @@ LogicalResult RepeatOp::verify() {
   return computeTiles(tiles, reads, writes);
 }
 
+LogicalResult
+RepeatInterleaveOp::computeTiles(SmallVectorImpl<int64_t> &tiles,
+                                 SmallVectorImpl<int64_t> &reads,
+                                 SmallVectorImpl<int64_t> &writes) {
+  return interleaveLayout(*this, getCountAttr().getInt(), getAxisAttr(), tiles,
+                          reads, writes);
+}
+
+LogicalResult RepeatInterleaveOp::verify() {
+  SmallVector<int64_t> tiles, reads, writes;
+  return computeTiles(tiles, reads, writes);
+}
+
 LogicalResult BroadcastCopyOp::verify() {
   SmallVector<int64_t> tiles, reads, writes;
-  if (failed(broadcastLayout(*this, reads, writes,
-                             getTilesAttr() ? &tiles : nullptr)))
-    return failure();
+  if (auto count = getInterleaveAttr()) {
+    if (!getTilesAttr())
+      return emitOpError("interleave requires explicit tile axes");
+    if (failed(interleaveLayout(*this, count.getInt(), getAxisAttr(), tiles,
+                                reads, writes)))
+      return failure();
+  } else {
+    if (getAxisAttr())
+      return emitOpError("axis requires interleave");
+    if (failed(broadcastLayout(*this, reads, writes,
+                               getTilesAttr() ? &tiles : nullptr)))
+      return failure();
+  }
   if (getTilesAttr() && getTilesAttr().asArrayRef() != ArrayRef<int64_t>(tiles))
     return emitOpError("expected tile axes matching source periods");
   if (getReads() != ArrayRef<int64_t>(reads) ||
