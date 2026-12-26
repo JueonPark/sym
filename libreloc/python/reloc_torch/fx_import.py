@@ -19,6 +19,7 @@ import math
 import struct
 
 from . import compat
+from .storage import ELEMENT_BYTES, STORAGE_ONLY
 from .recipe import (BindingParam, Cast, Dequantize, Fill, INDEXED_BY_KIND, InlineParam, IndexSelect, Pad, Recipe, Reshape,
                      BroadcastRecipe, InterleaveRecipe, MaskedFillRecipe, RepeatRecipe, RepeatedReadRecipe,
                      ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe,
@@ -170,6 +171,13 @@ def _options(node):
 
 
 def _tensor_input(node):
+    # Rejected functional embeddings retain their original IDs-first order.
+    # Their IDs can still be the output of an independent layout transfer.
+    if 'reloc_reason' in node.meta:
+        import torch
+        if node.target is torch.nn.functional.embedding:
+            table = node.args[1] if len(node.args) > 1 else node.kwargs.get('weight')
+            return table if hasattr(table, 'op') else None
     return node.args[0] if node.args and hasattr(node.args[0], 'op') else None
 
 
@@ -375,7 +383,7 @@ def _recipe(root, members):
     context = compat.SymbolicContext.from_tensor(source)
     src = context.tensor_spec(source, require_dense=False)
     _require(src.offset == Const(0) and src.strides == dense_strides(src.shape), 'source_layout')
-    _require(src.dtype in {'float32', 'float16', 'bfloat16', 'int8'}, 'unsupported_dtype')
+    _require(src.dtype in ELEMENT_BYTES, 'unsupported_dtype')
     windowed = any(compat.fx_kind(node) == 'slice' for node in members)
     if windowed:
         _require(not context.sources, 'symbolic_window')
@@ -525,6 +533,7 @@ def _recipe(root, members):
                 except UnsupportedSymbolicExpr:
                     strides = None
         elif kind == 'pad':
+            _require(current_dtype not in STORAGE_ONLY, 'storage_transform_unsupported')
             _require(compat.dtype_name(value.dtype) == current_dtype, 'typed_transform_unavailable')
             context.add_pad_sizes(node)
             widths = opts['pad']
@@ -1151,6 +1160,11 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
             indexed = any(compat.fx_kind(n) in INDEXED_BY_KIND for n in members)
             recipe, context, extent_guards, parameters = (
                 _indexed_recipe(root, members) if indexed else _recipe(root, members))
+            if recipe.source.dtype in STORAGE_ONLY:
+                _require(not indexed, 'storage_transform_unsupported')
+                # A dense reshape or direct transfer has no reordering to fuse.
+                _require(any(isinstance(op, Transpose) and op.perm != tuple(range(len(op.perm)))
+                             for op in recipe.operations), 'native_dense_copy')
             original, bindings = _extract(gm, originals[root.name], [originals[n.name] for n in members], context,
                                           [originals[p.name] for p in parameters])
             candidates.append(Candidate(root.name, members[-1].name, tuple(n.name for n in members), recipe, context.sources, bindings, original, extent_guards,

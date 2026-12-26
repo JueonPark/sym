@@ -634,6 +634,12 @@ PYBIND11_MODULE(_pyreloc, m) {
           "num_axes",
           [](const reloc::RelocationPlan &p) { return p.axes.size(); })
       .def_property_readonly("element_size", &planElementSize)
+      .def_property_readonly("storage_dtypes",
+                             [](const reloc::RelocationPlan &p) {
+                               return py::make_tuple(
+                                   dtypeName(p.src.elementType),
+                                   dtypeName(p.dst.elementType));
+                             })
       .def_property_readonly(
           "no_copy", [](const reloc::RelocationPlan &p) { return p.noCopy; })
       .def("__repr__", [](const reloc::RelocationPlan &p) {

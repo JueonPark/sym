@@ -51,6 +51,16 @@ const at::Tensor &unpack(const py::handle &object, const char *what) {
   return THPVariable_Unpack(object.ptr());
 }
 
+// Shape signatures survive rebinding. The new allocation may have a
+// different alignment (for instance a tensor backed by an external buffer).
+void checkStorage(const at::Tensor &tensor, const char *what) {
+  if (tensor.is_neg() || tensor.is_conj())
+    throw py::value_error(std::string(what) + " must have physical values");
+  if ((tensor.scalar_type() == at::kInt || tensor.scalar_type() == at::kLong) &&
+      reinterpret_cast<uintptr_t>(tensor.data_ptr()) % tensor.element_size())
+    throw py::value_error(std::string(what) + " has unaligned storage");
+}
+
 /// The same declaration reloc_torch.transport._storage_view derives in Python:
 /// the allocation (storage base, nbytes) and the logical view over it.
 reloc::BufferView viewOf(const at::Tensor &tensor, const char *what) {
@@ -58,6 +68,7 @@ reloc::BufferView viewOf(const at::Tensor &tensor, const char *what) {
     throw py::value_error(std::string(what) + " must not require grad");
   if (tensor.layout() != at::kStrided)
     throw py::value_error(std::string(what) + " must be a strided tensor");
+  checkStorage(tensor, what);
   const at::Storage &storage = tensor.storage();
   reloc::BufferView view;
   view.base = reinterpret_cast<uintptr_t>(storage.data());
@@ -88,7 +99,8 @@ void checkDtype(const at::Tensor &tensor, const std::string &dtype,
   const std::string actual = std::string(c10::toString(tensor.scalar_type()));
   static const std::pair<const char *, const char *> names[] = {
       {"Float", "float32"}, {"Half", "float16"}, {"Char", "int8"},
-      {"Int", "int32"},     {"Long", "int64"},   {"BFloat16", "bfloat16"}};
+      {"Int", "int32"},     {"Long", "int64"},   {"BFloat16", "bfloat16"},
+      {"Byte", "uint8"},    {"Bool", "bool"}};
   std::string canonical = actual;
   for (const auto &[aten, torch] : names)
     if (actual == aten)
@@ -161,6 +173,7 @@ class PreparedTensorGroup {
         !tensor.strides().equals(metadata.strides))
       throw py::value_error(std::string(what) +
                             " metadata differs from prepared program");
+    checkStorage(tensor, what);
     return tensor;
   }
 

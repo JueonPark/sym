@@ -14,6 +14,7 @@ leading stack offsets and schema 6 describes per-row concat prefixes.
 Schema 7 records byte offsets for writes into an initial destination.
 """
 from dataclasses import dataclass, field
+from .storage import ELEMENT_BYTES
 from .symbolic import DimensionSource, Expr, contract_sources
 
 _TENSOR_DTYPES = {'float32': 32, 'float16': 16, 'bfloat16': 16, 'int8': 8}
@@ -80,7 +81,7 @@ class BindingContract:
         for spec in (*self.inputs, *self.outputs):
             if not spec.shape or len(spec.strides) != len(spec.shape):
                 raise ValueError('expected one stride per axis and positive rank')
-            if spec.dtype not in (*_PARAM_DTYPES, 'int64'):
+            if spec.dtype not in ELEMENT_BYTES:
                 raise ValueError('unsupported binding dtype')
         object.__setattr__(self, 'sources', contract_sources(self))
 

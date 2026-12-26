@@ -204,6 +204,36 @@ bound = pyreloc.bind(plan, compiled.bind_values(source_tensor))
 This surface prepares and binds a host relocation plan only; the sections
 below describe execution.
 
+## Integer and boolean layout transfers
+
+```python
+def upload(ids):
+    return ids.t().contiguous().cuda()
+
+
+def download(mask):
+    return mask.t().contiguous().cpu()
+```
+
+For blocking H2D and D2H, `RelocBackend` can fold a materialized permutation
+with supported reshapes on dense, zero-offset, positive-rank `int32`, `int64`,
+`uint8` and `bool` tensors. Inputs and results keep their logical dtype.
+Each boolean occupies one byte. A GPU embedding table can consume the
+uploaded IDs in Inductor. This support does not extend the element types
+accepted for indexed reads, padding, casts or quantization.
+
+Unaligned integer storage returns to PyTorch with `unaligned_storage`.
+Noncontiguous roots, unmaterialized noncanonical results and nonblocking
+copies retain the existing layout and transfer exclusions. Direct copies
+and reshape-only transfers stay with PyTorch (`native_dense_copy`). Explicit
+identity plans remain available through `reloc_torch.backend.identity_recipe`
+and `CompilerClient.compile`. The distinction avoids paying staging overhead
+when there is no layout work to combine with the transfer.
+
+Run `python -m bench.issue333.storage_payloads --profile` for direct copy
+controls, isolated reorders in both directions and token lookup requests
+with the embedding table resident on CUDA.
+
 ## Host scalar masked fill
 
 ```python

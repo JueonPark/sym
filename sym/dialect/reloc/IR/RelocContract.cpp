@@ -183,6 +183,25 @@ bool ContractAttr::hasImplicitLayoutsAndNoGuards() const {
 
 LogicalResult RelocDialect::verifyOperationAttribute(Operation *op,
                                                      NamedAttribute attr) {
+  // The v0 layout plan moves whole bytes. Preserve the logical Torch type
+  // without either bit-packing bool or giving uint8 signed arithmetic.
+  if (attr.getName() == "reloc.storage_dtype") {
+    auto name = dyn_cast<StringAttr>(attr.getValue());
+    if (!name || (name.getValue() != "bool" && name.getValue() != "uint8"))
+      return op->emitOpError("expected bool or uint8 storage dtype");
+    auto byteTensor = [](TypeRange types) {
+      if (types.size() != 1)
+        return false;
+      auto tensor = dyn_cast<sym::SymbolicTensorType>(types.front());
+      return tensor && tensor.getElementType().isSignlessInteger(8);
+    };
+    auto fn = dyn_cast<FunctionOpInterface>(op);
+    if (!fn || !byteTensor(fn.getArgumentTypes()) ||
+        !byteTensor(fn.getResultTypes()))
+      return op->emitOpError(
+          "expected one i8 input and one i8 result for byte storage");
+    return success();
+  }
   if (attr.getName() != "reloc.contract")
     return success();
   auto contract = dyn_cast<ContractAttr>(attr.getValue());
