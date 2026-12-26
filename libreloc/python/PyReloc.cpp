@@ -235,6 +235,8 @@ py::dict indexedMetadata(const reloc::IndexedRelocationPlan &plan) {
     result[pair.first] = descriptor;
   }
   result["axis"] = plan.axis;
+  if (plan.takeAlong)
+    result["take_along_dim"] = true;
   result["policy"] = policyName(plan.policy);
   return result;
 }

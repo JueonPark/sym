@@ -745,17 +745,25 @@ executeHostWindow(const Program &program, uint32_t from, uint32_t to,
     const uint32_t inputWidth = widthAt(program, 0),
                    outputWidth = widthAt(program, to);
     const int64_t columns = program.indexedRowElements;
-    const int64_t rowCount = static_cast<int64_t>(program.rowIndices.size());
+    const int64_t rowCount =
+        program.gatherAxis < 0 ? static_cast<int64_t>(program.rowIndices.size())
+                               : program.plan.layout.L;
     // Use the global output coordinate even when staging starts mid-row.
     // IDs are already range-checked against the selected source axis.
     auto sourceRow = [&](int64_t row) {
-      int64_t id = program.rowIndices[row];
       if (program.gatherAxis < 0)
-        return id;
+        return program.rowIndices[row];
       int64_t width = program.plan.resultExtents[1];
-      return program.gatherAxis == 0
-                 ? id * program.gatherColumns + row % width
-                 : (row / width) * program.gatherColumns + id;
+      if (program.gatherAxis == 0) {
+        int64_t id =
+            program.rowIndices[program.broadcastIndices ? row / width : row];
+        return id * program.gatherColumns +
+               (program.gatherColumns == 1 ? 0 : row % width);
+      }
+      int64_t id =
+          program.rowIndices[program.broadcastIndices ? row % width : row];
+      int64_t source = program.indexedSourceRows == 1 ? 0 : row / width;
+      return source * program.gatherColumns + id;
     };
     const int64_t rowBytes = columns * outputWidth;
     int64_t first = 0, last = rowCount;

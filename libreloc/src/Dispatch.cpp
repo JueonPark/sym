@@ -1286,6 +1286,12 @@ prepareIndexSelect(const IndexedBoundPlan &bound, const BufferView &source) {
       return fail("plan_mismatch", "expected a matrix gather binding");
     program.gatherAxis = bound.gatherAxis;
     program.gatherColumns = bound.sourceExtents[1];
+    program.broadcastIndices =
+        static_cast<int64_t>(bound.indices.size()) != program.plan.layout.L;
+    if (program.broadcastIndices &&
+        static_cast<int64_t>(bound.indices.size()) !=
+            bound.selected.resultExtents[bound.gatherAxis])
+      return fail("plan_mismatch", "invalid compact matrix index count");
   }
   program.rowIndices = bound.indices;
   if (auto error =

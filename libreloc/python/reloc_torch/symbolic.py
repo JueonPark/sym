@@ -300,7 +300,7 @@ def infer_reshape(source_shape, target_shape):
 
 
 def operation_shape(shape, operation):
-    from .recipe import TYPED_OPERATIONS, Gather, IndexSelect, Pad, Reshape, Transpose, Window
+    from .recipe import TYPED_OPERATIONS, Gather, IndexSelect, Pad, Reshape, TakeAlongDim, Transpose, Window
     if isinstance(operation, TYPED_OPERATIONS):
         # Value transforms are element-wise: the logical shape is unchanged.
         return tuple(shape)
@@ -311,6 +311,17 @@ def operation_shape(shape, operation):
             if start + (count - 1) * step >= expression(shape[axis]).value:
                 raise UnsupportedSymbolicExpr('window exceeds source axis')
             return (*shape[:axis], Const(count), *shape[axis+1:])
+        case TakeAlongDim(indices, axis):
+            if len(shape) != 2:
+                raise UnsupportedSymbolicExpr('take_along_dim_rank')
+            result = [expression(d) for d in indices.shape]
+            other = 1 - axis
+            source = expression(shape[other])
+            if result[other] == Const(1):
+                result[other] = source
+            elif source != Const(1) and result[other] != source:
+                raise UnsupportedSymbolicExpr('take_along_dim_shape')
+            return tuple(result)
         case Gather(indices, _):
             return tuple(expression(d) for d in indices.shape)
         case IndexSelect(indices, 0):

@@ -961,6 +961,8 @@ validateIndexedPlan(const IndexedRelocationPlan &plan) {
         return "indexed plan extents must be positive";
   }
   const bool gather = plan.indices.extents.size() == 2;
+  if (plan.takeAlong && (!gather || plan.indices.elementType.bitwidth != 64))
+    return "take_along_dim requires matrix i64 indices";
   if (gather && (plan.axis > 1 || plan.source.extents.size() != 2))
     return "gather requires a matrix source and axis 0 or 1";
   if ((!gather && (plan.axis != 0 || plan.indices.extents.size() != 1)) ||
@@ -976,6 +978,19 @@ validateIndexedPlan(const IndexedRelocationPlan &plan) {
     const auto &b =
         gather || i == 0 ? plan.indices.extents[i] : plan.source.extents[i];
     const auto &src = plan.source.extents[i];
+    if (plan.takeAlong && i != plan.axis) {
+      // Symbolic compatibility is checked again with concrete bindings.
+      if (b.size() == 1 && src.size() == 1 && b[0].op == ExprOp::PushConst &&
+          src[0].op == ExprOp::PushConst) {
+        auto x = src[0].value, y = b[0].value;
+        if (x != y && x != 1 && y != 1)
+          return "incompatible take_along_dim broadcast";
+        if (a.size() == 1 && a[0].op == ExprOp::PushConst &&
+            a[0].value != std::max(x, y))
+          return "take_along_dim result extent mismatch";
+      }
+      continue;
+    }
     if (gather && i != plan.axis && b.size() == 1 && src.size() == 1 &&
         b[0].op == ExprOp::PushConst && src[0].op == ExprOp::PushConst &&
         b[0].value > src[0].value)
@@ -1007,6 +1022,9 @@ IndexedDecodeResult decodeIndexedPlan(const uint8_t *data, size_t size) {
       !parseTensorDesc(reader, plan.symbols.size(), plan.result) ||
       !reader.readU32(plan.axis))
     return reader.error();
+  constexpr uint32_t takeAlongFlag = 1u << 31;
+  plan.takeAlong = (plan.axis & takeAlongFlag) != 0;
+  plan.axis &= ~takeAlongFlag;
   uint8_t policy = 0;
   if (!reader.readU8(policy))
     return reader.error();

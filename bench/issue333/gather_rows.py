@@ -25,7 +25,7 @@ def inputs():
     return torch.randn(128, 256), torch.randint(256, (128, 64))
 
 
-def diagnostics(artifact, x, ids):
+def diagnostics(artifact, x, ids, reference=case):
     """Separate index preparation and native gather/cast/upload outside graph timing."""
     view = _storage_view(x, "host", -1)
     bindings = artifact.bind_values(x, ids)
@@ -36,7 +36,8 @@ def diagnostics(artifact, x, ids):
         bound = pyreloc.bind_indexed(plan, bindings, ("int64", list(ids.shape), data))
         return pyreloc.prepare_index_select_program(bound, view)
 
-    out = torch.empty(ids.shape, device="cuda:0", dtype=torch.float16)
+    expected = reference(x, ids)
+    out = torch.empty_like(expected)
     destination = _storage_view(out, "cuda", out.device.index)
     stream = torch.cuda.current_stream().cuda_stream
     samples = []
@@ -47,13 +48,14 @@ def diagnostics(artifact, x, ids):
             native, caller_stream=stream, gather_threads=8, owners=(x, out)))
         if step >= 3:
             samples.append((prep_ms, execute_ms))
-    torch.testing.assert_close(out, case(x, ids), rtol=0, atol=0, check_stride=True)
-    return dict(index_bytes=ids.nbytes, wire_bytes=report["payload_bytes_transferred"],
+    torch.testing.assert_close(out, expected, rtol=0, atol=0, check_stride=True)
+    assert report["parameter_bytes"] == ids.nbytes
+    return dict(index_bytes=report["parameter_bytes"], wire_bytes=report["payload_bytes_transferred"],
                 **{key: dict(p50_ms=median(series), p95_ms=sorted(series)[18])
                    for key, series in zip(("snapshot_bind_prepare", "gather_cast_upload"), zip(*samples))})
 
 
-def compare(fn, args, profile):
+def compare(fn, args, profile, *, cpu_allocations=False):
     expected = fn(*args)
     for arm in ("eager", "inductor", "sym"):
         torch._dynamo.reset()
@@ -85,7 +87,16 @@ def compare(fn, args, profile):
                 assert stats["typed_payload_bytes"] == 24 * expected.nbytes
                 assert not stats["fallbacks"]
             events = device_events(lambda: run(*args)) if profile else None
-            print(json.dumps(dict(case=fn.__name__, arm=arm, cold_ms=cold, **measurements,
+            allocations = {}
+            if profile and cpu_allocations:
+                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU],
+                                            profile_memory=True) as trace:
+                    run(*args)
+                    torch.cuda.synchronize()
+                allocations["cpu_allocations"] = [
+                    (e.name, e.self_cpu_memory_usage) for e in trace.events()
+                    if e.self_cpu_memory_usage > 0]
+            print(json.dumps(dict(case=fn.__name__, **allocations, arm=arm, cold_ms=cold, **measurements,
                                   index_bytes=args[1].nbytes, output_bytes=expected.nbytes,
                                   cuda_events=events, graphs=graphs, stats=stats)), flush=True)
         finally:

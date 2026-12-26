@@ -27,8 +27,8 @@ from .recipe import (
     Cast,
     Dequantize,
     InlineParam,
-    Gather,
-    IndexSelect,
+    INDEXED_BY_KIND,
+    INDEXED_OPERATIONS,
     Pad,
     Quantize,
     Recipe,
@@ -855,9 +855,8 @@ def _encode_recipe(recipe):
         if isinstance(operation, Window):
             operations.append(dict(kind="window", axis=operation.axis, start=operation.start,
                                    count=operation.count, step=operation.step))
-        elif isinstance(operation, (IndexSelect, Gather)):
-            kind = 'gather' if isinstance(operation, Gather) else 'index_select'
-            operations.append({'kind': kind, 'axis': operation.axis,
+        elif isinstance(operation, INDEXED_OPERATIONS):
+            operations.append({'kind': operation.kind, 'axis': operation.axis,
                                'indices': _encode_descriptor(operation.indices)})
         elif isinstance(operation, Transpose):
             operations.append({"kind": "transpose", "perm": list(operation.perm)})
@@ -954,9 +953,9 @@ def _decode_recipe(value):
             if kind == "window":
                 _exact_keys(item, ("kind", "axis", "start", "count", "step"), "window")
                 operations.append(Window(item["axis"], item["start"], item["count"], item["step"]))
-            elif kind in ('index_select', 'gather'):
+            elif isinstance(kind, str) and kind in INDEXED_BY_KIND:
                 _exact_keys(item, ('kind', 'axis', 'indices'), kind)
-                selection = Gather if kind == 'gather' else IndexSelect
+                selection = INDEXED_BY_KIND[kind]
                 operations.append(selection(_parse_descriptor(item['indices'], 'indices', index=True),
                                             _integer(item['axis'], kind + ' axis')))
             elif kind == "transpose":

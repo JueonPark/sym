@@ -252,11 +252,12 @@ def Reloc_TypedPlanAttr : Reloc_Attr<"TypedPlan", "typed_plan"> {
 }
 
 def Reloc_IndexedPlanAttr : Reloc_Attr<"IndexedPlan", "indexed_plan"> {
-  let summary = "Dense row selection or matrix gather with an optional floating-point cast";
+  let summary = "Dense row or matrix selection with an optional floating-point cast";
   let parameters = (ins "TensorDescAttr":$source, "TensorDescAttr":$indices,
                         "TensorDescAttr":$result, StringRefParameter<>:$policy,
-                        OptionalParameter<"::mlir::IntegerAttr">:$gatherAxis);
-  let assemblyFormat = "`<` $source `,` $indices `,` $result `,` $policy (`gather` $gatherAxis^)? `>`";
+                        OptionalParameter<"::mlir::IntegerAttr">:$gatherAxis,
+                        OptionalParameter<"::mlir::IntegerAttr">:$takeAlongAxis);
+  let assemblyFormat = "`<` $source `,` $indices `,` $result `,` $policy (`gather` $gatherAxis^)? (`take_along_dim` $takeAlongAxis^)? `>`";
   let genVerifyDecl = 1;
 }
 

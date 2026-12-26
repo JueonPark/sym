@@ -363,11 +363,11 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
               return markFallback(chain, "structural");
 
     if (llvm::any_of(chain, [](Operation *op) {
-          return isa<IndexSelectOp, GatherOp>(op);
+          return isa<IndexSelectOp, GatherOp, TakeAlongDimOp>(op);
         })) {
       auto *select = chain.front();
-      if (!isa<IndexSelectOp, GatherOp>(select) || chain.size() > 2 ||
-          (chain.size() == 2 && !isa<CastOp>(tail)))
+      if (!isa<IndexSelectOp, GatherOp, TakeAlongDimOp>(select) ||
+          chain.size() > 2 || (chain.size() == 2 && !isa<CastOp>(tail)))
         return markFallback(chain, "indexed_chain_unsupported");
       auto descriptor = [&](Type type) {
         auto tensor = cast<sym::SymbolicTensorType>(type);
@@ -385,7 +385,10 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
           descriptor(select->getOperand(1).getType()),
           descriptor(tail->getResult(0).getType()), policy,
           isa<GatherOp>(select) ? cast<GatherOp>(select).getAxisAttr()
-                                : IntegerAttr{});
+                                : IntegerAttr{},
+          isa<TakeAlongDimOp>(select)
+              ? cast<TakeAlongDimOp>(select).getAxisAttr()
+              : IntegerAttr{});
       if (!plan)
         return failure();
       OpBuilder rewriter(tail);

@@ -738,7 +738,7 @@ int main(int argc, char **argv) {
     if (isa<reloc::WindowOp>(op))
       return unsupported("window_unsupported",
                          "wire v0-v2 cannot encode a window base");
-    if (isa<reloc::IndexSelectOp, reloc::GatherOp>(op)) {
+    if (isa<reloc::IndexSelectOp, reloc::GatherOp, reloc::TakeAlongDimOp>(op)) {
       Value index = op.getOperand(1);
       if (!indexedSignature || chainCount != 0 ||
           index != function.getArgument(1) || !index.hasOneUse())
@@ -855,11 +855,16 @@ int main(int argc, char **argv) {
     meta["symbols"] = std::move(symbols);
     meta["logical_source"] = std::move(logicalSource);
     meta["logical_destination"] = std::move(logicalDestination);
-    meta[plan.getGatherAxis() ? "gather" : "index_select"] = json::Object{
-        {"axis", plan.getGatherAxis() ? plan.getGatherAxis().getInt() : 0},
-        {"policy", plan.getPolicy()},
-        {"indices", descriptor(cast<sym::SymbolicTensorType>(
-                        function.getArgument(1).getType()))}};
+    auto axis = plan.getTakeAlongAxis() ? plan.getTakeAlongAxis()
+                                        : plan.getGatherAxis();
+    const char *selection = plan.getTakeAlongAxis() ? "take_along_dim"
+                            : plan.getGatherAxis()  ? "gather"
+                                                    : "index_select";
+    meta[selection] =
+        json::Object{{"axis", axis ? axis.getInt() : 0},
+                     {"policy", plan.getPolicy()},
+                     {"indices", descriptor(cast<sym::SymbolicTensorType>(
+                                     function.getArgument(1).getType()))}};
     meta["constraints"] = json::Object{{"divisibility", json::Array{}}};
     meta["plan_sha256"] = digest(blob);
     meta["input_sha256"] = inputHash;

@@ -7,7 +7,7 @@ recipe *typed*: it compiles through ``sym-reloc-export --typed`` into a wire
 v1 typed plan with a schema-2 manifest (C3, issue #143). Stage parameters
 are exact bit patterns (``InlineParam``) or runtime bindings declared by
 name, dtype and extents (``BindingParam``); a recipe never holds a pointer.
-IndexSelect and Gather recipes use wire v2, with the physical source and a separate
+Indexed recipes use wire v2, with the physical source and a separate
 index operand descriptor. Index values are supplied at binding, never cached.
 Stack and concat recipes reuse ordered wire-v3 windows. Schema 5 describes
 leading stack offsets and schema 6 describes per-row concat prefixes.
@@ -93,6 +93,7 @@ class Reshape:
 @dataclass(frozen=True)
 class IndexSelect:
     """Dimension-0 selection using a separate runtime index operand."""
+    kind = "index_select"
     indices: TensorSpec
     axis: int = 0
 
@@ -104,6 +105,7 @@ class IndexSelect:
 @dataclass(frozen=True)
 class Gather:
     """One live index per output coordinate, without broadcasting."""
+    kind = "gather"
     indices: TensorSpec
     axis: int
 
@@ -111,6 +113,23 @@ class Gather:
         if (type(self.axis) is not int or self.axis not in (0, 1)
                 or len(self.indices.shape) != 2 or self.indices.dtype not in ('int32', 'int64')):
             raise ValueError('gather requires axis 0 or 1 and an int32/int64 matrix')
+
+
+@dataclass(frozen=True)
+class TakeAlongDim:
+    """Explicit-axis selection with singleton broadcasting and wrapped indices."""
+    kind = "take_along_dim"
+    indices: TensorSpec
+    axis: int
+
+    def __post_init__(self):
+        if (type(self.axis) is not int or self.axis not in (0, 1)
+                or len(self.indices.shape) != 2 or self.indices.dtype != 'int64'):
+            raise ValueError('take_along_dim requires axis 0 or 1 and an int64 matrix')
+
+
+INDEXED_OPERATIONS = (IndexSelect, Gather, TakeAlongDim)
+INDEXED_BY_KIND = {cls.kind: cls for cls in INDEXED_OPERATIONS}
 
 
 @dataclass(frozen=True)
@@ -342,7 +361,7 @@ class CopyRecipe(PlacementRecipe):
 @dataclass(frozen=True)
 class Recipe:
     source: TensorSpec
-    operations: tuple[Transpose | Reshape | Pad | Cast | Quantize | Dequantize | IndexSelect | Gather | Window, ...]
+    operations: tuple[Transpose | Reshape | Pad | Cast | Quantize | Dequantize | IndexSelect | Gather | TakeAlongDim | Window, ...]
     destination: TensorSpec
     direction: str
     # Named dimensions supplied by the graph, without an additional data read.
@@ -350,7 +369,7 @@ class Recipe:
 
     @property
     def contract(self):
-        indices = tuple(op.indices for op in self.operations if isinstance(op, (IndexSelect, Gather)))
+        indices = tuple(op.indices for op in self.operations if isinstance(op, INDEXED_OPERATIONS))
         if self.size_inputs:
             from .symbolic import Const, Symbol, dense_strides
             shape = tuple(Symbol(name) for name in self.size_inputs)
@@ -374,7 +393,7 @@ class Recipe:
 
     @property
     def indexed(self):
-        return any(isinstance(op, (IndexSelect, Gather)) for op in self.operations)
+        return any(isinstance(op, INDEXED_OPERATIONS) for op in self.operations)
 
     @property
     def windowed(self):

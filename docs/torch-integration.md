@@ -18,8 +18,9 @@ accepts the casts and dequantization forms listed in the
 [typed support matrix](typed-relocation-support.md). Quantize import and
 typed weight preparation remain gated. Evidence, counts and the support matrix
 live in [Torch support](torch-support.md); this guide records how to reproduce them.
-CPU dimension-0 `index_select` and matrix `gather` can also fuse with a
-blocking H2D transfer and an optional FP32/FP16 cast. See the examples in
+CPU dimension-0 `index_select`, matrix `gather` and explicit-axis matrix
+`take_along_dim` can also fuse with a blocking H2D transfer and an optional
+FP32/FP16 cast. See the examples in
 [Torch support](torch-support.md).
 
 The end-to-end handoff (build from a fresh checkout, every named example,

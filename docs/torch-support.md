@@ -124,9 +124,29 @@ indices return to PyTorch for its bounds error. Empty inputs, `sparse_grad=True`
 Run `python -m bench.issue333.gather_rows --profile` for transfer and request
 timings, including a separate native index preparation measurement.
 
-The indexed executor uses the retained typed transform/H2D ring. Chunks contain
-whole selected rows for `index_select` or individual elements for `gather`.
-Both write directly to local wire-format staging. Configure
+Explicit-axis `torch.take_along_dim`, `Tensor.take_along_dim` and
+`aten.take_along_dim.default` use the same source, layout and cast rules
+with an **int64** CPU index matrix. For example, a `[1, 64]` index matrix
+can select 64 columns from each row of a `[128, 256]` source.
+
+```python
+def load_shared_columns(features, columns):
+    return torch.take_along_dim(features, columns, dim=-1).half().cuda()
+```
+
+On the non-selected axis, the extents must agree or one operand must have
+extent 1. The compiler verifies the broadcast shape. The execution plan
+keeps the indices compact even when many results share the same ID.
+With an explicit axis PyTorch 2.14 wraps signed IDs modulo the selected
+source extent. Omitting the dimension or passing `dim=None` stays in PyTorch
+to preserve flattening and its distinct bounds errors. Empty tensors,
+unproven broadcasts and `out=` also retain the original graph. Run
+`python -m bench.issue333.take_along --profile` to compare allocation
+events, index payloads and completed transfers.
+
+The indexed executor uses the retained typed transform/H2D ring. Chunks
+contain whole selected rows for `index_select` or individual elements for
+matrix selection. Both write directly to local wire-format staging. Configure
 `pinning="pinned"` in `RelocBackend(transfer_options=...)` to permit asynchronous
 DMA; unconfigured automatic pinning remains pageable. Source descriptors and
 symbolic metadata proofs are reused. Each call snapshots and validates current

@@ -561,7 +561,17 @@ LogicalResult GatherOp::verify() {
     return emitOpError("gather must preserve element type");
   return IndexedPlanAttr::verify([&] { return emitOpError(); }, source,
                                  indexedDescriptor(getIndices().getType()),
-                                 result, "exact", getAxisAttr());
+                                 result, "exact", getAxisAttr(), {});
+}
+
+LogicalResult TakeAlongDimOp::verify() {
+  auto source = indexedDescriptor(getInput().getType());
+  auto result = indexedDescriptor(getResult().getType());
+  if (source.getElementType() != result.getElementType())
+    return emitOpError("take_along_dim must preserve element type");
+  return IndexedPlanAttr::verify([&] { return emitOpError(); }, source,
+                                 indexedDescriptor(getIndices().getType()),
+                                 result, "exact", {}, getAxisAttr());
 }
 
 LogicalResult IndexSelectOp::verify() {
@@ -573,7 +583,7 @@ LogicalResult IndexSelectOp::verify() {
     return emitOpError("index_select must preserve element type");
   return IndexedPlanAttr::verify([&] { return emitOpError(); }, source,
                                  indexedDescriptor(getIndices().getType()),
-                                 result, "exact", {});
+                                 result, "exact", {}, {});
 }
 
 LogicalResult IndexedPlanResultOp::verify() {

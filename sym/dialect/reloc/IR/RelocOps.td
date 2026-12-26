@@ -290,6 +290,20 @@ def Reloc_GatherOp : Reloc_Op<"gather", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Reloc_TakeAlongDimOp : Reloc_Op<"take_along_dim", [Pure]> {
+  let summary = "Select matrix elements with singleton broadcasting and wrapped IDs";
+  let description = [{
+    The selected extent comes from the indices. On the other axis the
+    extents must agree or one must be one. Each signed i64 index is reduced
+    modulo the selected source extent before use.
+  }];
+  let arguments = (ins Reloc_SymTensor:$input, Reloc_SymTensor:$indices,
+                       I64Attr:$axis);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = "$input `,` $indices `axis` $axis attr-dict `:` qualified(type($input)) `,` qualified(type($indices)) `->` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
 def Reloc_IndexSelectOp : Reloc_Op<"index_select", [Pure]> {
   let summary = "Select rows using a runtime signed integer index tensor";
   let description = [{

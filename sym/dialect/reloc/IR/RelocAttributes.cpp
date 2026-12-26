@@ -19,7 +19,7 @@ LogicalResult
 IndexedPlanAttr::verify(function_ref<InFlightDiagnostic()> emitError,
                         TensorDescAttr source, TensorDescAttr indices,
                         TensorDescAttr result, StringRef policy,
-                        IntegerAttr gatherAxis) {
+                        IntegerAttr gatherAxis, IntegerAttr takeAlongAxis) {
   for (auto desc : {source, indices, result}) {
     if (desc.getExtents().empty() || !desc.getStrides().empty() ||
         !sym::UnificationSolver::isConstantValue(desc.getOffset(), 0))
@@ -34,7 +34,25 @@ IndexedPlanAttr::verify(function_ref<InFlightDiagnostic()> emitError,
   auto src = source.getExtents(), dst = result.getExtents();
   bool integer =
       indexType.isSignlessInteger(32) || indexType.isSignlessInteger(64);
-  if (gatherAxis) {
+  if (takeAlongAxis) {
+    auto ids = indices.getExtents();
+    if (gatherAxis || !takeAlongAxis.getType().isSignlessInteger(64) ||
+        takeAlongAxis.getInt() < 0 || takeAlongAxis.getInt() > 1 ||
+        !indexType.isSignlessInteger(64) || src.size() != 2 ||
+        ids.size() != 2 || dst.size() != 2)
+      return emitError()
+             << "take_along_dim requires matrices, i64 indices and axis 0 or 1";
+    size_t axis = takeAlongAxis.getInt(), other = 1 - axis;
+    auto extent = ids[other];
+    if (sym::UnificationSolver::isConstantValue(extent, 1))
+      extent = src[other];
+    else if (extent != src[other] &&
+             !sym::UnificationSolver::isConstantValue(src[other], 1))
+      return emitError() << "cannot prove take_along_dim broadcast";
+    if (dst[axis] != ids[axis] || dst[other] != extent)
+      return emitError()
+             << "take_along_dim result must have the broadcast shape";
+  } else if (gatherAxis) {
     if (!gatherAxis.getType().isSignlessInteger(64) ||
         gatherAxis.getInt() < 0 || gatherAxis.getInt() > 1 || !integer ||
         src.size() != 2 || indices.getExtents().size() != 2)

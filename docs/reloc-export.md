@@ -302,14 +302,18 @@ a C3 frontend loads both, an older frontend rejects format 2 by version.
 
 ## Indexed export (`--indexed`, schema 3 / wire v2)
 
-`--indexed` accepts a two-argument function starting with either selection
-over `!sym.tensor` operands. Both preserve the source dtype.
+`--indexed` accepts a two-argument function starting with an indexed operation
+over `!sym.tensor` operands. Each preserves the source dtype.
 
 * `reloc.index_select %source, %indices axis 0` uses a rank-one i32/i64
   index operand and produces `[indices.shape[0], *source.shape[1:]]`.
 * `reloc.gather %source, %indices axis 1` uses an i32/i64 matrix and a
   matrix source. Axis 0 is also supported. The result shape equals the
   index shape and the non-selected extent must fit the source.
+* `reloc.take_along_dim %source, %indices axis 1` requires i64 matrix indices
+  and a matrix source. Axis 0 is also supported. The verifier proves equality
+  or singleton expansion on the other axis and checks the resulting shape.
+  Binding wraps IDs modulo the selected source extent.
 
 One following `reloc.cast` is allowed with `--typed` for f32→f16 `ieee_rne`
 or f16→f32 `exact`.
@@ -325,11 +329,12 @@ for a cast yields `typed_unsupported`.
 Successful manifests have `schema_version: 3`, `wire_version: 2` and the usual
 compiler identity, plan count, symbols, digests, logical descriptors and
 constraints. `logical_source` describes the **physical** source. Exactly one
-selection object appears, `index_select` for a vector or `gather` for a matrix.
+selection object appears, `index_select` for a vector or one of `gather` and
+`take_along_dim` for a matrix. The last mode requires `int64` indices.
 It contains the selected `axis`, `policy` (`exact` or `ieee_rne`) and
 `indices`, a descriptor with `shape`, dense `strides`, zero `offset` and
 `dtype: "int32" | "int64"`. Constraints contain an empty `divisibility` array;
-result-shape equalities and index bounds are mandatory native binding checks.
+native binding enforces the result shape and the selected index semantics.
 There are no `stages`, `fills` or `parameters` fields in this manifest.
 
 `CompiledRecipe` persists indexed recipes as portable `format_version: 3`.

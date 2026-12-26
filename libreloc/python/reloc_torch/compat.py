@@ -332,6 +332,10 @@ class SymbolicContext:
                 raise UnsupportedSymbolicExpr('noninteger source dimension')
             node = value.node
             expr, env = node.expr, node.shape_env
+            # Dynamo may specialize a SymInt to a literal while tracing a
+            # broadcast. expression() records that literal in the descriptor.
+            if isinstance(expr, sympy.Integer):
+                continue
             if not isinstance(expr, sympy.Symbol) or env is None or expr not in env.backed_var_to_val:
                 raise UnsupportedSymbolicExpr('source dimension is not an independent backed symbol')
             key = (env, expr)
@@ -691,6 +695,8 @@ def fx_kind(node):
         torch.cat: 'concat', torch.concat: 'concat', torch.concatenate: 'concat',
         aten.cat.default: 'concat', aten.concat.default: 'concat', aten.concatenate.default: 'concat',
         aten.cat.out: 'concat',
+        torch.take_along_dim: 'take_along_dim', aten.take_along_dim.default: 'take_along_dim',
+        aten.take_along_dim.out: 'take_along_dim',
         torch.gather: 'gather', aten.gather.default: 'gather', aten.gather.out: 'gather',
         aten.index_select.default: 'index_select', torch.index_select: 'index_select',
         aten.clone.default: 'materialize', aten.contiguous.default: 'materialize',
@@ -726,6 +732,7 @@ def fx_kind(node):
                 'reshape': 'reshape', 'contiguous': 'materialize', 'select': 'slice',
                 'squeeze': 'squeeze', 'unsqueeze': 'unsqueeze', 'flatten': 'flatten',
                 'narrow': 'slice', 'index_select': 'index_select', 'gather': 'gather',
+                'take_along_dim': 'take_along_dim',
                 'size': 'scalar'}.get(node.target)
     return None
 
@@ -972,6 +979,36 @@ def fx_canonical_call(node, source_value):
         if 'out' in node.kwargs:
             raise ValueError('unrecognized_fx_target')
         return aten.stack.default, node.args, dict(node.kwargs)
+    if kind == 'take_along_dim':
+        args, kwargs = list(node.args), dict(node.kwargs)
+        if 'out' in kwargs or node.target is aten.take_along_dim.out:
+            raise ValueError('take_along_dim_out')
+        if not args:
+            args.append(kwargs.pop('input' if 'input' in kwargs else 'self', None))
+        if len(args) == 1:
+            args.append(kwargs.pop('indices', None))
+        if len(args) == 2:
+            key = 'axis' if node.target is not aten.take_along_dim.default and 'axis' in kwargs else 'dim'
+            args.append(kwargs.pop(key, None))
+        if len(args) != 3 or kwargs or not is_tensor(source_value):
+            raise ValueError('take_along_dim_arguments')
+        root, index, dim = args
+        if dim is None:
+            raise ValueError('take_along_dim_flatten')
+        ids = graph_value(index) if hasattr(index, 'meta') else None
+        if not is_tensor(ids) or ids.dtype != torch.int64:
+            raise ValueError('take_along_dim_index')
+        if source_value.ndim != 2 or ids.ndim != 2:
+            raise ValueError('take_along_dim_rank')
+        if type(dim) is not int or not -2 <= dim < 2:
+            raise ValueError('take_along_dim_axis')
+        axis = dim % 2
+        if any(type(n) is int and not n for n in (*source_value.shape, *ids.shape)):
+            raise ValueError('empty_tensor')
+        src, idx = source_value.size(1-axis), ids.size(1-axis)
+        if type(src) is int and type(idx) is int and src != idx and src != 1 and idx != 1:
+            raise ValueError('take_along_dim_shape')
+        return aten.take_along_dim.default, (root, index, axis), {}
     if kind == 'gather':
         args, kwargs = list(node.args), dict(node.kwargs)
         if 'out' in kwargs or node.target is aten.gather.out:
