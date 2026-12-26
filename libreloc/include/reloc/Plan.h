@@ -191,6 +191,13 @@ struct IndexedRelocationPlan {
   bool embedding = false; // Append the table width to the original ID shape.
 };
 
+/// Wire v4. Each host mask element occupies one byte. The source and result
+/// have the same dense shape. The fill is an exact f16 or f32 bit pattern.
+struct MaskedFillPlan {
+  uint32_t bitwidth = 0, fillBits = 0;
+  std::vector<int64_t> shape, maskShape, maskStrides;
+};
+
 } // namespace reloc
 
 #endif // RELOC_PLAN_H

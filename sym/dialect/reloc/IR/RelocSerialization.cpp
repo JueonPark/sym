@@ -77,6 +77,21 @@ public:
     return assemble(3, nullptr);
   }
 
+  std::vector<uint8_t> encodeMask(MaskedFillPlanOp plan) {
+    auto src = cast<sym::SymbolicTensorType>(plan.getInput().getType());
+    auto mask = cast<sym::SymbolicTensorType>(plan.getMask().getType());
+    emitU32(src.getElementType().getIntOrFloatBitWidth());
+    emitU32(plan.getBits());
+    emitU32(src.getShape().size());
+    emitU32(mask.getShape().size());
+    for (auto tensor : {src, mask})
+      for (auto extent : tensor.getShape())
+        emitI64(cast<sym::ConstantExprAttr>(extent).getValue());
+    for (auto stride : plan.getReads())
+      emitI64(stride);
+    return assemble(4, nullptr);
+  }
+
   FailureOr<std::vector<uint8_t>> encode(PlanAttr plan,
                                          std::vector<std::string> *symbolNames);
   FailureOr<std::vector<uint8_t>>
@@ -574,6 +589,10 @@ PlanEncoder::assemble(uint32_t version, std::vector<std::string> *symbolNames) {
 }
 
 } // namespace
+
+std::vector<uint8_t> mlir::reloc::encodeMaskedFillPlan(MaskedFillPlanOp plan) {
+  return PlanEncoder(plan.getLoc()).encodeMask(plan);
+}
 
 FailureOr<std::vector<uint8_t>> mlir::reloc::encodeWindowPlans(
     uint32_t inputs, ArrayRef<WindowPlanResultOp> results, Location loc) {

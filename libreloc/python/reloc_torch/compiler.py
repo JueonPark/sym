@@ -93,7 +93,12 @@ class CompilerClient:
         return self._binary_digest if self.canonicalize else self._binary_digest + "+no-canonicalize"
 
     def compile(self, recipe):
-        from .recipe import RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe
+        from .recipe import MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe
+        if isinstance(recipe, MaskedFillRecipe):
+            from .masked_fill import admit_masked_fill
+            mlir = emit_mlir(recipe).encode()
+            plan, manifest = self._export(mlir, ["--masked-fill"])
+            return admit_masked_fill(recipe, mlir, plan, manifest)
         if isinstance(recipe, (RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
             from .window_artifact import admit_placement
             mlir = emit_mlir(recipe).encode()
