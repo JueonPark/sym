@@ -93,6 +93,14 @@ binds symbolic dimensions from the appropriate operand rather than fabricating
 a gathered source descriptor. Portable `CompiledRecipe` format 3 retains
 this contract across save/load; v0/v1 artifacts are unchanged.
 
+When another `index_select` reads the uploaded rows, the importer ends the
+indexed region before that GPU lookup. In [GraphSAGE](../bench/issue333/graphsage.py),
+Sym selects CPU feature rows by node ID, narrows them to FP16 and uploads
+them. Inductor handles the separate edge upload, neighbor lookups and
+`index_add_` into fresh accumulators. The importer still checks for multiple
+device transfers and mutations through aliases. The [boundary tests](../libreloc/python/tests/torch_frontend/test_graphsage_lookup.py)
+exercise changing IDs and batch lengths, invalid indices and compiler rejection.
+
 Other dimensions, CUDA indices, empty tensors, non-dense sources, `out=`,
 autograd, nonblocking copies and additional layouts/value transforms remain
 PyTorch operations. Escaping gathered intermediates and unsafe mutations also
