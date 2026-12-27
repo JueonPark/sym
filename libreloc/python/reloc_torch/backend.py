@@ -138,6 +138,7 @@ class RelocBackend:
         inductor_options=None,
         placement=None,
         d2h_policy=None,
+        d2h_shadow=None,
         prepared_execution=False,
         consumer_layout=False,
     ):
@@ -162,6 +163,11 @@ class RelocBackend:
         from .d2h import D2HPolicy
         if d2h_policy is not None and not isinstance(d2h_policy, D2HPolicy):
             raise TypeError("d2h_policy must be D2HPolicy or None")
+        if d2h_shadow is not None:
+            from .d2h_shadow import D2HShadow
+            if not isinstance(d2h_shadow, D2HShadow):
+                raise TypeError("d2h_shadow must be a D2HShadow or None")
+        self._d2h_shadow = d2h_shadow
         self._placement = placement
         from .automatic import normalize_policy
         self._prepared_execution = normalize_policy(prepared_execution)
@@ -319,7 +325,7 @@ class RelocBackend:
         if self._row_uploads is not None:
             self._row_uploads.close()
 
-    def compile_recipe(self, recipe):
+    def compile_recipe(self, recipe, *, _with_status=False):
         """Compile through the bounded cache; rejections raise ``UnsupportedRecipe``."""
         self._require_open()
         if isinstance(recipe, (AsyncH2DRecipe, D2HByteRecipe)):
@@ -336,7 +342,7 @@ class RelocBackend:
                 return admit(recipe, emit_mlir(recipe).encode(), result.plan, result.manifest)
 
             key = (recipe, self.compiler.identity, self.runtime.capability_identity)
-            return self._cache.get_or_compile(key, compile_transfer, self.diagnostics)
+            return self._cache.get_or_compile(key, compile_transfer, self.diagnostics, with_status=_with_status)
 
         if isinstance(recipe, (MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
             from .compiler import CompilerClient
@@ -433,7 +439,7 @@ class RelocBackend:
         report = self.importer(layout_graph, example_inputs)
         for exclusion in report.exclusions:
             self.diagnostics.record_exclusion(exclusion.reason)
-        rewritten, registrations, guards = self._rewrite(layout_graph, report.candidates)
+        rewritten, registrations, guards = self._rewrite(layout_graph, report.candidates, example_inputs)
         if self._compute_backend == "inductor":
             try:
                 # Inductor/AOT may mutate their input graph. Keep both our
@@ -456,7 +462,7 @@ class RelocBackend:
         return GraphCallable(gm, rewritten, registrations,
                              backend=self if guards or layout_graph is not gm else None, guards=guards)
 
-    def _rewrite(self, gm, candidates):
+    def _rewrite(self, gm, candidates, example_inputs=None):
         from torch.fx import GraphModule
 
         if not candidates:
@@ -493,7 +499,10 @@ class RelocBackend:
                 self.diagnostics.record_exclusion(reason)
                 continue
             try:
-                compiled = self.compile_recipe(candidate.recipe)
+                if self._d2h_shadow is not None and isinstance(candidate.recipe, D2HByteRecipe):
+                    compiled, cache = self.compile_recipe(candidate.recipe, _with_status=True)
+                else:
+                    compiled = self.compile_recipe(candidate.recipe)
             except UnsupportedRecipe as error:
                 self.diagnostics.record_fold_failure(error.reason)
                 continue
@@ -502,10 +511,26 @@ class RelocBackend:
                 continue
             if isinstance(candidate.recipe, D2HByteRecipe):
                 from .d2h import choose, triton_available
+                triton = triton_available()
                 selection, rows = choose(
-                    compiled, self._d2h_policy, triton=triton_available(),
+                    compiled, self._d2h_policy, triton=triton,
                     pinning=self._transfer_options.get('pinning', 'auto'),
                     min_pinned_bytes=self._transfer_options.get('min_pinned_bytes'))
+                decision_id = None
+                if self._d2h_shadow is not None:
+                    from .d2h_shadow import execution_context, isolated_graph
+                    shadow = self._d2h_shadow
+                    graph_id = isolated_graph(gm, candidate)
+                    source = compat.graph_value(originals[candidate.source])
+                    if source is None and example_inputs and graph_id != "unknown":
+                        source = example_inputs[0]
+                    source_device = getattr(source, "device", None)
+                    execution = execution_context(source_device, self._compute_backend,
+                                                  self._inductor_options, shadow.context)
+                    record = shadow.evaluate(compiled, self._d2h_policy, self._transfer_options,
+                                             triton, selection, rows, graph=graph_id,
+                                             execution=execution, device=source_device, compiler=self.compiler)
+                    decision_id = self.diagnostics.record_shadow(record, cache)
                 self.diagnostics.record_d2h_plan(compiled, selection, rows)
                 if selection is None:
                     self.diagnostics.record_exclusion('d2h_budget')
@@ -582,7 +607,9 @@ class RelocBackend:
                     op_node = graph.call_function(ASYNC_H2D_OP, (root, registration.handle, device))
             elif isinstance(candidate.recipe, D2HByteRecipe):
                 from .ops import D2H_OP
-                entry.d2h_selection = selection
+                entry.d2h_selection = (dict(selection, id=record['heuristic']['id'])
+                                       if decision_id else selection)
+                entry.d2h_decision_id = decision_id
                 with graph.inserting_before(tail):
                     op_node = graph.call_function(D2H_OP, (root, registration.handle))
             elif isinstance(candidate.recipe, MaskedFillRecipe):

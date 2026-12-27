@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import platform
 from statistics import median
 
 import pyreloc
@@ -19,6 +20,17 @@ def _encode(value):
 
 def digest(value):
     return hashlib.sha256(_encode(value)).hexdigest()
+
+
+def current_target(device, compiler):
+    import triton
+    from .placement import hardware
+
+    info = hardware(device, require_locality=False)
+    info["gpu_id_sha256"] = digest(info.pop("gpu_uuid"))
+    exporter = Path(compiler.executable)
+    return dict(info, python=platform.python_version(), kernel=platform.release(),
+                triton=triton.__version__, exporter_sha256=hashlib.sha256(exporter.read_bytes()).hexdigest())
 
 
 def descriptors(program):

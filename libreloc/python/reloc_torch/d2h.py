@@ -66,6 +66,16 @@ def triton_available():
         return False
 
 
+def selection_options(policy, triton, pinning, min_pinned_bytes):
+    # Python accepts unbounded nonnegative budgets. Larger limits cannot
+    # distinguish any footprints representable by the native descriptors.
+    return dict(
+        triton=triton, allow_triton=policy.allow_triton, force_cut=policy.force_cut,
+        max_device_bytes=min(policy.max_device_bytes, _U64_MAX),
+        max_pinned_bytes=min(policy.max_pinned_bytes, _U64_MAX),
+        pinning=pinning, min_pinned_bytes=min(min_pinned_bytes or 0, _U64_MAX))
+
+
 def choose(artifact, policy, *, triton, pinning='auto', min_pinned_bytes=None):
     """Score in microseconds using nominal bandwidths (bytes/us) and fixed launch costs.
 
@@ -73,13 +83,7 @@ def choose(artifact, policy, *, triton, pinning='auto', min_pinned_bytes=None):
     A pinned byte download needs an additional copy to the pageable result.
     """
     n = artifact.program.elements
-    # Python accepts unbounded nonnegative budgets. Larger limits cannot
-    # distinguish any footprints representable by the native descriptors.
-    candidates = artifact.program.describe(
-        triton=triton, allow_triton=policy.allow_triton, force_cut=policy.force_cut,
-        max_device_bytes=min(policy.max_device_bytes, _U64_MAX),
-        max_pinned_bytes=min(policy.max_pinned_bytes, _U64_MAX),
-        pinning=pinning, min_pinned_bytes=min(min_pinned_bytes or 0, _U64_MAX))
+    candidates = artifact.program.describe(**selection_options(policy, triton, pinning, min_pinned_bytes))
     rows = []
     # Preserve the original diagnostics, including estimates for excluded
     # rows. Only eligible rows participate in the minimum below.
@@ -153,5 +157,5 @@ def execute(entry, x):
                 host = torch.empty_like(host, pin_memory=False).copy_(host)
             for stage in a.stages[cut:]:
                 host = _stage(host, stage, a.recipe.scale)
-        entry.diagnostics.record_d2h(row, wire.nbytes)
+        entry.diagnostics.record_d2h(row, wire.nbytes, entry.d2h_decision_id)
         return host
