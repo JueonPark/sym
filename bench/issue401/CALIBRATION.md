@@ -73,3 +73,59 @@ are median total regret ≤10%, nearest-rank p95 ≤20%, incremental warm
 lookup and guard p95 ≤5 µs and a 95% upper bound on completed-request p95
 regression within max(10 µs, 5%). This conversion-only run cannot qualify
 those deployment gates or change dispatch.
+
+## Collect and replay
+
+Use a CUDA build with the [Torch frontend](../../docs/torch-integration.md),
+Triton and the exporter configured. Run from a clean checkout with
+`PYTHONPATH` set to the build's Python directory and `SYM_RELOC_EXPORT`
+set to its exporter. Keep the source revision and machine fixed for the
+whole sequence. The collector only accepts the fit and validation splits.
+
+```sh
+data=$(mktemp -d)
+python -m bench.issue401.calibrate fit "$data"
+sha=$(python -m bench.issue401.analyze fit "$data" --output "$data/profile.json")
+printf '%s\n' "$sha"
+python -m bench.issue401.calibrate validation "$data"
+python -m bench.issue401.analyze evaluate "$data" --profile "$data/profile.json" \
+    --sha256 "$sha" --output "$data/evaluation.json"
+```
+
+The analysis commands run on a CPU build with `pyreloc`. The second
+reconstructs the profile from the fit rounds and verifies the supplied
+checksum before reading the validation rounds. It reports both budget
+policies, all raw row statistics and the [shared evaluator](../../docs/completed-cost-evaluator.md)
+decision. The incumbent is the exact original compiled graph. A deliberate
+keep uses its measured median for the offline comparison. This excludes
+future shadow or admission overhead.
+
+## Compatibility and invalidation
+
+`reloc_torch.d2h_profile.D2HProfile` extends completed placement with a
+separate `sym.completed-placement/d2h-1` format. Save the profile digest
+outside the file. Load it with `D2HProfile.load(path, sha256=...)` and
+call `lookup(program, graph=..., target=..., execution=..., state=...)`.
+The result is a native `CostContext` and a list of `CompletedCost` records
+for `pyreloc.select`. Obtain identity from the current graph and environment.
+Copying the saved identity to a different system invalidates the comparison.
+
+- The graph identifier hashes the isolated FX program's generated code.
+  Match the exact endpoint, original placement, scale, shape, canonical
+  strides, implementation revision and staging contract. Wire v5 fixes
+  FP16 input and fresh pageable UINT8 output. Reinterpretation as an
+  enclosing graph or arbitrary FX region is unsupported.
+- The target covers CPU ISA, affinity, thread settings, GPU identity
+  (hashed UUID), device capability, PCIe topology, driver, kernel, Python,
+  Torch, CUDA, Triton and build hashes. A missing sysfs locality field is
+  recorded as null for this pilot. No NUMA transferability is assumed.
+- Match backend options, completion, stream, allocation lifetime and load
+  context exactly. This pilot has no retained buffer owner or growth
+  policy. Mismatched fingerprints and unseen states yield empty evidence.
+  Regenerate the profile on implementation, device or execution changes.
+  Keep new profile digests distinct even for the same input plan.
+- Each vector slot corresponds to one named process round. Preserve the
+  order across all rows. The round IDs, raw file hashes, source revision
+  and profile checksum identify the evidence. Loading verifies the profile
+  digest and row contracts. Offline replay also verifies the raw records.
+  Failed validation or absent evidence must never authorize a rewrite.
