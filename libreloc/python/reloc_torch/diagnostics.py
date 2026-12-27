@@ -30,6 +30,9 @@ COUNTERS = (
     "typed_executions",
     "typed_payload_bytes",
     "async_h2d_bytes",
+    "row_scale_kernel_launches",
+    "row_scale_copy_calls",
+    "row_scale_scratch_peak_bytes",
     "masked_fill_mask_bytes",
     "split_transfers",
     "split_payload_bytes",
@@ -135,6 +138,16 @@ class Diagnostics:
     def record_redispatch(self, reason):
         with self._lock:
             self.redispatches[str(reason)] += 1
+
+    def record_row_group(self, report):
+        """Record a completed single-weight conversion from native group counters."""
+        item, = report["items"]
+        self.record_dispatch(item)
+        with self._lock:
+            self._counters["row_scale_kernel_launches"] += report["kernel_launches"]
+            self._counters["row_scale_copy_calls"] += report["copy_calls"]
+            key = "row_scale_scratch_peak_bytes"
+            self._counters[key] = max(self._counters[key], report["scratch_peak_bytes"])
 
     def record_dispatch(self, report):
         """Aggregate an R3 typed dispatch report: the implementation that ran

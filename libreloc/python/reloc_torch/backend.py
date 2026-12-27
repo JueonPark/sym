@@ -189,6 +189,7 @@ class RelocBackend:
         self._registry = registry
         from .async_h2d import PendingUploads
         self._uploads = PendingUploads()
+        self._row_uploads = None
         self.diagnostics = Diagnostics()
         self._cache = ArtifactCache(cache_capacity)
         self._live = weakref.WeakKeyDictionary()
@@ -242,6 +243,8 @@ class RelocBackend:
 
     def stats(self):
         self._check_process()
+        if self._row_uploads is not None:
+            self._row_uploads.poll()
         result = self.diagnostics.snapshot()
         with self._lock:
             result["replaced_regions"] = self._replaced
@@ -313,6 +316,8 @@ class RelocBackend:
         if runtime is not None:
             runtime.close()
         self._uploads.close()
+        if self._row_uploads is not None:
+            self._row_uploads.close()
 
     def compile_recipe(self, recipe):
         """Compile through the bounded cache; rejections raise ``UnsupportedRecipe``."""
@@ -476,6 +481,11 @@ class RelocBackend:
                         "concat" if isinstance(candidate.recipe, ConcatRecipe) else "stack")
                 self.diagnostics.record_exclusion(kind + "_runtime")
                 continue
+            if getattr(candidate, "row_upload", None) == "nonblocking" and (
+                    type(self.runtime) is not TransportAdapter or not self.runtime.available
+                    or self._transfer_options.get("pinning") == "pageable"):
+                self.diagnostics.record_exclusion("row_scale_runtime")
+                continue
             # Cheap structural checks first, on the untouched graph; compile
             # and copy only for a region that can actually be replaced.
             reason = _region_reason(originals, candidate)
@@ -528,8 +538,14 @@ class RelocBackend:
                 indexed=candidate.index is not None,
             )
             entry.fx_region = True
+            entry.row_upload = getattr(candidate, "row_upload", None)
             with self._lock:
                 self._require_open()
+                if entry.row_upload == "nonblocking":
+                    from .row_scale import RowUploads
+                    if self._row_uploads is None:
+                        self._row_uploads = RowUploads(self.diagnostics)
+                    entry.row_uploads = self._row_uploads
                 registration = self._registry.register(entry)
                 self._live[registration] = entry
             if isinstance(candidate.recipe, SplitRecipe):

@@ -569,6 +569,48 @@ works from a CMake build configured with pybind11 disabled; importing
 The legacy runtime CI job keeps Torch absent, while the sibling CPU job installs
 3.14.7 and builds its own ABI-specific artifacts.
 
+## Per-row INT8 weight restore (#337)
+
+`RelocBackend` recognizes an adjacent inference region with two dense,
+zero-offset CPU inputs, an INT8 matrix and a matching FP32 row vector.
+For example, the following weight restore is eligible.
+
+```python
+def restore(q, scales):
+    a = q.to("cuda:0", non_blocking=True)
+    b = scales.to("cuda:0", non_blocking=True)
+    return (a.float() * b[:, None]).half()
+```
+
+Both uploads must have the same CUDA device and blocking mode. A host
+product followed by a blocking upload also qualifies. The column may use
+`unsqueeze(1)` or `unsqueeze(-1)`. The compiler binds the live scales by
+row in `reloc.dequantize` with zero point zero. It preserves the FP32
+multiply followed by one `reloc.cast` to FP16 with ties-to-even rounding.
+Another use of an intermediate prevents the fold.
+
+A device product selects the qualified CUDA stages at wire boundary zero.
+For a nonblocking pair, both inputs must be pinned. The runtime submits a
+single typed group with the code matrix and a snapshot of the row vector.
+An event orders the caller stream after conversion. Unlike a direct upload,
+binding requires the CPU to read the scales. When the caller stream still
+has work, the runtime preserves the original pair before reading any scale.
+Order other producers and keep inputs unchanged as for direct uploads.
+
+Each backend permits one outstanding fused group with a 64 MiB scratch
+budget and up to 32 MiB of retained buffers. Admission reserves the larger
+of the code size and the retention limit, plus two copies of the scale
+vector. This leaves space for the scales even when the allocator reuses
+an oversized code buffer. A busy slot, unsupported scale, failed binding
+or excessive scratch requirement runs the original region. Launch failures
+propagate. The next submission and `backend.stats()` poll the event.
+`backend.close()` drains it.
+For asynchronous groups, `row_scale_kernel_launches`, `row_scale_copy_calls`,
+`row_scale_scratch_peak_bytes` and the typed dispatch report describe
+completed work. Synchronize the caller stream before collecting totals.
+Native scratch includes device buffers and pinned staging outside the
+PyTorch CUDA allocator.
+
 ## Compiled nonblocking uploads (#335)
 
 `RelocBackend` can replace `host.to("cuda:0", non_blocking=True)` or

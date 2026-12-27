@@ -444,10 +444,10 @@ together for the added `quiesce()` interface; plan wire formats are unchanged.
   reference pipeline; `auto` consults an optional calibration) and return the
   tensor with a scalar report. C4 ([typed-relocation-support.md](typed-relocation-support.md))
   imports the proved Torch forms (f32 <-> f16 casts on `_to_copy`,
-  `quantized_decomposed.dequantize_*`) into typed recipes that the guarded
-  custom-op route executes through R3; `quantize_*` captures and every other
-  dtype change keep the original region with a reason, and float weight
-  loading always keeps dtype and values.
+  `quantized_decomposed.dequantize_*` and the
+  [per-row INT8 product](torch-support.md#per-row-int8-weight-restore-337))
+  into typed recipes that the guarded custom op executes through R3.
+  Unsupported dtype changes keep the original region with a reason.
 - **Core stays Torch-free.** `import pyreloc` and the transfer/prefold bindings
   load without Torch; the runtime library is MLIR/LLVM/Torch-free by CTest.
 

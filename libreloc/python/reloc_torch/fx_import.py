@@ -61,6 +61,8 @@ class Candidate:
     # Placement candidates use parameters for the remaining ordered CPU roots.
     # The recipe's separate CPU index vector or matrix.
     index: str | None = None
+    # The original upload sites determine the producer and completion contract.
+    row_upload: str | None = None
 
 
 @dataclass(frozen=True)
@@ -217,12 +219,12 @@ def _require(condition, reason):
         raise _Reject(reason)
 
 
-def _safety(nodes, root, members, *, multiple_results=False):
+def _safety(nodes, root, members, *, multiple_results=False, parameters=()):
     """Known aliases form a conservative closure, including external views.
-    Parameter inputs need no entry here: a write to one between the root and
-    the tail is an unknown side effect in the scan below."""
+    Include explicit parameter roots when writes outside the matched chain
+    can affect a runtime parameter snapshot."""
     involved = {root, *members}
-    aliases = set(involved)
+    aliases = involved.union(parameters)
     for member in members:
         if compat.fx_kind(member) in ('gather', 'take_along_dim', 'embedding', 'masked_fill'):
             # Index and mask writes can change which coordinates the copy observes.
@@ -1195,6 +1197,8 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
     # These regions own the transfer and are ineligible for joining
     # ordinary per-input layout plans into a stack or concat.
     independent = list(_d2h_candidates(gm, nodes, originals, seen, exclusions))
+    from .row_scale import candidates as row_scale_candidates
+    independent.extend(row_scale_candidates(gm, nodes, seen, exclusions))
     for split in nodes:
         kind = compat.fx_kind(split)
         if kind not in ('split', 'unbind'):

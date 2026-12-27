@@ -204,3 +204,15 @@ func.func @layout_only_stays_v0(%t: !sym.tensor<[4, 6], f32>) -> !sym.tensor<[6,
   %0 = reloc.transpose %t perm [1, 0] : !sym.tensor<[4, 6], f32> -> !sym.tensor<[6, 4], f32>
   return %0 : !sym.tensor<[6, 4], f32>
 }
+
+// The flattened copy still chooses the scale by the original row (#337).
+// CHECK-LABEL: func.func @row_scale_f16
+func.func @row_scale_f16(%q: !sym.tensor<[4, 5], i8>) -> !sym.tensor<[4, 5], f16> {
+  // CHECK: reloc.typed_plan_result
+  // CHECK-SAME: dst = tensor<[20], f16>
+  // CHECK-SAME: stages = [#reloc.stage<dequantize affine : i8 -> f32, shape = [4, 5], scale = #reloc.binding<"s" : [4], f32>, axis = 0, channel = (d0, d1) -> (d0)>, #reloc.stage<cast ieee_rne : f32 -> f16, shape = [4, 5]>]
+  // CHECK-NEXT: return
+  %0 = reloc.dequantize %q axis 0 scale(#reloc.binding<"s" : [4], f32>) policy affine : !sym.tensor<[4, 5], i8> -> !sym.tensor<[4, 5], f32>
+  %1 = reloc.cast %0 policy ieee_rne : !sym.tensor<[4, 5], f32> -> !sym.tensor<[4, 5], f16>
+  return %1 : !sym.tensor<[4, 5], f16>
+}

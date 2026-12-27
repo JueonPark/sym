@@ -109,6 +109,7 @@ class ExecutionEntry:
         self.symbolic_bindings = tuple(symbolic_bindings)
         self.extent_guards = tuple(extent_guards)
         self.indexed = indexed
+        self.row_upload = None
         self.handle = None
         self._closed = False
         self._closed_event = closed_event
@@ -660,6 +661,19 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
                 f"{destination.shape}/{destination.strides}"
             )
         options = {"non_blocking": non_blocking}
+        if entry.row_upload:
+            from .row_scale import guard
+            reason = guard(entry.row_upload, src, parameters[0], device)
+            if reason:
+                return _fallback(entry, src, symbols, reason, promised, parameters)
+            if entry.row_upload == "nonblocking":
+                try:
+                    result = entry.row_uploads.submit(entry.compiled, src, parameters[0], device)
+                except UnsupportedRecipe as error:
+                    return _fallback(entry, src, symbols, error.reason, promised, parameters)
+                return verify_result(result, src, promised)
+            if entry.row_upload == "blocking":
+                options["implementation"] = "cpu_stages_cuda_stages@0"
         placement = getattr(entry.runtime, 'placement', None)
         decision = placement.choose(entry.compiled, src, device, entry.runtime) if placement is not None else None
         if decision is not None:
