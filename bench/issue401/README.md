@@ -7,6 +7,10 @@ There are two comparisons. How much time does the chosen implementation lose
 to the best eligible Sym path? How much could we save by keeping the original
 FX graph in Inductor?
 
+See the [local calibration protocol and results](CALIBRATION.md) for
+[#406](https://github.com/JueonPark/sym/issues/406). It uses independent
+synthetic inputs and keeps these three historical shapes out of fitting.
+
 ## Download and verify the recorded run
 
 The [#401 Artifacts Wiki](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-401)
