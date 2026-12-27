@@ -598,9 +598,13 @@ has work, the runtime preserves the original pair before reading any scale.
 Order other producers and keep inputs unchanged as for direct uploads.
 
 Each backend permits one outstanding fused group with a 64 MiB scratch
-budget. A busy slot, unsupported scale, failed binding or excessive scratch
-requirement runs the original region. Launch failures propagate. The next
-submission and `backend.stats()` poll the event. `backend.close()` drains it.
+budget and up to 32 MiB of retained buffers. Admission reserves the larger
+of the code size and the retention limit, plus two copies of the scale
+vector. This leaves space for the scales even when the allocator reuses
+an oversized code buffer. A busy slot, unsupported scale, failed binding
+or excessive scratch requirement runs the original region. Launch failures
+propagate. The next submission and `backend.stats()` poll the event.
+`backend.close()` drains it.
 For asynchronous groups, `row_scale_kernel_launches`, `row_scale_copy_calls`,
 `row_scale_scratch_peak_bytes` and the typed dispatch report describe
 completed work. Synchronize the caller stream before collecting totals.

@@ -210,3 +210,26 @@ def test_blocking_pair_keeps_zero_point_and_order(cuda_device):
         assert backend.stats()["dispatches"] == {"cpu_stages_cuda_stages@0": 1}
     finally:
         backend.close()
+
+
+@pytest.mark.gpu
+def test_scratch_headroom_and_budget(cuda_device):
+    # With 12.5% growth and 256 KiB rounding the first wire buffer
+    # would occupy the full 64 MiB, leaving no space for the scales.
+    backend = RelocBackend()
+    try:
+        with torch.inference_mode():
+            for rows in (14560, 16384):
+                q = torch.ones((rows, 4096), dtype=torch.int8, pin_memory=True)
+                s = torch.full((rows,), .5, pin_memory=True)
+                run = backend(torch.fx.symbolic_trace(upload_pair), (q, s))
+                torch.cuda.synchronize()
+                actual = run(q, s)
+                assert torch.all(actual == .5)
+                del actual, q, s
+            stats = backend.stats()
+            assert stats['row_scale_kernel_launches'] == 1
+            assert 0 < stats['row_scale_scratch_peak_bytes'] <= 64 << 20
+            assert stats['fallbacks'] == {'row_scale_scratch': 1}
+    finally:
+        backend.close()

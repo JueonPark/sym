@@ -132,13 +132,18 @@ def guard(mode, codes, scales, device):
 class RowUploads:
     """One asynchronous typed group per backend. Never block to make room."""
 
+    _SCRATCH_BYTES = 64 << 20
+    _RETAINED_BYTES = _SCRATCH_BYTES // 2
+
     def __init__(self, diagnostics):
         from threading import Lock
         from .resources import TransferResources
 
         self._lock = Lock()
         self._diagnostics = diagnostics
-        self._resources = TransferResources(max_typed_streams=1, max_typed_background_workers=0)
+        self._resources = TransferResources(
+            max_typed_retained_bytes=self._RETAINED_BYTES,
+            max_typed_streams=1, max_typed_background_workers=0)
         self._pending = None
         self._closed = False
 
@@ -175,9 +180,12 @@ class RowUploads:
                 raise RuntimeError("row upload backend is closed")
             if not self._retire():
                 raise UnsupportedRecipe("row_scale_busy", "previous upload still in flight")
-            # One INT8 device buffer, one pinned FP32 staging buffer and
-            # one FP32 device vector. No materialized FP32 weight matrix.
-            if codes.nbytes + 2 * scales.nbytes > 64 << 20:
+            # ScratchBackend can round up or reuse a larger wire buffer
+            # within its retention limit. Above that limit it allocates
+            # exactly the requested bytes. Leave room for both FP32 vectors
+            # (pinned staging and device) before submitting any copies.
+            wire_capacity = max(codes.nbytes, self._RETAINED_BYTES)
+            if wire_capacity + 2 * scales.nbytes > self._SCRATCH_BYTES:
                 raise UnsupportedRecipe("row_scale_scratch", "group scratch budget exceeded")
             param, = compiled.parameters
             # Keep INT8 on the wire. The native selector must qualify both
@@ -189,7 +197,8 @@ class RowUploads:
             # The group allocates the result on this stream. The native
             # completion retains the owners and orders its queue after it.
             completion, outputs, _ = _execute_transfer_group(
-                group, resources=self._resources, gather_threads=1, pinning="pinned", submit=True)
+                group, resources=self._resources, gather_threads=1, pinning="pinned",
+                max_scratch_bytes=self._SCRATCH_BYTES, submit=True)
             self._pending = completion, group.native
             completion.wait_stream(compat.cuda_stream_handle(device))
             self._diagnostics.increment("runtime_executions")
