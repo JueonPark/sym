@@ -15,6 +15,8 @@ sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --indexe
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --windows --typed
 # Host scalar masked fill, wire v4, manifest schema 11
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --masked-fill
+# Blocking D2H byte conversion, wire v5, manifest schema 12
+sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --d2h-bytes
 # Attribution mode: the raw fold output without plan canonicalization.
 sym-reloc-export recipe.mlir --output plan.bin --manifest manifest.json --no-canonicalize
 ```
@@ -372,3 +374,12 @@ input and plan SHA-256 digests, `plan_count` (one), `shape`, `dtype`,
 `mask_shape`, `mask_dtype` (`bool`), `mask_device` (`cpu`), `mask_strides`
 and `fill_bits`. The Torch frontend checks these against the import and
 decoded plan before caching it.
+
+## Blocking byte downloads
+
+`--d2h-bytes` requires one unbranched original chain and a single result.
+The exporter runs `reloc-fold` and checks the resulting `reloc.d2h_plan`
+before emitting [wire v5](reloc-plan-format.md#wire-format-v5). Manifest
+schema 12 records the shape, ordered stages, integer scale, original cut,
+all six legal cuts and both SHA-256 digests. The [Torch backend](d2h-bytes.md)
+checks the decoded fields against the request before applying local budgets.

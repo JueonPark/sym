@@ -425,3 +425,22 @@ The decoder checks the exact length, strides, scalar width and signed
 on each invocation. A nonzero byte selects the fill bits. Zero selects
 the source element at the same coordinate. There are no tensor contents
 or pointers in the artifact.
+
+## Wire Format v5
+
+A static blocking D2H byte conversion has the following little-endian fields.
+
+| Field | Encoding | Meaning |
+| --- | --- | --- |
+| Header | `RPLN`, u32 5, u32 0 | Version 5, zero symbols |
+| Scale | u32 | Integer in [1, 255] |
+| Original cut | u32 | Number of GPU stages, 0 through 5 |
+| Rank | u32 R | 1 ≤ R ≤ 64 |
+| Legal cuts | 6 × u32 | Exactly 0, 1, 2, 3, 4, 5 in order |
+| Shape | R × i64 | Positive dense extents shared by all stages |
+
+The version fixes the order to exact FP16 widening to FP32, clamp to
+[0, 1], FP32 scaling, round to nearest even and UINT8 conversion. NaN
+produces zero. The FP32 footprint must fit a signed 64-bit byte count.
+The Torch decoder in `reloc_torch/d2h.py` requires exactly 48 + 8R bytes.
+The selected implementation and scratch budgets are local to the backend.

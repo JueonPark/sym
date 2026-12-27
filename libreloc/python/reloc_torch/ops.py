@@ -143,6 +143,25 @@ def _define_index_select():
     return index_select_transfer
 
 
+def _define_d2h():
+    name = 'reloc_torch::d2h_bytes'
+    existing = compat.existing_custom_op(name)
+    if existing is not None:
+        return existing
+
+    @library.custom_op(name, mutates_args=(), schema='(Tensor src, str handle) -> Tensor')
+    def download(src, handle):
+        from .d2h import execute
+        return execute(lookup_handle(handle), src)
+
+    @download.register_fake
+    def download_fake(src, handle):
+        return torch.empty(src.shape, dtype=torch.uint8, device='cpu')
+
+    download.register_autograd(_no_backward, setup_context=_reject_autograd)
+    return download
+
+
 def _define_masked_fill():
     name = 'reloc_torch::masked_fill_transfer'
     existing = compat.existing_custom_op(name)
@@ -228,6 +247,8 @@ if not hasattr(torch.ops.reloc_torch, 'copy_regions_'):
 
 copy_regions = torch.ops.reloc_torch.copy_regions_
 COPY_OP = torch.ops.reloc_torch.copy_regions_.default
+d2h_bytes = _define_d2h()
+D2H_OP = torch.ops.reloc_torch.d2h_bytes.default
 masked_fill_transfer = _define_masked_fill()
 MASKED_FILL_OP = torch.ops.reloc_torch.masked_fill_transfer.default
 split_transfer = _define_split()

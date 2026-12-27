@@ -1,0 +1,296 @@
+{
+  "720": {
+    "host": {
+      "copyKind": 2,
+      "bytes": 5529600,
+      "streamId": 13,
+      "duration_ns": 362932
+    },
+    "inductor_host": {
+      "copyKind": 2,
+      "bytes": 5529600,
+      "streamId": 13,
+      "duration_ns": 350122
+    },
+    "gpu": {
+      "copyKind": 2,
+      "bytes": 2764800,
+      "streamId": 13,
+      "duration_ns": 162283
+    },
+    "inductor_gpu": {
+      "copyKind": 2,
+      "bytes": 2764800,
+      "streamId": 13,
+      "duration_ns": 156665
+    },
+    "gpu_pin": {
+      "copyKind": 2,
+      "bytes": 2764800,
+      "streamId": 13,
+      "duration_ns": 108060
+    },
+    "inductor_pin": {
+      "copyKind": 2,
+      "bytes": 2764800,
+      "streamId": 13,
+      "duration_ns": 105653
+    },
+    "triton_pin": {
+      "copyKind": 2,
+      "bytes": 2764800,
+      "streamId": 13,
+      "duration_ns": 105685
+    },
+    "explicit_pin": {
+      "copyKind": 2,
+      "bytes": 2764800,
+      "streamId": 13,
+      "duration_ns": 105653
+    },
+    "auto": {
+      "copyKind": 2,
+      "bytes": 2764800,
+      "streamId": 13,
+      "duration_ns": 165494
+    },
+    "auto_device": {
+      "copyKind": 2,
+      "bytes": 2764800,
+      "streamId": 13,
+      "duration_ns": 164146
+    },
+    "cut0": {
+      "copyKind": 2,
+      "bytes": 5529600,
+      "streamId": 13,
+      "duration_ns": 332722
+    },
+    "cut1": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 725991
+    },
+    "cut2": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 853603
+    },
+    "cut3": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 741561
+    },
+    "cut4": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 723969
+    },
+    "cut5": {
+      "copyKind": 2,
+      "bytes": 2764800,
+      "streamId": 13,
+      "duration_ns": 168384
+    }
+  },
+  "1440": {
+    "host": {
+      "copyKind": 2,
+      "bytes": 22118400,
+      "streamId": 13,
+      "duration_ns": 8024490
+    },
+    "inductor_host": {
+      "copyKind": 2,
+      "bytes": 22118400,
+      "streamId": 13,
+      "duration_ns": 7466395
+    },
+    "gpu": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 723326
+    },
+    "inductor_gpu": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 3181306
+    },
+    "gpu_pin": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 415327
+    },
+    "inductor_pin": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 414979
+    },
+    "triton_pin": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 414948
+    },
+    "explicit_pin": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 414947
+    },
+    "auto": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 757942
+    },
+    "auto_device": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 742184
+    },
+    "cut0": {
+      "copyKind": 2,
+      "bytes": 22118400,
+      "streamId": 13,
+      "duration_ns": 8259586
+    },
+    "cut1": {
+      "copyKind": 2,
+      "bytes": 44236800,
+      "streamId": 13,
+      "duration_ns": 14821414
+    },
+    "cut2": {
+      "copyKind": 2,
+      "bytes": 44236800,
+      "streamId": 13,
+      "duration_ns": 15558883
+    },
+    "cut3": {
+      "copyKind": 2,
+      "bytes": 44236800,
+      "streamId": 13,
+      "duration_ns": 15876691
+    },
+    "cut4": {
+      "copyKind": 2,
+      "bytes": 44236800,
+      "streamId": 13,
+      "duration_ns": 15410674
+    },
+    "cut5": {
+      "copyKind": 2,
+      "bytes": 11059200,
+      "streamId": 13,
+      "duration_ns": 723105
+    }
+  },
+  "2160": {
+    "host": {
+      "copyKind": 2,
+      "bytes": 49766400,
+      "streamId": 13,
+      "duration_ns": 19235900
+    },
+    "inductor_host": {
+      "copyKind": 2,
+      "bytes": 49766400,
+      "streamId": 13,
+      "duration_ns": 18699233
+    },
+    "gpu": {
+      "copyKind": 2,
+      "bytes": 24883200,
+      "streamId": 13,
+      "duration_ns": 1551974
+    },
+    "inductor_gpu": {
+      "copyKind": 2,
+      "bytes": 24883200,
+      "streamId": 13,
+      "duration_ns": 1806227
+    },
+    "gpu_pin": {
+      "copyKind": 2,
+      "bytes": 24883200,
+      "streamId": 13,
+      "duration_ns": 911515
+    },
+    "inductor_pin": {
+      "copyKind": 2,
+      "bytes": 24883200,
+      "streamId": 13,
+      "duration_ns": 911144
+    },
+    "triton_pin": {
+      "copyKind": 2,
+      "bytes": 24883200,
+      "streamId": 13,
+      "duration_ns": 911236
+    },
+    "explicit_pin": {
+      "copyKind": 2,
+      "bytes": 24883200,
+      "streamId": 13,
+      "duration_ns": 911392
+    },
+    "auto": {
+      "copyKind": 2,
+      "bytes": 24883200,
+      "streamId": 13,
+      "duration_ns": 8550636
+    },
+    "auto_device": {
+      "copyKind": 2,
+      "bytes": 24883200,
+      "streamId": 13,
+      "duration_ns": 1786391
+    },
+    "cut0": {
+      "copyKind": 2,
+      "bytes": 49766400,
+      "streamId": 13,
+      "duration_ns": 20906212
+    },
+    "cut1": {
+      "copyKind": 2,
+      "bytes": 99532800,
+      "streamId": 13,
+      "duration_ns": 37625054
+    },
+    "cut2": {
+      "copyKind": 2,
+      "bytes": 99532800,
+      "streamId": 13,
+      "duration_ns": 38361568
+    },
+    "cut3": {
+      "copyKind": 2,
+      "bytes": 99532800,
+      "streamId": 13,
+      "duration_ns": 37242468
+    },
+    "cut4": {
+      "copyKind": 2,
+      "bytes": 99532800,
+      "streamId": 13,
+      "duration_ns": 37270876
+    },
+    "cut5": {
+      "copyKind": 2,
+      "bytes": 24883200,
+      "streamId": 13,
+      "duration_ns": 1489123
+    }
+  }
+}

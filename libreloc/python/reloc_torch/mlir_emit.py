@@ -1,6 +1,6 @@
 """Emit ordinary reloc IR; folding and plan serialization belong to the compiler."""
 from .recipe import (TYPED_OPERATIONS, BindingParam, Cast, Dequantize, INDEXED_OPERATIONS, Pad, Quantize, Reshape,
-                     InterleaveRecipe, MaskedFillRecipe, RepeatedReadRecipe, RepeatRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, Transpose, Window)
+                     D2HByteRecipe, InterleaveRecipe, MaskedFillRecipe, RepeatedReadRecipe, RepeatRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, Transpose, Window)
 from .storage import STORAGE_ONLY
 from .symbolic import (Add, Const, FloorDiv, Mod, Mul, Symbol,
                        UnsupportedSymbolicExpr, dense_strides, expression, operation_shape)
@@ -166,6 +166,19 @@ def emit_mlir(recipe, *, include_contract=True):
     Layout-only recipes keep one dtype throughout; a typed recipe's dtype
     changes exactly at its value transforms and must end at the destination's.
     """
+    if isinstance(recipe, D2HByteRecipe):
+        shape = tuple(map(Const, recipe.shape))
+        src, fp, dst = (_type(shape, dtype) for dtype in ('f16', 'f32', 'i8'))
+        stages = [('cast', ' policy exact', fp), ('clamp_unit', '', fp),
+                  ('scale', f' by {recipe.scale}', fp), ('round_even', '', fp), ('to_uint8', '', dst)]
+        cut = recipe.original_cut
+        stages.insert(cut, ('d2h', '', stages[cut - 1][2] if cut else src))
+        lines = [f'func.func @torch_relocation(%x: {src}) -> {dst} {{']
+        value, current = '%x', src
+        for index, (op, attrs, result) in enumerate(stages):
+            lines.append(f'  %v{index} = reloc.{op} {value}{attrs} : {current} -> {result}')
+            value, current = f'%v{index}', result
+        return '\n'.join([*lines, f'  return {value} : {dst}', '}', ''])
     if isinstance(recipe, MaskedFillRecipe):
         src = _type(recipe.source.shape, _DTYPES[recipe.source.dtype])
         mask = _type(tuple(map(Const, recipe.mask_shape)), 'i1')

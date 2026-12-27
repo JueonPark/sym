@@ -60,6 +60,22 @@ class Diagnostics:
         self.dispatches = Counter()
         self.staging_decisions = Counter()
         self.staging_reuse = Counter()
+        self._d2h = dict(selected=None, candidates=[], observed_bytes=0, executions=0)
+
+    def record_d2h_plan(self, artifact, selected, rows):
+        with self._lock:
+            self._d2h.update(selected=selected, candidates=rows, original_cut=artifact.recipe.original_cut,
+                             shape=artifact.recipe.shape, scale=artifact.recipe.scale)
+
+    def record_d2h(self, row, observed):
+        with self._lock:
+            self._d2h['observed_bytes'] += observed
+            self._d2h['executions'] += 1
+            self._counters['runtime_executions'] += 1
+            self._counters['folded_executions'] += 1
+            impl = row['implementation']
+            self._counters['triton_executions' if impl == 'triton_pack' else 'torch_executions'] += 1
+            self.dispatches[impl] += 1
 
     def record_staging(self, decisions):
         """Count scalar policy explanations without retaining per-call data."""
@@ -80,7 +96,7 @@ class Diagnostics:
             self.exclusions[str(reason)] += 1
 
     def record_execution(self, kind, *, fx_region):
-        """Count verified results. Only a native FX launch is a folded execution."""
+        """Count verified results for the native relocation adapter."""
         if kind not in ("native", "python", "triton", "torch"):
             kind = "custom"
         with self._lock:
@@ -121,7 +137,9 @@ class Diagnostics:
 
     def snapshot(self):
         with self._lock:
+            from copy import deepcopy
             result = dict(self._counters)
+            result['d2h_bytes'] = deepcopy(self._d2h)
             result["fold_failures"] = dict(self.fold_failures)
             result["fallbacks"] = dict(self.fallbacks)
             result["exclusions"] = dict(self.exclusions)

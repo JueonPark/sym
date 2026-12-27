@@ -102,6 +102,13 @@ single-chain warm gain and lifecycle result together.
 
 ### C-AUTO
 
+**Blocking download placement (#309).** The [Real-ESRGAN measurements](d2h-bytes.md)
+show automatic movement of the CPU-first transfer, from FP16 to UINT8,
+with one verified plan per shape and order. The compiler enumerates legal
+cuts. The backend selects a placement and reuses the handwritten #306
+packer. This evidence covers automatic selection. Kernel generation and
+a consistent latency advantage over Inductor remain unproven.
+
 **Implemented contract.** Ordinary Torch functions passed to `torch.compile`
 with the opt-in backend yield a captured graph, generated typed plan, guarded
 specialization, selected legal native row and live binding. #272 saves this

@@ -93,9 +93,9 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
     bool typed = llvm::any_of(chain, [](Operation *op) {
       return isTypedValueTransformOp(op) ||
-             isa<WindowOp, MaskedFillOp, BroadcastOp, RepeatOp,
-                 RepeatInterleaveOp, UnbindOp, SplitOp, StackOp, ConcatOp,
-                 CopyRegionsOp>(op);
+             isa<D2HOp, ClampUnitOp, ScaleOp, RoundEvenOp, ToUInt8Op, WindowOp,
+                 MaskedFillOp, BroadcastOp, RepeatOp, RepeatInterleaveOp,
+                 UnbindOp, SplitOp, StackOp, ConcatOp, CopyRegionsOp>(op);
     });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
@@ -362,6 +362,43 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
           for (Operation *downstream : result.getUsers())
             if (isFoldableChainOp(downstream))
               return markFallback(chain, "structural");
+
+    if (llvm::any_of(chain, [](Operation *op) {
+          return isa<D2HOp, ClampUnitOp, ScaleOp, RoundEvenOp, ToUInt8Op>(op);
+        })) {
+      SmallVector<Operation *> stages;
+      int64_t original = -1;
+      for (auto *op : chain) {
+        if (!isa<D2HOp>(op))
+          stages.push_back(op);
+        else if (original == -1)
+          original = stages.size();
+        else
+          return markFallback(chain, "d2h_chain");
+      }
+      if (original < 0 || stages.size() != 5 || !isa<CastOp>(stages[0]) ||
+          cast<CastOp>(stages[0]).getPolicy() != NumericPolicy::Exact ||
+          !isa<ClampUnitOp>(stages[1]) || !isa<ScaleOp>(stages[2]) ||
+          !isa<RoundEvenOp>(stages[3]) || !isa<ToUInt8Op>(stages[4]))
+        return markFallback(chain, "d2h_chain");
+      Value input = chain.front()->getOperand(0);
+      if (!cast<sym::SymbolicTensorType>(input.getType())
+               .getElementType()
+               .isF16())
+        return markFallback(chain, "d2h_source");
+      // Exact widening and bounded FP32 products make every boundary
+      // transferable. Placement costs and resource limits are caller-specific.
+      OpBuilder builder(tail);
+      auto plan = D2HPlanOp::create(
+          builder, tail->getLoc(), tail->getResult(0).getType(), input,
+          cast<ScaleOp>(stages[2]).getFactorAttr(),
+          builder.getI64IntegerAttr(original),
+          builder.getDenseI64ArrayAttr({0, 1, 2, 3, 4, 5}));
+      tail->getResult(0).replaceAllUsesWith(plan.getResult());
+      for (auto *op : llvm::reverse(chain))
+        op->erase();
+      return success();
+    }
 
     if (llvm::any_of(chain,
                      [](Operation *op) { return isa<MaskedFillOp>(op); })) {
