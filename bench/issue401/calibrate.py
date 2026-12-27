@@ -10,7 +10,7 @@ import sys
 from time import perf_counter_ns
 from uuid import uuid4
 
-from .protocol import EXECUTION, OPTIONS, ROUNDS, SAMPLES, SEED, cases
+from .protocol import EXECUTION, OPTIONS, ROUNDS, SAMPLES, cases, round_seed
 
 
 def target():
@@ -117,7 +117,7 @@ def measure(shape, scale, original, *, seed, samples, extra=None):
 
 def worker(split, index, output, *, extra_arms=None):
     import torch
-    seed = SEED + index + {"fit": 0, "validation": ROUNDS, "test": 2 * ROUNDS}[split]
+    seed = round_seed(split, index)
     rng = random.Random(seed)
     schedule = list(cases(split))
     rng.shuffle(schedule)

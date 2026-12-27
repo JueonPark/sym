@@ -17,6 +17,10 @@ SPLITS = {
 }
 
 
+def round_seed(split, index):
+    return SEED + index + {"fit": 0, "validation": ROUNDS, "test": 2 * ROUNDS}[split]
+
+
 def cases(split):
     if split not in SPLITS:
         raise ValueError("unknown D2H split")

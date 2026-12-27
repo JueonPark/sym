@@ -140,3 +140,54 @@ def test_evicted_decisions_cannot_receive_another_graphs_execution():
     assert len(report["d2h_shadow"]["decisions"]) == 128
     assert all(r["observed"]["executions"] == 0 and not r["observed"]["fallbacks"]
                for r in report["d2h_shadow"]["decisions"])
+
+
+def test_surrounding_graph_cannot_borrow_isolated_evidence():
+    from types import SimpleNamespace
+    from reloc_torch.d2h_profile import digest
+    from reloc_torch.d2h_shadow import isolated_graph
+
+    fn = conversion(0, 255)
+    isolated = torch.fx.symbolic_trace(fn)
+    nodes = list(isolated.graph.nodes)
+    candidate = SimpleNamespace(source=nodes[0].name, members=tuple(n.name for n in nodes[1:-1]))
+    assert isolated_graph(isolated, candidate) == digest(isolated.code)
+    wrapped = torch.fx.symbolic_trace(lambda x: fn(x).clone())
+    assert isolated_graph(wrapped, candidate) == "unknown"
+
+
+@pytest.mark.gpu
+def test_4k_without_triton_preserves_heuristic(cuda_device):
+    from reloc_torch import D2HShadow
+
+    policy = D2HPolicy(96 << 20, allow_triton=False)
+    backend = RelocBackend(d2h_policy=policy, d2h_shadow=D2HShadow())
+    fn = conversion(0, 255)
+    try:
+        with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+            x = torch.rand((3, 2160, 3840), device=cuda_device, dtype=torch.float16)
+            run = backend(torch.fx.symbolic_trace(fn), (x,))
+            assert torch.equal(run(x), fn(x))
+        record, = backend.stats()["d2h_shadow"]["decisions"]
+        assert record["proposal"]["action"] == "keep_fx"
+        assert record["proposal"]["reason"] == "baseline_cost_unknown"
+        assert record["observed"]["row_id"] == "torch_stages.v1@4/pageable"
+        assert record["observed"]["bytes"] == 99532800
+    finally:
+        backend.close()
+
+
+def test_shadow_preserves_excluded_forced_cut(compiler):
+    from reloc_torch import D2HShadow
+    from reloc_torch.recipe import D2HByteRecipe
+    from reloc_torch.d2h import choose
+
+    artifact = compiler.compile(D2HByteRecipe((3, 32, 32), 127, 5))
+    policy = D2HPolicy(max_device_bytes=0, force_cut=5)
+    pick, rows = choose(artifact, policy, triton=False)
+    record = D2HShadow().evaluate(artifact, policy, {}, False, pick, rows, graph="unknown",
+                                  execution={}, device=None, compiler=compiler)
+    assert pick is record["heuristic"] is None
+    assert record["proposal"]["action"] == "keep_fx"
+    assert all(row["exclusion"] for row in record["proposal"]["rows"])
+    assert record["observed"]["row_id"] is None
