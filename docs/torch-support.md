@@ -4,6 +4,10 @@ The combined entry point, examples and CPU/CUDA integration evidence are
 [runtime-integration.md](runtime-integration.md) (R4, issue [#148](https://github.com/JueonPark/sym/issues/148)); typed rows
 are [typed-relocation-support.md](typed-relocation-support.md).
 
+[Blocking FP16 downloads to bytes](d2h-bytes.md) support CPU-first and
+GPU-first conversion in static inference graphs. A verified plan lists
+six legal transfer positions for the ordered FP32 conversion.
+
 Layout transfers through `RelocBackend()` now retain staging, streams and
 workers by default; explicit `transfer_resources=None` disables reuse. Direct
 calls remain ephemeral unless configured. The [resource enablement record](transfer-resource-enablement.md)

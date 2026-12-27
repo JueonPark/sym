@@ -19,6 +19,9 @@
 namespace mlir {
 namespace reloc {
 
+/// Wire v5 fixes the order of the five D2H conversion stages.
+std::vector<uint8_t> encodeD2HPlan(D2HPlanOp plan);
+
 /// Wire v4 describes a dense host-masked upload with one byte per predicate.
 std::vector<uint8_t> encodeMaskedFillPlan(MaskedFillPlanOp plan);
 

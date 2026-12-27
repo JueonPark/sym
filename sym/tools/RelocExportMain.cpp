@@ -54,6 +54,9 @@ llvm::cl::opt<bool>
     indexedPlans("indexed",
                  llvm::cl::desc("Admit dimension-0 index selection with "
                                 "optional cast (wire v2, schema 3)."));
+llvm::cl::opt<bool> d2hPlans(
+    "d2h-bytes",
+    llvm::cl::desc("Export ordered D2H byte conversion (wire v5, schema 12)."));
 llvm::cl::opt<bool> maskedFillPlans(
     "masked-fill",
     llvm::cl::desc("Admit static host masked fill (wire v4, schema 11)."));
@@ -670,6 +673,49 @@ int main(int argc, char **argv) {
     return unsupported(
         "unsupported_signature",
         "expected one block, one result, and one source with optional indices");
+  if (d2hPlans) {
+    if (function.getNumArguments() != 1)
+      return unsupported("d2h_signature", "expected one CUDA input");
+    auto &block = function.front();
+    auto ret = dyn_cast<func::ReturnOp>(block.getTerminator());
+    Value previous = function.getArgument(0);
+    for (Operation &op : block.without_terminator()) {
+      if (!isa<reloc::D2HOp, reloc::CastOp, reloc::ClampUnitOp, reloc::ScaleOp,
+               reloc::RoundEvenOp, reloc::ToUInt8Op>(op) ||
+          op.getOperand(0) != previous || !previous.hasOneUse())
+        return unsupported("d2h_chain", "expected a single original D2H chain");
+      previous = op.getResult(0);
+    }
+    if (!ret || ret.getOperand(0) != previous)
+      return unsupported("d2h_chain",
+                         "expected the complete conversion result");
+    PassManager passes(&context);
+    passes.addPass(reloc::createRelocFoldPass());
+    if (failed(passes.run(*module)) || failed(verify(*module)))
+      return 1;
+    auto plan = ret.getOperand(0).getDefiningOp<reloc::D2HPlanOp>();
+    if (!plan || !llvm::hasSingleElement(block.without_terminator()))
+      return unsupported("d2h_chain",
+                         "expected a verified D2H conversion plan");
+    auto encoded = reloc::encodeD2HPlan(plan);
+    StringRef blob(reinterpret_cast<const char *>(encoded.data()),
+                   encoded.size());
+    auto meta = baseManifest("ok", 12, 5);
+    meta["plan_count"] = 1;
+    json::Array shape;
+    for (auto dim :
+         cast<sym::SymbolicTensorType>(plan.getInput().getType()).getShape())
+      shape.push_back(cast<sym::ConstantExprAttr>(dim).getValue());
+    meta["shape"] = std::move(shape);
+    meta["stages"] = json::Array{"widen_f32", "clamp_unit", "scale",
+                                 "round_even", "to_uint8"};
+    meta["scale"] = plan.getFactorAttr().getInt();
+    meta["original_cut"] = plan.getOriginalAttr().getInt();
+    meta["cuts"] = json::Array(plan.getCuts());
+    meta["input_sha256"] = inputHash;
+    meta["plan_sha256"] = digest(blob);
+    return outputs.publish(std::move(meta), blob) ? 0 : 1;
+  }
   if (maskedFillPlans) {
     auto &block = function.front();
     auto ret = dyn_cast<func::ReturnOp>(block.getTerminator());

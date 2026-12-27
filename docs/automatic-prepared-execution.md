@@ -82,7 +82,11 @@ subject to the supplied native resource limits. `FastTransfers(resources=owner)`
 also exposes borrowed ownership: closing the wrapper drains its handles without
 closing the supplied owner.
 
-Explicit placement, D2H, per-call resources (`transfer_resources=None`), custom
+[Blocking D2H byte plans](d2h-bytes.md) have their own placement and
+execution path under either setting of `prepared_execution`. They select
+Torch stages or a shared handwritten Triton packer after compiler verification.
+
+Explicit placement, ordinary D2H, per-call resources (`transfer_resources=None`), custom
 gather pools, explicit multiple streams, automatic thread count and configured
 pinning thresholds use the legacy adapter with a recorded bypass reason. A custom
 runtime owns its policy and rejects backend-level prepared configuration.

@@ -20,7 +20,7 @@ from . import compat
 from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
-from .recipe import MaskedFillRecipe, RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec, UnbindRecipe
+from .recipe import D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec, UnbindRecipe
 from .resources import AUTO, _transfer_configuration
 from .runtime import ExecutionEntry, TransportAdapter
 from .symbolic import Add, Const, FloorDiv, Mod, Mul, Symbol, dense_strides, expression
@@ -137,6 +137,7 @@ class RelocBackend:
         compute_backend="eager",
         inductor_options=None,
         placement=None,
+        d2h_policy=None,
         prepared_execution=False,
         consumer_layout=False,
     ):
@@ -158,6 +159,9 @@ class RelocBackend:
                 raise TypeError("placement must be PlacementPolicy or None")
             if runtime is not None:
                 raise ValueError("custom runtime owns its placement policy")
+        from .d2h import D2HPolicy
+        if d2h_policy is not None and not isinstance(d2h_policy, D2HPolicy):
+            raise TypeError("d2h_policy must be D2HPolicy or None")
         self._placement = placement
         from .automatic import normalize_policy
         self._prepared_execution = normalize_policy(prepared_execution)
@@ -173,6 +177,8 @@ class RelocBackend:
         if runtime is not None and (transfer_resources is not None or transfer_options is not None):
             raise ValueError("custom runtime owns its policy; configure transfer resources/options on it")
         self._transfer_options = _transfer_configuration(transfer_resources, transfer_options)
+        self._d2h_policy = d2h_policy or D2HPolicy(
+            max_pinned_bytes=(256 << 20) if self._transfer_options.get('pinning') == 'pinned' else 0)
         self._transfer_resources = transfer_resources
         self._owns_runtime = runtime is None
         self._pid = os.getpid()
@@ -308,6 +314,19 @@ class RelocBackend:
     def compile_recipe(self, recipe):
         """Compile through the bounded cache; rejections raise ``UnsupportedRecipe``."""
         self._require_open()
+        if isinstance(recipe, D2HByteRecipe):
+            from .d2h import D2HArtifact, admit
+            from .mlir_emit import emit_mlir
+
+            def compile_download():
+                result = self.compiler.compile(recipe)
+                if not isinstance(result, D2HArtifact) or result.recipe != recipe:
+                    raise UnsupportedRecipe("invalid_artifact", "expected a D2H conversion plan")
+                return admit(recipe, emit_mlir(recipe).encode(), result.plan, result.manifest)
+
+            key = (recipe, self.compiler.identity, self.runtime.capability_identity)
+            return self._cache.get_or_compile(key, compile_download, self.diagnostics)
+
         if isinstance(recipe, (MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
             from .compiler import CompilerClient
             from .mlir_emit import emit_mlir
@@ -439,12 +458,12 @@ class RelocBackend:
         replaced = 0
         for candidate in candidates:
             self.diagnostics.increment("fx_matches")
-            if not isinstance(getattr(candidate, "recipe", None), (Recipe, MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
+            if not isinstance(getattr(candidate, "recipe", None), (Recipe, D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
                 self.diagnostics.record_fold_failure("missing_recipe")
                 continue
-            if isinstance(candidate.recipe, (MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)) and (
+            if isinstance(candidate.recipe, (D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)) and (
                     type(self.runtime) is not TransportAdapter or not self.runtime.available):
-                kind = (candidate.recipe.kind if isinstance(candidate.recipe, (MaskedFillRecipe, RepeatedReadRecipe)) else
+                kind = (candidate.recipe.kind if isinstance(candidate.recipe, (D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe)) else
                         "unbind" if isinstance(candidate.recipe, UnbindRecipe) else
                         "split" if isinstance(candidate.recipe, SplitRecipe) else
                         "copy" if isinstance(candidate.recipe, CopyRecipe) else
@@ -462,6 +481,16 @@ class RelocBackend:
             except UnsupportedRecipe as error:
                 self.diagnostics.record_fold_failure(error.reason)
                 continue
+            if isinstance(candidate.recipe, D2HByteRecipe):
+                from .d2h import choose, triton_available
+                selection, rows = choose(
+                    compiled, self._d2h_policy, triton=triton_available(),
+                    pinning=self._transfer_options.get('pinning', 'auto'),
+                    min_pinned_bytes=self._transfer_options.get('min_pinned_bytes'))
+                self.diagnostics.record_d2h_plan(compiled, selection, rows)
+                if selection is None:
+                    self.diagnostics.record_exclusion('d2h_budget')
+                    continue
             if graph is None:
                 graph = copy.deepcopy(gm.graph)
                 nodes = {node.name: node for node in graph.nodes}
@@ -517,7 +546,12 @@ class RelocBackend:
                 registrations.append(registration)
                 replaced += 1
                 continue
-            if isinstance(candidate.recipe, MaskedFillRecipe):
+            if isinstance(candidate.recipe, D2HByteRecipe):
+                from .ops import D2H_OP
+                entry.d2h_selection = selection
+                with graph.inserting_before(tail):
+                    op_node = graph.call_function(D2H_OP, (root, registration.handle))
+            elif isinstance(candidate.recipe, MaskedFillRecipe):
                 from .ops import MASKED_FILL_OP
                 mask = nodes[candidate.parameters[0]]
                 with graph.inserting_before(tail):

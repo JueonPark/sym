@@ -20,7 +20,7 @@ import struct
 
 from . import compat
 from .storage import ELEMENT_BYTES, STORAGE_ONLY
-from .recipe import (BindingParam, Cast, Dequantize, Fill, INDEXED_BY_KIND, InlineParam, IndexSelect, Pad, Recipe, Reshape,
+from .recipe import (BindingParam, Cast, D2HByteRecipe, Dequantize, Fill, INDEXED_BY_KIND, InlineParam, IndexSelect, Pad, Recipe, Reshape,
                      BroadcastRecipe, InterleaveRecipe, MaskedFillRecipe, RepeatRecipe, RepeatedReadRecipe,
                      ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe,
                      TensorSpec, Transpose, Window)
@@ -39,7 +39,7 @@ class Candidate:
     source: str
     tail: str
     members: tuple[str, ...]
-    recipe: Recipe | MaskedFillRecipe | RepeatedReadRecipe | PlacementRecipe | SplitRecipe | UnbindRecipe
+    recipe: Recipe | D2HByteRecipe | MaskedFillRecipe | RepeatedReadRecipe | PlacementRecipe | SplitRecipe | UnbindRecipe
     symbol_sources: tuple[SymbolSource, ...]
     # External scalar placeholders required by the exact original callable.
     # Each (FX node name, Expr) is evaluable from symbol_sources.
@@ -1077,6 +1077,99 @@ def _split_candidate(gm, nodes, originals, split, transfers):
                      recipe, (), (), GraphModule(gm, graph), device=device)
 
 
+def _d2h_candidates(gm, nodes, originals, seen, exclusions):
+    """Recognize the complete region before ordinary transfer discovery.
+
+    Work from the original calls because generic scalar normalization does
+    not replay tensor arithmetic. Only the input needs fake metadata.
+    """
+    import operator
+    import torch
+
+    def call(n, *targets):
+        return n is not None and n.op in ('call_method', 'call_function') and n.target in targets
+
+    def parent(n):
+        return n.args[0] if n.args and hasattr(n.args[0], 'op') else None
+
+    def cpu(n):
+        return call(n, 'cpu') or (call(n, 'to') and
+               str(n.args[1] if len(n.args) > 1 else n.kwargs.get('device')) == 'cpu')
+
+    def unary(n):
+        return len(n.args) == 1 and not n.kwargs
+
+    def next_node(n):
+        _require(len(n.users) == 1, 'escaping_intermediate')
+        return next(iter(n.users))
+
+    by_name = {n.name: n for n in nodes}
+    for clamp in originals.values():
+        if not call(clamp, 'clamp', torch.clamp):
+            continue
+        widen = parent(clamp)
+        if not call(widen, 'float') or parent(widen) is None:
+            continue
+        first = parent(widen)
+        host_first = cpu(first)
+        root = parent(first) if host_first else first
+        if root is None:
+            continue
+        source = compat.graph_value(by_name[root.name])
+        if not compat.is_tensor(source) or source.device.type != 'cuda':
+            continue
+        prefix = [first, widen] if host_first else [widen]
+        seen.update(by_name[n.name] for n in prefix)
+        try:
+            _require(root.op == 'placeholder' and source.dtype == torch.float16 and
+                     not (source.requires_grad and torch.is_grad_enabled()), 'd2h_source')
+            _require(0 < source.ndim <= 64 and all(type(n) is int and n > 0 for n in source.shape)
+                     and math.prod(source.shape) < 2**61, 'd2h_shape')
+            ctx = compat.SymbolicContext.from_tensor(source)
+            spec = ctx.tensor_spec(source, require_dense=False)
+            _require(spec.offset == Const(0) and spec.strides == dense_strides(spec.shape), 'source_layout')
+            _require(unary(widen), 'd2h_widen')
+            bounds = ('min', 'max')
+            _require(len(clamp.args) <= 3 and not clamp.kwargs.keys() - set(bounds[len(clamp.args)-1:]),
+                     'd2h_clamp')
+            opts = dict(zip(bounds, clamp.args[1:]))
+            opts.update(clamp.kwargs)
+            _require(all(type(opts.get(k)) in (float, int) and opts[k] == v
+                         for v, k in enumerate(bounds)), 'd2h_clamp')
+            mul = next_node(clamp)
+            _require(call(mul, operator.mul, 'mul', torch.mul) and len(mul.args) == 2 and
+                     mul.args[0] is clamp and not mul.kwargs, 'd2h_scale')
+            scale = mul.args[1]
+            _require(type(scale) in (int, float) and 1 <= scale <= 255 and int(scale) == scale,
+                     'd2h_scale')
+            rounding = next_node(mul)
+            _require(call(rounding, 'round', torch.round) and unary(rounding), 'd2h_round')
+            convert = next_node(rounding)
+            _require(call(convert, 'byte') and unary(convert) or
+                     call(convert, 'to') and ((convert.args[1:] == (torch.uint8,) and not convert.kwargs)
+                     or (len(convert.args) == 1 and convert.kwargs == {'dtype': torch.uint8})), 'd2h_result')
+            members = [*prefix, clamp, mul, rounding, convert]
+            transfer = first if host_first else next_node(convert)
+            if not host_first:
+                members.append(transfer)
+            _require(cpu(transfer), 'd2h_transfer')
+            _require((call(transfer, 'cpu') and unary(transfer)) or
+                     (call(transfer, 'to') and
+                      ((len(transfer.args) == 2 and not transfer.kwargs) or
+                       (len(transfer.args) == 1 and set(transfer.kwargs) == {'device'}))),
+                     'd2h_transfer')
+            normalized = [by_name[n.name] for n in members]
+            _safety(nodes, by_name[root.name], normalized)
+            original, _ = _extract(gm, root, members, ctx, ())
+            recipe = D2HByteRecipe(tuple(source.shape), int(scale), 0 if host_first else 5)
+            names = tuple(n.name for n in members)
+            seen.update(normalized)
+            exclusions[:] = [e for e in exclusions if e.node not in names]
+            yield Candidate(root.name, names[-1], names, recipe, (), (), original, device=torch.device('cpu'))
+        except (_Reject, UnsupportedSymbolicExpr) as error:
+            exclusions.append(Exclusion(clamp.name, error.reason))
+
+
 def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True):
     """Discover safe pure regions without changing gm; compilation is still required."""
     normalized = normalize_graph(gm, example_inputs)
@@ -1086,7 +1179,7 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
     candidates, seen = [], set()
     # These regions own the transfer and are ineligible for joining
     # ordinary per-input layout plans into a stack or concat.
-    independent = []
+    independent = list(_d2h_candidates(gm, nodes, originals, seen, exclusions))
     for split in nodes:
         kind = compat.fx_kind(split)
         if kind not in ('split', 'unbind'):

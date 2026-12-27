@@ -44,6 +44,39 @@ def Reloc_TransposeOp : Reloc_Op<"transpose", [Pure]> {
   let hasVerifier = 1;
 }
 
+// A blocking D2H boundary has no effect on logical values. It is movable
+// only across the checked byte-conversion sequence in RelocFold.
+class Reloc_UnaryStage<string mnemonic> : Reloc_Op<mnemonic, [Pure]> {
+  let arguments = (ins Reloc_SymTensor:$input);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+def Reloc_D2HOp : Reloc_UnaryStage<"d2h">;
+def Reloc_ClampUnitOp : Reloc_UnaryStage<"clamp_unit">;
+def Reloc_RoundEvenOp : Reloc_UnaryStage<"round_even">;
+def Reloc_ToUInt8Op : Reloc_UnaryStage<"to_uint8">;
+def Reloc_ScaleOp : Reloc_UnaryStage<"scale"> {
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$factor);
+  let assemblyFormat = [{
+    $input `by` $factor attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+}
+
+def Reloc_D2HPlanOp : Reloc_Op<"d2h_plan", [Pure]> {
+  let summary = "Ordered FP32 byte conversion with legal blocking transfer cuts";
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$factor, I64Attr:$original,
+                       DenseI64ArrayAttr:$cuts);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `widen_f32` `clamp_unit` `scale` $factor `round_even` `to_uint8`
+    `original` $original `cuts` $cuts attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
 def Reloc_MaskedFillOp : Reloc_Op<"masked_fill", [Pure]> {
   let summary = "Select a scalar bit pattern at true positions of a boolean mask";
   let arguments = (ins Reloc_SymTensor:$input, Reloc_SymTensor:$mask, I64Attr:$bits);

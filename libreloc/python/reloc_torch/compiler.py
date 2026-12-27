@@ -93,7 +93,12 @@ class CompilerClient:
         return self._binary_digest if self.canonicalize else self._binary_digest + "+no-canonicalize"
 
     def compile(self, recipe):
-        from .recipe import MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe
+        from .recipe import D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe
+        if isinstance(recipe, D2HByteRecipe):
+            from .d2h import admit
+            mlir = emit_mlir(recipe).encode()
+            plan, manifest = self._export(mlir, ["--d2h-bytes"])
+            return admit(recipe, mlir, plan, manifest)
         if isinstance(recipe, MaskedFillRecipe):
             from .masked_fill import admit_masked_fill
             mlir = emit_mlir(recipe).encode()

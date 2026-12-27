@@ -119,6 +119,49 @@ LogicalResult broadcastLayout(Operation *op, SmallVectorImpl<int64_t> &reads,
 }
 } // namespace
 
+static LogicalResult checkByteStage(Operation *op) {
+  auto src = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
+  auto dst = cast<sym::SymbolicTensorType>(op->getResult(0).getType());
+  if (!staticElementCount(src) || src.getShape().size() > 64 ||
+      src.getShape() != dst.getShape())
+    return op->emitOpError("expected identical positive static shapes");
+  auto from = src.getElementType(), to = dst.getElementType();
+  if (isa<D2HOp>(op)) {
+    if (src != dst ||
+        !(from.isF16() || from.isF32() || from.isSignlessInteger(8)))
+      return op->emitOpError("expected a dtype-preserving download");
+  } else {
+    bool plan = isa<D2HPlanOp>(op);
+    if (!(plan ? from.isF16() : from.isF32()) ||
+        !((plan || isa<ToUInt8Op>(op)) ? to.isSignlessInteger(8) : to.isF32()))
+      return op->emitOpError("incorrect byte conversion stage types");
+  }
+  return success();
+}
+
+LogicalResult D2HOp::verify() { return checkByteStage(*this); }
+LogicalResult ClampUnitOp::verify() { return checkByteStage(*this); }
+LogicalResult RoundEvenOp::verify() { return checkByteStage(*this); }
+LogicalResult ToUInt8Op::verify() { return checkByteStage(*this); }
+LogicalResult ScaleOp::verify() {
+  if (getFactorAttr().getInt() < 1 || getFactorAttr().getInt() > 255)
+    return emitOpError("expected an integer scale in [1, 255]");
+  return checkByteStage(*this);
+}
+
+LogicalResult D2HPlanOp::verify() {
+  if (failed(checkByteStage(*this)))
+    return failure();
+  if (getFactorAttr().getInt() < 1 || getFactorAttr().getInt() > 255 ||
+      getOriginal() > 5 || getCuts() != ArrayRef<int64_t>({0, 1, 2, 3, 4, 5}))
+    return emitOpError("invalid scale or transfer cuts");
+  auto elements =
+      *staticElementCount(cast<sym::SymbolicTensorType>(getInput().getType()));
+  if (elements > INT64_MAX / 4)
+    return emitOpError("FP32 intermediate byte count overflows i64");
+  return success();
+}
+
 static LogicalResult maskReads(Operation *op, int64_t bits,
                                SmallVectorImpl<int64_t> &reads) {
   auto source = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());

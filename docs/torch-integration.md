@@ -170,7 +170,10 @@ backend.close()
   missing artifact or invalid plan keeps the original FX region. Structural
   exclusions can occur before there is a compiler call.
   `replaced_regions` counts graph edits. `folded_executions` counts verified
-  native FX results, including reuse of a previously compiled artifact.
+  native FX results and completed [D2H byte plans](d2h-bytes.md), including
+  reuse of a previously compiled artifact. A byte plan increments either
+  `triton_executions` or `torch_executions` and leaves `native_executions`
+  unchanged. `stats()["d2h_bytes"]` records placement and wire bytes.
   A warm graph can execute without any new match, lookup or compilation.
   `runtime_executions` still counts adapter launches, including failed calls.
 - **Cache and execution details.** `plan_compiles` counts compiler attempts,

@@ -33,6 +33,23 @@ class TensorSpec:
 
 
 @dataclass(frozen=True)
+class D2HByteRecipe:
+    """Exact FP16 widening, unit clamp, scale, ties-to-even and byte conversion."""
+    shape: tuple[int, ...]
+    scale: int
+    original_cut: int
+    kind = 'd2h_bytes'
+    direction = 'd2h'
+
+    def __post_init__(self):
+        from math import prod
+        if (not 1 <= len(self.shape) <= 64 or any(type(n) is not int or n < 1 for n in self.shape)
+                or prod(self.shape) >= 2**61 or type(self.scale) is not int or not 1 <= self.scale <= 255
+                or type(self.original_cut) is not int or not 0 <= self.original_cut <= 5):
+            raise ValueError('invalid static D2H byte conversion')
+
+
+@dataclass(frozen=True)
 class MaskedFillRecipe:
     """Static host predicate. Only the scalar is constant across executions."""
     source: TensorSpec

@@ -77,6 +77,19 @@ public:
     return assemble(3, nullptr);
   }
 
+  std::vector<uint8_t> encodeD2H(D2HPlanOp plan) {
+    auto shape =
+        cast<sym::SymbolicTensorType>(plan.getInput().getType()).getShape();
+    emitU32(plan.getFactor());
+    emitU32(plan.getOriginal());
+    emitU32(shape.size());
+    for (int64_t cut : plan.getCuts())
+      emitU32(cut);
+    for (Attribute dim : shape)
+      emitI64(cast<sym::ConstantExprAttr>(dim).getValue());
+    return assemble(5, nullptr);
+  }
+
   std::vector<uint8_t> encodeMask(MaskedFillPlanOp plan) {
     auto src = cast<sym::SymbolicTensorType>(plan.getInput().getType());
     auto mask = cast<sym::SymbolicTensorType>(plan.getMask().getType());
@@ -589,6 +602,10 @@ PlanEncoder::assemble(uint32_t version, std::vector<std::string> *symbolNames) {
 }
 
 } // namespace
+
+std::vector<uint8_t> mlir::reloc::encodeD2HPlan(D2HPlanOp plan) {
+  return PlanEncoder(plan.getLoc()).encodeD2H(plan);
+}
 
 std::vector<uint8_t> mlir::reloc::encodeMaskedFillPlan(MaskedFillPlanOp plan) {
   return PlanEncoder(plan.getLoc()).encodeMask(plan);
