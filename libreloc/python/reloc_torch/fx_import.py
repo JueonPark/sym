@@ -20,7 +20,7 @@ import struct
 
 from . import compat
 from .storage import ELEMENT_BYTES, STORAGE_ONLY
-from .recipe import (BindingParam, Cast, D2HByteRecipe, Dequantize, Fill, INDEXED_BY_KIND, InlineParam, IndexSelect, Pad, Recipe, Reshape,
+from .recipe import (AsyncH2DRecipe, BindingParam, Cast, D2HByteRecipe, Dequantize, Fill, INDEXED_BY_KIND, InlineParam, IndexSelect, Pad, Recipe, Reshape,
                      BroadcastRecipe, InterleaveRecipe, MaskedFillRecipe, RepeatRecipe, RepeatedReadRecipe,
                      ConcatRecipe, CopyRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe, StackRecipe,
                      TensorSpec, Transpose, Window)
@@ -39,7 +39,7 @@ class Candidate:
     source: str
     tail: str
     members: tuple[str, ...]
-    recipe: Recipe | D2HByteRecipe | MaskedFillRecipe | RepeatedReadRecipe | PlacementRecipe | SplitRecipe | UnbindRecipe
+    recipe: Recipe | AsyncH2DRecipe | D2HByteRecipe | MaskedFillRecipe | RepeatedReadRecipe | PlacementRecipe | SplitRecipe | UnbindRecipe
     symbol_sources: tuple[SymbolSource, ...]
     # External scalar placeholders required by the exact original callable.
     # Each (FX node name, Expr) is evaluable from symbol_sources.
@@ -367,7 +367,7 @@ def _dequantize(node, value, current_dtype, shape, context, parameters):
     return Dequantize('float32', scale, zero_point, axis, 'affine')
 
 
-def _recipe(root, members):
+def _recipe(root, members, *, allow_async=False):
     import torch
     from torch.fx import map_arg
     source = compat.graph_value(root)
@@ -391,6 +391,7 @@ def _recipe(root, members):
                  and _transfer(members[-1]) and all(compat.fx_kind(n) in {
                      'slice', 'transpose', 'permute', 'materialize'} for n in members[:-1]),
                  'window_chain_unsupported')
+    async_upload = False
     operations, shape, direction = [], src.shape, None
     strides, offset = src.strides, src.offset
     current_dtype = src.dtype
@@ -427,8 +428,16 @@ def _recipe(root, members):
             moves = before.device != value.device
             if moves:
                 _require(direction is None, 'multiple_transfers')
-                _require(opts.get('non_blocking', False) is False, 'nonblocking_unavailable')
                 devices = before.device.type, value.device.type
+                if opts.get('non_blocking', False) is not False:
+                    _require(allow_async and opts['non_blocking'] is True
+                             and len(members) == 1 and root.op == 'placeholder'
+                             and devices == ('cpu', 'cuda') and before.dtype == value.dtype
+                             and src.dtype in ('float16', 'bfloat16', 'float32', 'int8') and not context.sources
+                             and opts.get('layout') in (None, torch.strided)
+                             and opts.get('copy', False) is False and len(node.all_input_nodes) == 1,
+                             'nonblocking_unavailable')
+                    async_upload = True
                 _require(devices in {('cpu', 'cuda'), ('cuda', 'cpu')}, 'unsupported_device')
                 direction = 'h2d' if devices[0] == 'cpu' else 'd2h'
                 _require(opts.get('pin_memory') in (None, False), 'pinned_transfer_unavailable')
@@ -581,6 +590,11 @@ def _recipe(root, members):
         _require(actual.shape == shape, 'unsupported_symbolic_expr')
         _require(actual.strides == strides and actual.offset == offset, 'destination_layout')
     _require(actual.dtype == current_dtype, 'typed_transform_unavailable')
+    if async_upload:
+        try:
+            return AsyncH2DRecipe(tuple(d.value for d in shape), current_dtype), context, (), ()
+        except (ValueError, AttributeError):
+            raise _Reject('nonblocking_unavailable') from None
     destination = TensorSpec(shape, strides, offset, current_dtype)
     recipe = Recipe(src, tuple(operations), destination, direction,
                     tuple(size.name for size in context.size_nodes.values()))
@@ -1176,6 +1190,7 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
     nodes = list(normalized.graph.nodes)
     originals = {n.name: n for n in gm.graph.nodes}
     exclusions = [Exclusion(n.name, n.meta['reloc_reason']) for n in nodes if 'reloc_reason' in n.meta]
+    examples = dict(zip((n.name for n in nodes if n.op == 'placeholder'), example_inputs or ()))
     candidates, seen = [], set()
     # These regions own the transfer and are ineligible for joining
     # ordinary per-input layout plans into a stack or concat.
@@ -1241,7 +1256,10 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
         while root is not None and (_layout(root) or _transfer(root) or _typed(root)):
             members.insert(0, root)
             root = _tensor_input(root)
-        while True:
+        # Keep post-upload views and value transforms on the device. A
+        # nonblocking plan covers the transfer alone.
+        nonblocking = compat.graph_nonblocking(transfer)
+        while not nonblocking:
             following = [u for u in members[-1].users if (_layout(u) or _transfer(u) or _typed(u)) and _tensor_input(u) is members[-1]]
             if len(following) != 1:
                 break
@@ -1258,7 +1276,15 @@ def import_graph(gm, example_inputs=None, *, fold_stacks=True, fold_concats=True
             _safety(nodes, root, members)
             indexed = any(compat.fx_kind(n) in INDEXED_BY_KIND for n in members)
             recipe, context, extent_guards, parameters = (
-                _indexed_recipe(root, members) if indexed else _recipe(root, members))
+                _indexed_recipe(root, members) if indexed else _recipe(root, members, allow_async=True))
+            if isinstance(recipe, AsyncH2DRecipe):
+                example = examples.get(root.name)
+                if compat.is_plain_tensor_or_parameter(example):
+                    _require(example.is_pinned(), 'async_h2d_pageable')
+                original, _ = _extract(gm, originals[root.name], [originals[transfer.name]], context, ())
+                independent.append(Candidate(root.name, transfer.name, (transfer.name,), recipe,
+                                             (), (), original, device=compat.graph_value(transfer).device))
+                continue
             if recipe.source.dtype in STORAGE_ONLY:
                 _require(not indexed, 'storage_transform_unsupported')
                 # A dense reshape or direct transfer has no reordering to fuse.

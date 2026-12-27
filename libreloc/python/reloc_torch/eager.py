@@ -80,6 +80,9 @@ def decide(func, args, kwargs):
         # Eager transfers stay layout-only: the identity recipe cannot carry a
         # cast, and typed programs enter through the compile path (C4).
         return Decision("typed_transform_unavailable")
+    if options.get("non_blocking", False):
+        # Only FX has a compiled upload plan and a completion owner.
+        return Decision("nonblocking_unavailable")
     source = compat.tensor_metadata(src)
     if source.requires_grad and not torch.is_grad_enabled():
         # Gradient-requiring only while autograd could record; under no_grad a

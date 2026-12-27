@@ -444,3 +444,23 @@ The version fixes the order to exact FP16 widening to FP32, clamp to
 produces zero. The FP32 footprint must fit a signed 64-bit byte count.
 The Torch decoder in `reloc_torch/d2h.py` requires exactly 48 + 8R bytes.
 The selected implementation and scratch budgets are local to the backend.
+
+## Wire Format v6
+
+A direct asynchronous H2D plan requires pinned input, current-stream DMA
+and source retention until completion. The version fixes all three
+requirements. All fields are little-endian.
+
+| Field | Encoding | Meaning |
+| --- | --- | --- |
+| Header | `RPLN`, u32 6, u32 0 | Version 6, zero symbols |
+| Element | u8 kind, u32 bits | Float 16 or 32, BFloat 16 or Integer 8 |
+| Rank | u32 R | 1 ≤ R ≤ 64 |
+| Bytes | i64 | Exact positive product of extents and element width in bytes |
+| Shape | R × i64 | Positive dense extents shared by input and result |
+
+The decoder requires exactly 29 + 8R bytes and checks the product for
+signed 64-bit overflow. A binding must match the static canonical layout
+on both ends. Device ordinal, stream, pointers and storage owners are
+invocation inputs. The caller allocates the destination on the submission
+stream or keeps it alive until completion.

@@ -143,6 +143,25 @@ def _define_index_select():
     return index_select_transfer
 
 
+def _define_async_h2d():
+    name = 'reloc_torch::async_h2d'
+    existing = compat.existing_custom_op(name)
+    if existing is not None:
+        return existing
+
+    @library.custom_op(name, mutates_args=(), schema='(Tensor src, str handle, Device device) -> Tensor')
+    def upload(src, handle, device):
+        from .async_h2d import execute
+        return execute(lookup_handle(handle), src, device)
+
+    @upload.register_fake
+    def upload_fake(src, handle, device):
+        return torch.empty(src.shape, dtype=src.dtype, device=device)
+
+    upload.register_autograd(_no_backward, setup_context=_reject_autograd)
+    return upload
+
+
 def _define_d2h():
     name = 'reloc_torch::d2h_bytes'
     existing = compat.existing_custom_op(name)
@@ -247,6 +266,8 @@ if not hasattr(torch.ops.reloc_torch, 'copy_regions_'):
 
 copy_regions = torch.ops.reloc_torch.copy_regions_
 COPY_OP = torch.ops.reloc_torch.copy_regions_.default
+async_h2d = _define_async_h2d()
+ASYNC_H2D_OP = torch.ops.reloc_torch.async_h2d.default
 d2h_bytes = _define_d2h()
 D2H_OP = torch.ops.reloc_torch.d2h_bytes.default
 masked_fill_transfer = _define_masked_fill()

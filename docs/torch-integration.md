@@ -174,6 +174,10 @@ backend.close()
   reuse of a previously compiled artifact. A byte plan increments either
   `triton_executions` or `torch_executions` and leaves `native_executions`
   unchanged. `stats()["d2h_bytes"]` records placement and wire bytes.
+  A successful native asynchronous submission increments `folded_executions`,
+  `native_executions`, `dispatches["async_h2d"]` and `async_h2d_bytes`.
+  These counters measure submitted work. Synchronize the caller stream
+  before measuring completion or reading results on the CPU.
   A warm graph can execute without any new match, lookup or compilation.
   `runtime_executions` still counts adapter launches, including failed calls.
 - **Cache and execution details.** `plan_compiles` counts compiler attempts,
@@ -410,8 +414,10 @@ together for the added `quiesce()` interface; plan wire formats are unchanged.
 
 ## 5. Semantics and boundaries
 
-- **Blocking.** Every transfer completes before returning; `non_blocking=True`
-  falls back to PyTorch (`nonblocking_unavailable`).
+- **Completion.** Direct [pinned uploads](torch-support.md#compiled-nonblocking-uploads-335)
+  with `non_blocking=True` return a fresh CUDA result ordered on the caller
+  stream. Other nonblocking transfers keep the original PyTorch call.
+  Blocking transfers still complete before returning.
 - **Dynamic shapes.** Reuse is guaranteed within one recipe, rank/dtype/layout
   family and its validated constraints (divisibility, positive extents, and
   the extent family a `contiguous()` materialization was proven for). A guard

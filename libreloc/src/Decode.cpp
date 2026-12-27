@@ -1030,6 +1030,38 @@ validateIndexedPlan(const IndexedRelocationPlan &plan) {
   return "indexed plan has an unsupported type/policy pair";
 }
 
+std::variant<AsyncH2DPlan, DecodeError> decodeAsyncH2DPlan(const uint8_t *data,
+                                                           size_t size) {
+  ByteReader reader(data, size);
+  std::vector<std::string> symbols;
+  AsyncH2DPlan plan;
+  uint32_t rank;
+  if (!parseHeader(reader, data, kAsyncH2DWireFormatVersion, symbols) ||
+      !parseElementType(reader, plan.type) || !reader.readU32(rank) ||
+      !reader.readI64(plan.bytes))
+    return reader.error();
+  if (!symbols.empty() || !rank || rank > 64 ||
+      reader.remaining() != rank * 8 ||
+      !((plan.type.kind == ElementTypeKind::Float &&
+         (plan.type.bitwidth == 16 || plan.type.bitwidth == 32)) ||
+        plan.type.kind == ElementTypeKind::BFloat ||
+        (plan.type.kind == ElementTypeKind::Integer &&
+         plan.type.bitwidth == 8)))
+    return DecodeError{reader.offset(), "invalid async H2D header or length"};
+  plan.shape.resize(rank);
+  int64_t bytes = plan.type.bitwidth / 8;
+  for (auto &n : plan.shape) {
+    if (!reader.readI64(n))
+      return reader.error();
+    if (n <= 0 || bytes > std::numeric_limits<int64_t>::max() / n)
+      return DecodeError{reader.offset(), "invalid async H2D shape"};
+    bytes *= n;
+  }
+  if (bytes != plan.bytes)
+    return DecodeError{reader.offset(), "incorrect async H2D byte count"};
+  return plan;
+}
+
 std::optional<std::string> validateMaskedFillPlan(const MaskedFillPlan &plan) {
   size_t rank = plan.shape.size(), maskRank = plan.maskShape.size();
   if (!maskRank || maskRank > rank || rank > 64 ||

@@ -29,6 +29,7 @@ COUNTERS = (
     "runtime_executions",
     "typed_executions",
     "typed_payload_bytes",
+    "async_h2d_bytes",
     "masked_fill_mask_bytes",
     "split_transfers",
     "split_payload_bytes",
@@ -61,6 +62,14 @@ class Diagnostics:
         self.staging_decisions = Counter()
         self.staging_reuse = Counter()
         self._d2h = dict(selected=None, candidates=[], observed_bytes=0, executions=0)
+
+    def record_async_h2d(self, size):
+        with self._lock:
+            self._counters['async_h2d_bytes'] += size
+            self._counters['runtime_executions'] += 1
+            self._counters['native_executions'] += 1
+            self._counters['folded_executions'] += 1
+            self.dispatches['async_h2d'] += 1
 
     def record_d2h_plan(self, artifact, selected, rows):
         with self._lock:

@@ -54,6 +54,18 @@ class Reloc_UnaryStage<string mnemonic> : Reloc_Op<mnemonic, [Pure]> {
   }];
   let hasVerifier = 1;
 }
+def Reloc_AsyncH2DOp : Reloc_UnaryStage<"async_h2d">;
+def Reloc_AsyncH2DPlanOp : Reloc_Op<"async_h2d_plan", [Pure]> {
+  let summary = "Direct pinned upload ordered after producers on the caller stream";
+  let arguments = (ins Reloc_SymTensor:$input, I64Attr:$bytes);
+  let results = (outs Reloc_SymTensor:$result);
+  let assemblyFormat = [{
+    $input `pinned` `current_stream` `retain_until_complete` `bytes` $bytes
+    attr-dict `:` qualified(type($input)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
 def Reloc_D2HOp : Reloc_UnaryStage<"d2h">;
 def Reloc_ClampUnitOp : Reloc_UnaryStage<"clamp_unit">;
 def Reloc_RoundEvenOp : Reloc_UnaryStage<"round_even">;

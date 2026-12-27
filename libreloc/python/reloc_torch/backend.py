@@ -20,7 +20,7 @@ from . import compat
 from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
-from .recipe import D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec, UnbindRecipe
+from .recipe import AsyncH2DRecipe, D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec, UnbindRecipe
 from .resources import AUTO, _transfer_configuration
 from .runtime import ExecutionEntry, TransportAdapter
 from .symbolic import Add, Const, FloorDiv, Mod, Mul, Symbol, dense_strides, expression
@@ -187,6 +187,8 @@ class RelocBackend:
         self._runtime = runtime
         self._importer = importer
         self._registry = registry
+        from .async_h2d import PendingUploads
+        self._uploads = PendingUploads()
         self.diagnostics = Diagnostics()
         self._cache = ArtifactCache(cache_capacity)
         self._live = weakref.WeakKeyDictionary()
@@ -310,22 +312,26 @@ class RelocBackend:
             registration.release()
         if runtime is not None:
             runtime.close()
+        self._uploads.close()
 
     def compile_recipe(self, recipe):
         """Compile through the bounded cache; rejections raise ``UnsupportedRecipe``."""
         self._require_open()
-        if isinstance(recipe, D2HByteRecipe):
-            from .d2h import D2HArtifact, admit
+        if isinstance(recipe, (AsyncH2DRecipe, D2HByteRecipe)):
+            if isinstance(recipe, AsyncH2DRecipe):
+                from .async_h2d import AsyncH2DArtifact as ExpectedArtifact, admit
+            else:
+                from .d2h import D2HArtifact as ExpectedArtifact, admit
             from .mlir_emit import emit_mlir
 
-            def compile_download():
+            def compile_transfer():
                 result = self.compiler.compile(recipe)
-                if not isinstance(result, D2HArtifact) or result.recipe != recipe:
-                    raise UnsupportedRecipe("invalid_artifact", "expected a D2H conversion plan")
+                if not isinstance(result, ExpectedArtifact) or result.recipe != recipe:
+                    raise UnsupportedRecipe("invalid_artifact", "expected a matching transfer plan")
                 return admit(recipe, emit_mlir(recipe).encode(), result.plan, result.manifest)
 
             key = (recipe, self.compiler.identity, self.runtime.capability_identity)
-            return self._cache.get_or_compile(key, compile_download, self.diagnostics)
+            return self._cache.get_or_compile(key, compile_transfer, self.diagnostics)
 
         if isinstance(recipe, (MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
             from .compiler import CompilerClient
@@ -458,12 +464,12 @@ class RelocBackend:
         replaced = 0
         for candidate in candidates:
             self.diagnostics.increment("fx_matches")
-            if not isinstance(getattr(candidate, "recipe", None), (Recipe, D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
+            if not isinstance(getattr(candidate, "recipe", None), (Recipe, AsyncH2DRecipe, D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)):
                 self.diagnostics.record_fold_failure("missing_recipe")
                 continue
-            if isinstance(candidate.recipe, (D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)) and (
+            if isinstance(candidate.recipe, (AsyncH2DRecipe, D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, PlacementRecipe, SplitRecipe, UnbindRecipe)) and (
                     type(self.runtime) is not TransportAdapter or not self.runtime.available):
-                kind = (candidate.recipe.kind if isinstance(candidate.recipe, (D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe)) else
+                kind = (candidate.recipe.kind if isinstance(candidate.recipe, (AsyncH2DRecipe, D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe)) else
                         "unbind" if isinstance(candidate.recipe, UnbindRecipe) else
                         "split" if isinstance(candidate.recipe, SplitRecipe) else
                         "copy" if isinstance(candidate.recipe, CopyRecipe) else
@@ -480,6 +486,9 @@ class RelocBackend:
                 compiled = self.compile_recipe(candidate.recipe)
             except UnsupportedRecipe as error:
                 self.diagnostics.record_fold_failure(error.reason)
+                continue
+            if isinstance(candidate.recipe, AsyncH2DRecipe) and not hasattr(compiled.program, 'submit'):
+                self.diagnostics.record_exclusion('async_h2d_runtime')
                 continue
             if isinstance(candidate.recipe, D2HByteRecipe):
                 from .d2h import choose, triton_available
@@ -546,7 +555,16 @@ class RelocBackend:
                 registrations.append(registration)
                 replaced += 1
                 continue
-            if isinstance(candidate.recipe, D2HByteRecipe):
+            if isinstance(candidate.recipe, AsyncH2DRecipe):
+                from .ops import ASYNC_H2D_OP
+                entry.uploads = self._uploads
+                inputs = [n for n in graph.nodes if n.op == "placeholder"]
+                shape = tuple(map(Const, compiled.recipe.shape))
+                spec = TensorSpec(shape, dense_strides(shape), Const(0), compiled.recipe.dtype)
+                guards.append((inputs.index(root), root.target, spec, "async_h2d_source"))
+                with graph.inserting_before(tail):
+                    op_node = graph.call_function(ASYNC_H2D_OP, (root, registration.handle, device))
+            elif isinstance(candidate.recipe, D2HByteRecipe):
                 from .ops import D2H_OP
                 entry.d2h_selection = selection
                 with graph.inserting_before(tail):

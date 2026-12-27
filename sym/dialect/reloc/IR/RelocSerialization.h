@@ -19,6 +19,9 @@
 namespace mlir {
 namespace reloc {
 
+/// Wire v6 requires pinned storage retained through current-stream completion.
+std::vector<uint8_t> encodeAsyncH2DPlan(AsyncH2DPlanOp plan);
+
 /// Wire v5 fixes the order of the five D2H conversion stages.
 std::vector<uint8_t> encodeD2HPlan(D2HPlanOp plan);
 

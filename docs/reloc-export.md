@@ -383,3 +383,14 @@ before emitting [wire v5](reloc-plan-format.md#wire-format-v5). Manifest
 schema 12 records the shape, ordered stages, integer scale, original cut,
 all six legal cuts and both SHA-256 digests. The [Torch backend](d2h-bytes.md)
 checks the decoded fields against the request before applying local budgets.
+
+## Nonblocking pinned H2D
+
+`--async-h2d` accepts a single `reloc.async_h2d` from a function argument
+to the returned result. The exporter verifies the folded
+`reloc.async_h2d_plan` before encoding [wire v6](reloc-plan-format.md#wire-format-v6).
+Manifest schema 13 carries the static shape, dtype, exact byte count,
+`pinned`, `current_stream`, `retain_until_complete` and both SHA-256
+digests. All three flags must be true. The Torch backend checks the
+manifest and decoded plan against the captured recipe and rechecks live
+storage and pinning at submission.

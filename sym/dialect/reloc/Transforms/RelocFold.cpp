@@ -93,9 +93,10 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
   LogicalResult markFallback(ArrayRef<Operation *> chain, StringRef reason) {
     bool typed = llvm::any_of(chain, [](Operation *op) {
       return isTypedValueTransformOp(op) ||
-             isa<D2HOp, ClampUnitOp, ScaleOp, RoundEvenOp, ToUInt8Op, WindowOp,
-                 MaskedFillOp, BroadcastOp, RepeatOp, RepeatInterleaveOp,
-                 UnbindOp, SplitOp, StackOp, ConcatOp, CopyRegionsOp>(op);
+             isa<AsyncH2DOp, D2HOp, ClampUnitOp, ScaleOp, RoundEvenOp,
+                 ToUInt8Op, WindowOp, MaskedFillOp, BroadcastOp, RepeatOp,
+                 RepeatInterleaveOp, UnbindOp, SplitOp, StackOp, ConcatOp,
+                 CopyRegionsOp>(op);
     });
     for (Operation *op : chain) {
       op->setAttr(kFallbackAttrName, UnitAttr::get(&getContext()));
@@ -362,6 +363,24 @@ struct RelocFoldPass : public impl::RelocFoldPassBase<RelocFoldPass> {
           for (Operation *downstream : result.getUsers())
             if (isFoldableChainOp(downstream))
               return markFallback(chain, "structural");
+
+    if (llvm::any_of(chain,
+                     [](Operation *op) { return isa<AsyncH2DOp>(op); })) {
+      // No synchronous host stage may observe pending producer writes.
+      if (chain.size() != 1 || !isa<BlockArgument>(tail->getOperand(0)))
+        return markFallback(chain, "async_h2d_chain");
+      auto upload = cast<AsyncH2DOp>(tail);
+      auto type = cast<sym::SymbolicTensorType>(upload.getInput().getType());
+      int64_t bytes = *staticElementCount(type) *
+                      (type.getElementType().getIntOrFloatBitWidth() / 8);
+      OpBuilder builder(tail);
+      auto plan = AsyncH2DPlanOp::create(builder, tail->getLoc(), type,
+                                         upload.getInput(),
+                                         builder.getI64IntegerAttr(bytes));
+      upload.getResult().replaceAllUsesWith(plan.getResult());
+      upload.erase();
+      return success();
+    }
 
     if (llvm::any_of(chain, [](Operation *op) {
           return isa<D2HOp, ClampUnitOp, ScaleOp, RoundEvenOp, ToUInt8Op>(op);

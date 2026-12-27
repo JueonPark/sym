@@ -19,12 +19,36 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace reloc {
+
+struct AsyncH2DPlan;
+struct BufferView;
+
+/// An upload on the caller stream. Destruction drains an outstanding copy.
+/// The caller must allocate the output on this stream or keep it alive
+/// through completion. A failed completion proof quarantines the source.
+class PendingUpload {
+public:
+  PendingUpload(const AsyncH2DPlan &plan, const BufferView &source,
+                const BufferView &destination, void *stream,
+                std::shared_ptr<void> sourceOwner);
+  ~PendingUpload();
+  PendingUpload(const PendingUpload &) = delete;
+  PendingUpload &operator=(const PendingUpload &) = delete;
+
+  bool done();
+  void wait();
+
+private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
 
 class CudaBackend : public CopyBackend {
 public:
