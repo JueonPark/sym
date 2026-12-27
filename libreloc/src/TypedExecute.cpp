@@ -4,6 +4,7 @@
 #include "Trace.h"
 #include "TypedKernels.h"
 
+#include "reloc/Decode.h"
 #include "reloc/GatherPool.h"
 #include "reloc/Pipeline.h"
 #include "reloc/Quant.h"
@@ -290,6 +291,44 @@ void walkRows(WalkState &state, int64_t begin, int64_t end) {
 } // namespace
 
 std::variant<Program, ExecutionError>
+prepareMaskedFill(const MaskedFillPlan &spec, const uint8_t *data,
+                  size_t bytes) {
+  if (auto error = validateMaskedFillPlan(spec))
+    return fail("invalid_masked_fill", *error);
+  int64_t elements = 1, predicates = 1;
+  for (int64_t n : spec.shape)
+    elements *= n;
+  for (int64_t n : spec.maskShape)
+    predicates *= n;
+  if (!data || bytes != static_cast<size_t>(predicates))
+    return fail("invalid_mask", "expected one byte per physical mask element");
+
+  TypedBoundPlan plan;
+  plan.sourceType = plan.resultType =
+      ElementType{ElementTypeKind::Float, spec.bitwidth};
+  plan.sourceExtents = plan.resultExtents = spec.shape;
+  plan.parameterBytes = predicates;
+  plan.sourceBytes = plan.destinationBytes = elements * (spec.bitwidth / 8);
+  plan.cuts.push_back({0, plan.sourceType, elements, plan.sourceBytes});
+  // Schedule whole innermost runs. Mask addressing uses the global row.
+  int64_t columns = spec.shape.back();
+  plan.layout.extents = {elements / columns, columns};
+  plan.layout.srcStrides = plan.layout.dstStrides = {columns, 1};
+  plan.layout.perm = {0, 1};
+  plan.layout.elementSize = spec.bitwidth / 8;
+  plan.layout.totalBytes = plan.destinationBytes;
+  plan.layout.L = elements;
+  plan.layout.typed = true;
+  auto result = prepareProgram(plan);
+  if (auto *p = std::get_if<Program>(&result)) {
+    p->mask.assign(data, data + bytes);
+    p->maskStrides = spec.maskStrides;
+    p->fillBits = spec.fillBits;
+  }
+  return result;
+}
+
+std::variant<Program, ExecutionError>
 prepareProgram(const TypedBoundPlan &plan) {
   Program program;
   program.plan = plan;
@@ -501,6 +540,8 @@ uint64_t applyStage(const StageArithmetic &stage, uint64_t bits,
 HostKernel hostKernel(const Program &p, uint32_t from, uint32_t to) {
   if (from > to || to > p.stages.size())
     return HostKernel::Generic;
+  if (!p.mask.empty())
+    return HostKernel::MaskedFill;
   if (p.indexedSourceRows)
     return HostKernel::IndexedRows;
   if (!p.pooledTables.empty())
@@ -539,6 +580,8 @@ const char *hostKernelName(HostKernel kernel) {
     return "tiled_transpose";
   case HostKernel::TiledTransposeRuns:
     return "tiled_transpose_runs";
+  case HostKernel::MaskedFill:
+    return "masked_fill";
   case HostKernel::IndexedRows:
     return "indexed_rows";
   case HostKernel::StridedRuns:
@@ -723,6 +766,57 @@ executePooledBags(const Program &program, void *dst, GatherPool *pool,
   return std::nullopt;
 }
 
+template <typename Bits>
+std::optional<ExecutionError>
+executeMaskedFill(const Program &p, const void *src, void *dst,
+                  GatherPool *pool, unsigned threads, const Chunk *chunk) {
+  const auto &shape = p.plan.resultExtents;
+  const int64_t cols = shape.back(), rowBytes = cols * sizeof(Bits);
+  const int64_t rows = p.resultElements / cols;
+  const int64_t first = chunk ? chunk->validBegin : 0;
+  const int64_t last = chunk ? chunk->validEnd : rows;
+  if (chunk && (first < 0 || first >= last || last > rows ||
+                chunk->paddedBegin != first || chunk->paddedEnd != last ||
+                chunk->byteOffset != first * rowBytes ||
+                chunk->bytes != static_cast<size_t>((last - first) * rowBytes)))
+    return fail("invalid_chunk", "masked fill requires complete rows");
+  Bits fill = static_cast<Bits>(p.fillBits);
+  auto work = [&](int64_t begin, int64_t end) {
+    for (int64_t row = begin; row < end; ++row) {
+      int64_t base = 0, q = row;
+      for (size_t i = shape.size() - 1; i-- > 0;) {
+        base += (q % shape[i]) * p.maskStrides[i];
+        q /= shape[i];
+      }
+      const auto *in = static_cast<const uint8_t *>(src) + row * rowBytes;
+      auto *out = static_cast<uint8_t *>(dst) + (row - first) * rowBytes;
+      const auto *mask = p.mask.data() + base;
+      if (!p.maskStrides.back() && !mask[0]) {
+        std::memcpy(out, in, rowBytes);
+        continue;
+      }
+      for (int64_t j = 0; j < cols; ++j) {
+        const void *value = mask[j * p.maskStrides.back()]
+                                ? static_cast<const void *>(&fill)
+                                : in + j * sizeof(Bits);
+        std::memcpy(out + j * sizeof(Bits), value, sizeof(Bits));
+      }
+    }
+  };
+  const int64_t grain = workerFloor(std::min(rowBytes, kMinTypedBytesPerWorker),
+                                    kMinTypedBytesPerWorker);
+  std::unique_ptr<GatherPool> owned;
+  if (!pool && threads != 1 && last - first >= 2 * grain) {
+    owned = std::make_unique<GatherPool>(threads);
+    pool = owned.get();
+  }
+  if (pool)
+    pool->parallelFor(first, last, grain, work);
+  else
+    work(first, last);
+  return std::nullopt;
+}
+
 std::optional<ExecutionError>
 executeHostWindow(const Program &program, uint32_t from, uint32_t to,
                   const void *src, void *dst, GatherPool *pool,
@@ -738,6 +832,12 @@ executeHostWindow(const Program &program, uint32_t from, uint32_t to,
                   "pooled programs execute all host stages together");
     return executePooledBags(program, dst, pool, threads, chunk, chunkIndex);
   }
+  if (!program.mask.empty()) {
+    if (program.plan.sourceType.bitwidth == 16)
+      return executeMaskedFill<uint16_t>(program, src, dst, pool, threads,
+                                         chunk);
+    return executeMaskedFill<uint32_t>(program, src, dst, pool, threads, chunk);
+  }
   if (program.indexedSourceRows) {
     if (from != 0 || to != stageCount)
       return fail("invalid_boundary",
@@ -745,7 +845,26 @@ executeHostWindow(const Program &program, uint32_t from, uint32_t to,
     const uint32_t inputWidth = widthAt(program, 0),
                    outputWidth = widthAt(program, to);
     const int64_t columns = program.indexedRowElements;
-    const int64_t rowCount = static_cast<int64_t>(program.rowIndices.size());
+    const int64_t rowCount =
+        program.gatherAxis < 0 ? static_cast<int64_t>(program.rowIndices.size())
+                               : program.plan.layout.L;
+    // Use the global output coordinate even when staging starts mid-row.
+    // IDs are already range-checked against the selected source axis.
+    auto sourceRow = [&](int64_t row) {
+      if (program.gatherAxis < 0)
+        return program.rowIndices[row];
+      int64_t width = program.plan.resultExtents[1];
+      if (program.gatherAxis == 0) {
+        int64_t id =
+            program.rowIndices[program.broadcastIndices ? row / width : row];
+        return id * program.gatherColumns +
+               (program.gatherColumns == 1 ? 0 : row % width);
+      }
+      int64_t id =
+          program.rowIndices[program.broadcastIndices ? row % width : row];
+      int64_t source = program.indexedSourceRows == 1 ? 0 : row / width;
+      return source * program.gatherColumns + id;
+    };
     const int64_t rowBytes = columns * outputWidth;
     int64_t first = 0, last = rowCount;
     if (chunk) {
@@ -768,12 +887,12 @@ executeHostWindow(const Program &program, uint32_t from, uint32_t to,
       for (int64_t row = begin; row < end; ++row) {
         if (ahead > 0 && row + ahead < end) {
           const auto *next = static_cast<const uint8_t *>(src) +
-                             program.rowIndices[row + ahead] * rowInputBytes;
+                             sourceRow(row + ahead) * rowInputBytes;
           for (int64_t b = 0; b < rowInputBytes; b += 64)
             __builtin_prefetch(next + b, 0, 1);
         }
         const auto *input = static_cast<const uint8_t *>(src) +
-                            program.rowIndices[row] * columns * inputWidth;
+                            sourceRow(row) * columns * inputWidth;
         auto *output = static_cast<uint8_t *>(dst) + (row - first) * rowBytes;
         if (stageCount == 0) {
           std::memcpy(output, input, columns * inputWidth);

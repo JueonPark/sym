@@ -7,6 +7,7 @@ across processes; compilation happens inside it to avoid startup stampedes.
 """
 
 from contextlib import contextmanager
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -104,7 +105,7 @@ class ArtifactStore:
                 else:
                     self.hits += 1
                     os.utime(path, None)
-                    return compiled
+                    return replace(compiled, _disk_hit=True)
             self.misses += 1
             compiled = compile()  # Exceptions/rejections are never persisted.
             data = json.dumps({"key": key, "artifact": compiled.to_bytes().decode()},

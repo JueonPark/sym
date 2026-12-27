@@ -96,6 +96,9 @@ public:
   // State is public: transfer functions are free functions over the builder.
   MLIRContext *ctx;
   TensorDescAttr src;
+  // Present for a window chain, including a selection starting at zero.
+  // Kept separate from the physical input descriptor's storage offset.
+  std::optional<int64_t> sourceBase;
   SmallVector<PlanAxis> axes;
   SmallVector<int64_t> perm;
   SmallVector<DivisibilityAttr> divisibility;
@@ -181,7 +184,7 @@ LogicalResult foldChainOp(PlanBuilder &plan, Operation *op);
 /// non-permutation inverse) get the safe subset: constant folding and
 /// no_copy recomputation only. Idempotent. Returns null after emitting a
 /// diagnostic at `loc` if the rebuilt plan fails verification.
-PlanAttr canonicalizePlan(PlanAttr plan, Location loc);
+PlanAttr canonicalizePlan(PlanAttr plan, Location loc, bool allowNoCopy = true);
 
 /// C2: canonicalize a typed plan. The layout goes through canonicalizePlan
 /// with no_copy cleared afterwards (a value program is never a view; R3 asks

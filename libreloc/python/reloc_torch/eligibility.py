@@ -1,5 +1,6 @@
 """Pure, reason-coded eligibility for observed transfer records."""
 
+from .storage import ELEMENT_BYTES, STORAGE_ONLY
 from .records import Eligibility, GraphRecord, TensorMetadata, TransferRecord
 
 
@@ -14,7 +15,6 @@ _VIEW_OPERATORS = frozenset(
     }
 )
 _SUPPORTED_DEVICES = frozenset({"cpu", "cuda"})
-_SUPPORTED_DTYPES = frozenset({"float32", "float16", "bfloat16", "int8"})
 # C4: a transfer that also casts is a typed candidate when C1 defines the
 # pair (f32 -> f16 / bf16 `ieee_rne`, f16 / bf16 -> f32 `exact`); every other
 # dtype change stays `typed_transform_unavailable`.
@@ -53,7 +53,7 @@ def _metadata_reason(metadata: TensorMetadata) -> str | None:
         and (metadata.device_index is None or metadata.device_index < 0)
     ):
         return "unsupported_device"
-    if metadata.dtype not in _SUPPORTED_DTYPES:
+    if metadata.dtype not in ELEMENT_BYTES:
         return "unsupported_dtype"
     if metadata.layout != "strided":
         return "unsupported_layout"
@@ -116,7 +116,13 @@ def classify(record: TransferRecord) -> Eligibility:
             return Eligibility(category, False, reason)
     if {record.source.device_type, record.destination.device_type} != {"cpu", "cuda"}:
         return Eligibility(category, False, "unsupported_device")
-    if record.non_blocking:
+    if record.non_blocking and not (
+        record.source.device_type == "cpu" and record.source.pinned
+        and record.source.dtype in ("float16", "bfloat16", "float32", "int8")
+        and record.source.dtype == record.destination.dtype
+        and record.source.shape == record.destination.shape
+        and len(record.source.shape) <= 64 and not record.layout_history
+    ):
         return Eligibility(category, False, "nonblocking_unavailable")
     if record.aliases_source:
         return Eligibility(category, False, "unsupported_layout")
@@ -126,4 +132,6 @@ def classify(record: TransferRecord) -> Eligibility:
         return Eligibility(category, False, "typed_transform_unavailable")
     if record.operator not in _TRANSFER_OPERATORS:
         return Eligibility(category, False, "unsupported_operator")
+    if record.source.dtype in STORAGE_ONLY and not record.layout_history:
+        return Eligibility(category, False, "native_dense_copy")
     return Eligibility(category, True, "needs_compile_and_runtime_check")

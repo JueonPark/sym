@@ -73,9 +73,18 @@ struct Program {
   bool needsCoordinates = false;
   // Runtime row indirection over a dense host source. The portable plan still
   // describes the selected logical tensor; indices are owned by this request.
+  std::vector<int64_t> indexedSourceExtents;
   int64_t indexedSourceRows = 0;
   int64_t indexedRowElements = 0;
+  // Matrix gather uses scalar staging rows and retains the original IDs.
+  int gatherAxis = -1;
+  int64_t gatherColumns = 0;
+  bool broadcastIndices = false;
   std::vector<int64_t> rowIndices;
+  // The runtime owns only the compact predicate, never an expanded mask.
+  std::vector<uint8_t> mask;
+  std::vector<int64_t> maskStrides;
+  uint32_t fillBits = 0;
   // Fused embedding-bag producer: result row b holds, per table t, the
   // float32 sum of that table's rows in bag b (indices[offsets[b] ..
   // offsets[b+1])), followed by the program's stages (an f16 cast or none).
@@ -98,6 +107,10 @@ struct Program {
 /// type pair or an inconsistent parameter. Consults nothing but the plan.
 std::variant<Program, ExecutionError>
 prepareProgram(const TypedBoundPlan &plan);
+
+std::variant<Program, ExecutionError>
+prepareMaskedFill(const MaskedFillPlan &plan, const uint8_t *data,
+                  size_t bytes);
 
 /// Boundary helpers. Boundary 0 is the source side, stages.size() the result.
 ElementType typeAt(const Program &program, uint32_t boundary);
@@ -132,6 +145,7 @@ enum class HostKernel {
   ContiguousStages,
   TiledTranspose,
   IndexedRows,
+  MaskedFill,
   PooledBags,
   /// Rank-3 pad-free layouts whose innermost axis is contiguous on both
   /// sides: every (outer, middle) pair is one SIMD run, iterated so that the

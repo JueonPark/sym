@@ -177,7 +177,8 @@ struct TypedRelocationPlan {
   std::vector<TypedFill> fills;
 };
 
-/// Wire v2: a data-dependent row selection followed by optional f32/f16 cast.
+/// Wire v2: vector indices select complete rows. Matrix indices gather one
+/// element per coordinate along axis 0 or 1. Both support an optional cast.
 /// The source is the physical feature store; indices are a separate operand.
 struct IndexedRelocationPlan {
   std::vector<std::string> symbols;
@@ -186,6 +187,22 @@ struct IndexedRelocationPlan {
   TensorDesc result;
   uint32_t axis = 0;
   NumericPolicyKind policy = NumericPolicyKind::Exact;
+  bool takeAlong = false; // Broadcast the other axis and wrap signed i64 IDs.
+  bool embedding = false; // Append the table width to the original ID shape.
+};
+
+/// Wire v6. Direct dense upload from pinned storage.
+struct AsyncH2DPlan {
+  ElementType type{};
+  int64_t bytes = 0;
+  std::vector<int64_t> shape;
+};
+
+/// Wire v4. Each host mask element occupies one byte. The source and result
+/// have the same dense shape. The fill is an exact f16 or f32 bit pattern.
+struct MaskedFillPlan {
+  uint32_t bitwidth = 0, fillBits = 0;
+  std::vector<int64_t> shape, maskShape, maskStrides;
 };
 
 } // namespace reloc

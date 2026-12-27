@@ -108,7 +108,6 @@ def prepare_transfer(compiled, source, device, *, non_blocking=False):
             f"{direction} recipe cannot move {source.device} -> {device}",
         )
     bindings = shared[0] if shared is not None else bind_symbols(compiled, source)
-    bound = bind_plan(compiled, bindings)
     if direction == "h2d":
         if not pyreloc.cuda_enabled or not torch.cuda.is_available():
             raise UnsupportedRecipe("cuda_unavailable", "no CUDA-capable runtime")
@@ -131,6 +130,10 @@ def prepare_transfer(compiled, source, device, *, non_blocking=False):
                 f"source storage belongs to cuda:{owner}, tensor declares cuda:{index}",
             )
         view = _storage_view(source, "cuda", index)
+    if compiled.recipe.windowed:
+        bound, view = bind_plan(compiled, bindings, window_source=view)
+    else:
+        bound = bind_plan(compiled, bindings)
     destination = _prepared_destination(compiled, bindings, target, shared)
     try:
         span = pyreloc.validate_transfer_source(bound, view, direction)
@@ -207,6 +210,157 @@ def execute_transfer(request, *, n_buffers=4, n_streams=2, gather_threads=1,
         return out
     finally:
         request._execution_lock.release()
+
+
+def execute_copies(entry, dst, sources):
+    """Check the entire group before touching the original destination."""
+    import torch
+    from .runtime import _fallback, suspend_interception
+
+    if entry.closed:
+        raise RuntimeError("execution entry is closed")
+    artifact = entry.compiled
+    slots = artifact.recipe.slots
+    if artifact.copies is None or len(sources) + 1 != len(slots):
+        raise RuntimeError("copy signature mismatch")
+    with suspend_interception():
+        for i, (tensor, slot) in enumerate(zip((dst, *sources), slots, strict=True)):
+            reason = source_reason(tensor)
+            if (reason or tensor.device.type != ("cpu" if i else "cuda") or
+                    compat.dtype_name(tensor.dtype) != slot.source.dtype or
+                    tuple(tensor.shape) != tuple(d.value for d in slot.source.shape) or
+                    tensor.is_neg() or tensor.is_conj()):
+                _fallback(entry, dst, (), reason or "copy_descriptor", parameters=sources)
+                return
+        entry.runtime._require_open()
+        views = [_storage_view(t, "host", -1) for t in sources]
+        output = _storage_view(dst, "cuda", dst.device.index)
+        entry.diagnostics.increment("runtime_executions")
+        artifact.copies.execute(views, output, compat.cuda_stream_handle(dst.device),
+                                (*sources, dst))
+        # Raw DMA bypasses Torch. Match one version bump per original
+        # copy_ on ordinary tensors. The fallback performs its own bumps.
+        for _ in sources:
+            torch.autograd.graph.increment_version(dst)
+        entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
+
+
+def execute_split(entry, source, axis, sizes, device, drop_axis=False):
+    """Bind one live allocation and complete the selected copies as one group."""
+    import torch
+    from .group import prepare_transfer_group, execute_transfer_group
+    from .runtime import _fallback, suspend_interception
+
+    if entry.closed:
+        raise RuntimeError("execution entry is closed")
+    artifact = entry.compiled
+    recipe = artifact.recipe
+    spec = recipe.source
+    if (device.type != "cuda" or axis != recipe.axis or drop_axis != recipe.drop_axis or
+            list(sizes) != [recipe.sizes[i] for i in recipe.pieces]):
+        raise RuntimeError("split signature mismatch")
+    with suspend_interception():
+        reason = source_reason(source)
+        if (reason or source.device.type != "cpu" or compat.dtype_name(source.dtype) != spec.dtype
+                or tuple(source.shape) != tuple(d.value for d in spec.shape)
+                or tuple(source.stride()) != tuple(d.value for d in spec.strides)
+                or source.is_neg() or source.is_conj()):
+            return _fallback(entry, source, (), reason or "split_source")
+        if device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        runtime = entry.runtime
+        runtime._require_open()
+        views = artifact.window._program.bind_sources(_storage_view(source, "host", -1))
+        requests = []
+        for dst, (plan, view) in zip(recipe.destinations, views, strict=True):
+            descriptor = ConcreteDescriptor(tuple(d.value for d in dst.shape),
+                                            tuple(s.value for s in dst.strides), dst.dtype, device)
+            span = pyreloc.validate_transfer_source(plan, view, "h2d")
+            requests.append(PreparedTransfer(artifact, source, {}, plan, descriptor,
+                                             "h2d", device, view, span))
+        group = prepare_transfer_group(requests)
+        options = {k: v for k, v in runtime._transfer_options.items()
+                   if k in ("gather_threads", "gather_pool", "pinning", "min_pinned_bytes")}
+        entry.diagnostics.increment("runtime_executions")
+        result = execute_transfer_group(group, resources=runtime._prepared_resources(), **options)
+        report = result.report
+        entry.diagnostics.increment("split_transfers", report["logical_transfers"])
+        entry.diagnostics.increment("split_payload_bytes", report["output_bytes"])
+        entry.diagnostics.increment("split_copy_calls", report["payload_copy_calls"])
+        entry.diagnostics.record_staging(report["staging"])
+        entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
+        return list(result.tensors)
+
+
+def execute_placement(entry, sources, out_shape, device):
+    """Validate every slot before submitting the first blocking H2D."""
+    import torch
+    from .recipe import RepeatedReadRecipe, UnbindRecipe
+    from .runtime import _fallback, suspend_interception
+
+    if entry.closed:
+        raise RuntimeError("execution entry is closed")
+    artifact = entry.compiled
+    recipe = artifact.recipe
+    packed = isinstance(recipe, (RepeatedReadRecipe, UnbindRecipe))
+    kind = recipe.kind if isinstance(recipe, RepeatedReadRecipe) else "unbind"
+    spec = recipe.source if packed else recipe.destination
+    inputs = (spec,) if packed else tuple(slot.source for slot in recipe.slots)
+    direct = artifact.layout if packed else artifact.concat
+    shape = tuple(d.value for d in spec.shape)
+    if (len(sources) != len(inputs) or tuple(out_shape) != shape or
+            device.type != "cuda"):
+        raise RuntimeError("placement signature mismatch")
+    promised = ConcreteDescriptor(shape, tuple(s.value for s in spec.strides), spec.dtype, device)
+    with suspend_interception():
+        for source, desc in zip(sources, inputs):
+            reason = source_reason(source)
+            if (reason or source.device.type != "cpu" or compat.dtype_name(source.dtype) != spec.dtype
+                    or tuple(source.shape) != tuple(d.value for d in desc.shape)
+                    or source.is_neg() or source.is_conj()):
+                mismatch = (kind + "_source" if packed else
+                            "concat_source" if direct is not None else "stack_source")
+                return _fallback(entry, sources[0], (), reason or mismatch, promised, sources[1:])
+
+        runtime = entry.runtime
+        runtime._require_open()
+        out = torch.empty(shape, dtype=sources[0].dtype, device=device)
+        if direct is not None:
+            # The native binder proves a full row partition. One pitched
+            # H2D per source, directly on the caller stream, needs no staging.
+            views = [_storage_view(src, "host", -1) for src in sources]
+            destination = _storage_view(out, "cuda", out.device.index)
+            entry.diagnostics.increment("runtime_executions")
+            direct.execute(views, destination, compat.cuda_stream_handle(out.device), (*sources, out))
+            if packed:
+                entry.diagnostics.increment(kind + "_transfers")
+                entry.diagnostics.increment(kind + "_payload_bytes", out.nbytes)
+            entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
+            return out
+
+        owner = runtime._prepared_resources()
+        requests = []
+        for source, bound, offset in zip(sources, artifact.layouts, artifact.offsets, strict=True):
+            view = pyreloc.BufferView(
+                base=out.data_ptr(), capacity_bytes=out.nbytes, offset_bytes=offset,
+                extents=shape[1:], strides=out.stride()[1:], element_size=out.element_size(),
+                kind="cuda", device=out.device.index,
+            )
+            requests.append(pyreloc.make_transfer(
+                bound, _storage_view(source, "host", -1), view, "h2d"))
+
+        # Never replay Torch after a native launch, including on late failure.
+        stream = compat.cuda_stream_handle(out.device)
+        entry.diagnostics.increment("runtime_executions")
+        for source, request in zip(sources, requests):
+            pyreloc.execute_transfer(
+                request, caller_stream=stream, owners=(source, out),
+                resources=owner.native if owner is not None else None,
+                **runtime._transfer_options,
+            )
+            entry.diagnostics.record_staging(request.staging)
+        entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
+        return out
 
 
 __all__ = ("CAPABILITY_IDENTITY", "PreparedTransfer", "execute_transfer", "prepare_transfer")

@@ -24,6 +24,7 @@ FRONTEND_IDENTITY = "reloc_torch/1"
 WIRE_VERSION = 0
 TYPED_WIRE_VERSION = 1
 INDEXED_WIRE_VERSION = 2
+WINDOW_WIRE_VERSION = 3
 DEFAULT_CAPACITY = 128
 
 
@@ -53,7 +54,9 @@ def artifact_key(
     # Each artifact kind includes its wire version in the cache identity.
     typed = recipe.typed
     if wire_version is None:
-        wire_version = INDEXED_WIRE_VERSION if recipe.indexed else (TYPED_WIRE_VERSION if typed else WIRE_VERSION)
+        wire_version = (WINDOW_WIRE_VERSION if recipe.windowed else
+                        INDEXED_WIRE_VERSION if recipe.indexed else
+                        TYPED_WIRE_VERSION if typed else WIRE_VERSION)
     return ArtifactKey(
         recipe.canonical_identity,
         str(frontend_identity),
@@ -63,7 +66,7 @@ def artifact_key(
         "dense",
         recipe.direction,
         bool(blocking),
-        "indexed" if recipe.indexed else ("typed" if typed else "layout_only"),
+        "window" if recipe.windowed else "indexed" if recipe.indexed else ("typed" if typed else "layout_only"),
         str(runtime_capability),
     )
 
@@ -105,11 +108,11 @@ class ArtifactCache:
             while True:
                 if key in self._entries:
                     self._entries.move_to_end(key)
-                    diagnostics.increment("cache_hits")
+                    diagnostics.record_cache_hit("memory")
                     return self._entries[key]
                 if key in self._rejections:
                     self._rejections.move_to_end(key)
-                    diagnostics.increment("cache_hits")
+                    diagnostics.record_cache_hit("rejection")
                     reason, detail = self._rejections[key]
                     raise UnsupportedRecipe(reason, detail)
                 if key not in self._pending:
@@ -117,16 +120,24 @@ class ArtifactCache:
                     break
                 self._condition.wait()
         try:
-            diagnostics.increment("plan_compiles")
             compiled = compile()
+            if getattr(compiled, "_disk_hit", False):
+                diagnostics.record_cache_hit("disk")
+            else:
+                diagnostics.increment("plan_compiles")
         except UnsupportedRecipe as error:
+            diagnostics.increment("plan_compiles")
             with self._condition:
-                self._rejections[key] = (error.reason, error.detail)
-                self._trim(self._rejections)
+                # Malformed compiler responses are retryable, unlike an
+                # explicit unsupported operation for this capability.
+                if error.reason not in ("missing_artifact", "invalid_artifact"):
+                    self._rejections[key] = (error.reason, error.detail)
+                    self._trim(self._rejections)
                 self._pending.discard(key)
                 self._condition.notify_all()
             raise
         except BaseException:
+            diagnostics.increment("plan_compiles")
             with self._condition:
                 self._pending.discard(key)
                 self._condition.notify_all()

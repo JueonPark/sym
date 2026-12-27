@@ -16,6 +16,7 @@ add_library(reloc_runtime SHARED
   src/Version.cpp
   src/Ablation.cpp
   src/Decode.cpp
+  src/Window.cpp
   src/TypedValue.cpp
   src/TypedExecute.cpp
   src/TypedKernels.cpp

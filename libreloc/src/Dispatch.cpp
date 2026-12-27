@@ -193,10 +193,13 @@ std::optional<TransferError> checkView(const Program &program,
       return fail("plan_mismatch", "pooled producers upload from the host");
     return std::nullopt;
   }
+  if (!program.mask.empty() && (direction != TransferDirection::HostToDevice ||
+                                view.extents != program.plan.resultExtents))
+    return fail("plan_mismatch",
+                "masked fill requires the declared dense H2D shape");
   if (isSource && program.indexedSourceRows) {
-    auto extents = program.plan.sourceExtents;
-    extents.front() = program.indexedSourceRows;
-    if (direction != TransferDirection::HostToDevice || view.extents != extents)
+    if (direction != TransferDirection::HostToDevice ||
+        view.extents != program.indexedSourceExtents)
       return fail("plan_mismatch",
                   "indexed source requires the prepared host row shape");
     return std::nullopt; // viewSpanBytes already proved the full allocation.
@@ -1235,16 +1238,20 @@ DispatchRequest makeRequest(const Program &program, const BufferView &source,
   report.placementReason = choice.reason;
   report.method = choice.row.method;
   report.wireBoundary = choice.row.wireBoundary;
-  report.sourceBytes = program.indexedSourceRows
-                           ? program.indexedSourceRows *
-                                 program.indexedRowElements *
-                                 typed::widthAt(program, 0)
-                           : program.plan.sourceBytes;
+  report.sourceBytes =
+      program.indexedSourceRows
+          ? program.indexedSourceRows *
+                (program.gatherAxis >= 0 ? program.gatherColumns
+                                         : program.indexedRowElements) *
+                typed::widthAt(program, 0)
+          : program.plan.sourceBytes;
   report.wireBytes = choice.row.wireBytes;
   report.destinationBytes = program.plan.destinationBytes;
   report.parameterBytes = program.plan.parameterBytes;
   report.deviceTempBytes = choice.row.deviceTempBytes;
-  report.artifactVersion = program.indexedSourceRows ? 2 : 1;
+  report.artifactVersion = !program.mask.empty()       ? 4
+                           : program.indexedSourceRows ? 2
+                                                       : 1;
   const Implementation &row = choice.row;
   const uint32_t stages = static_cast<uint32_t>(program.stages.size());
   if (row.id == kCpuReference)
@@ -1274,8 +1281,23 @@ prepareIndexSelect(const IndexedBoundPlan &bound, const BufferView &source) {
   if (bound.sourceExtents.empty() || bound.indices.empty())
     return fail("plan_mismatch",
                 "indexed binding requires nonempty source and indices");
+  // An embedding's logical result may have more axes than the table.
+  program.indexedSourceExtents = bound.sourceExtents;
   program.indexedSourceRows = bound.sourceExtents.front();
   program.indexedRowElements = bound.rowElements;
+  if (bound.gatherAxis >= 0) {
+    if (bound.gatherAxis > 1 || bound.sourceExtents.size() != 2 ||
+        bound.selected.resultExtents.size() != 2 || bound.rowElements != 1)
+      return fail("plan_mismatch", "expected a matrix gather binding");
+    program.gatherAxis = bound.gatherAxis;
+    program.gatherColumns = bound.sourceExtents[1];
+    program.broadcastIndices =
+        static_cast<int64_t>(bound.indices.size()) != program.plan.layout.L;
+    if (program.broadcastIndices &&
+        static_cast<int64_t>(bound.indices.size()) !=
+            bound.selected.resultExtents[bound.gatherAxis])
+      return fail("plan_mismatch", "invalid compact matrix index count");
+  }
   program.rowIndices = bound.indices;
   if (auto error =
           checkView(program, source, true, TransferDirection::HostToDevice))
@@ -1396,6 +1418,12 @@ Capability queryCapability(const Program &program, TransferDirection direction,
 
   // Indirection must run on the host before upload. Existing GPU rows assume
   // that the logical source is one dense allocation, so none qualify here.
+  if (!program.mask.empty()) {
+    if (!h2d)
+      out.eligible.clear();
+    out.excluded.push_back({kCudaRelocateF32, "host_masked_fill"});
+    return out;
+  }
   if (program.indexedSourceRows || !program.pooledTables.empty()) {
     if (!h2d)
       out.eligible.clear();

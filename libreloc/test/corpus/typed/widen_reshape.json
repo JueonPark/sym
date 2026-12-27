@@ -114,7 +114,7 @@
       "divisibility": []
     },
     "fills": [],
-    "input_sha256": "1f556aff3e74b14b43e800b079e3ec33540dba356c486922d5ee96380d9b0f92",
+    "input_sha256": "6744cfd1c88f567d2f5dd2ab4978f06bb09886f3b883682c4d71afad8a51181e",
     "logical_destination": {
       "dtype": "float32",
       "offset": [
@@ -199,7 +199,7 @@
     "symbols": [],
     "wire_version": 1
   },
-  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[2, 12], f16>) -> !sym.tensor<[6, 4], f32> {\n  %v0 = reloc.cast %x policy exact : !sym.tensor<[2, 12], f16> -> !sym.tensor<[2, 12], f32>\n  %v1 = reloc.reshape %v0 to [6, 4] : !sym.tensor<[2, 12], f32> -> !sym.tensor<[6, 4], f32>\n  return %v1 : !sym.tensor<[6, 4], f32>\n}\n",
+  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[2, 12], f16>) -> !sym.tensor<[6, 4], f32> attributes {reloc.contract = #reloc.contract<inputs = [#reloc.tensor_desc<[2, 12], f16>], outputs = [#reloc.tensor_desc<[6, 4], f32>], guards = []>} {\n  %v0 = reloc.cast %x policy exact : !sym.tensor<[2, 12], f16> -> !sym.tensor<[2, 12], f32>\n  %v1 = reloc.reshape %v0 to [6, 4] : !sym.tensor<[2, 12], f32> -> !sym.tensor<[6, 4], f32>\n  return %v1 : !sym.tensor<[6, 4], f32>\n}\n",
   "name": "widen_reshape",
   "parameters": {},
   "plan_sha256": "5b26644da341faffffd55f11a1194e438402f668d0f1989ea00a41a44a5bfe18",

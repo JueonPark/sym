@@ -54,6 +54,12 @@ def function(src, dst, body):
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    sizes = Path(sys.argv[2]).with_name("shape_input.mlir").read_text()
+    meta = run(root / "sizes", sizes)[2]
+    assert meta["size_inputs"] == ["target"] and set(meta["symbols"]) == {"h", "w", "target"}
+    run(root / "no-marker", sizes.replace("{reloc.shape_input}", ""), 2, "indexed_unsupported")
+    run(root / "wrong-type", sizes.replace("i64", "f32"), 2, "unsupported_signature")
+    run(root / "repeated", sizes.replace("target", "h"), 2, "unsupported_signature")
     first = run(root / "first", SOURCE)
     assert first[:2] == run(root / "second", SOURCE)[:2]
     meta = first[2]

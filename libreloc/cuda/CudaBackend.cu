@@ -2,10 +2,13 @@
 
 #ifdef RELOC_ENABLE_CUDA
 
+#include "../src/TransferInternal.h"
 #include "reloc/CudaBackend.h"
+#include "reloc/Window.h"
 
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include <stdexcept>
 
 namespace reloc {
 namespace {
@@ -269,6 +272,157 @@ bool cudaPointerDevice(const void *pointer, int &device, std::string &error) {
   }
   device = attributes.device;
   return true;
+}
+
+struct PendingUpload::State : detail::QuarantineNode {
+  cudaEvent_t event = nullptr;
+  std::shared_ptr<void> sourceOwner;
+
+  ~State() override {
+    if (event)
+      (void)cudaEventDestroy(event);
+  }
+};
+
+PendingUpload::PendingUpload(const AsyncH2DPlan &plan, const BufferView &source,
+                             const BufferView &destination, void *stream,
+                             std::shared_ptr<void> sourceOwner) {
+  if (!sourceOwner || source.kind != MemoryKind::Host ||
+      destination.kind != MemoryKind::Cuda ||
+      (plan.type.bitwidth != 8 && plan.type.bitwidth != 16 &&
+       plan.type.bitwidth != 32) ||
+      plan.bytes <= 0)
+    throw std::invalid_argument("invalid async H2D binding");
+  for (const auto *view : {&source, &destination}) {
+    auto span = viewSpanBytes(*view, "async H2D");
+    if (auto *error = std::get_if<TransferError>(&span))
+      throw std::invalid_argument(error->message);
+    if (view->offsetBytes || view->extents != plan.shape ||
+        view->elementSize != plan.type.bitwidth / 8 ||
+        std::get<size_t>(span) != static_cast<size_t>(plan.bytes))
+      throw std::invalid_argument("async H2D plan mismatch");
+    size_t stride = 1;
+    for (size_t i = plan.shape.size(); i-- > 0;) {
+      if (static_cast<size_t>(view->strides[i]) != stride)
+        throw std::invalid_argument("async H2D requires dense storage");
+      stride *= plan.shape[i];
+    }
+  }
+
+  DeviceScope scope(destination.device);
+  if (scope.status != cudaSuccess)
+    throw std::runtime_error(cudaGetErrorString(scope.status));
+  int ordinal = -1;
+  std::string error;
+  auto *src = reinterpret_cast<const void *>(source.base);
+  auto *dst = reinterpret_cast<void *>(destination.base);
+  if (!cudaPointerIsPinnedHost(src) ||
+      !cudaPointerDevice(dst, ordinal, error) || ordinal != destination.device)
+    throw std::invalid_argument(
+        "expected a pinned source and matching CUDA device");
+  cudaStreamCaptureStatus capture;
+  auto status = cudaStreamIsCapturing(asStream(stream), &capture);
+  if (status != cudaSuccess || capture != cudaStreamCaptureStatusNone)
+    throw std::runtime_error("async H2D needs an uncaptured caller stream");
+
+  // No CPU read or auxiliary queue. A preceding producer on this stream
+  // finishes before DMA, and downstream consumers follow it in FIFO order.
+  state_ = std::make_unique<State>();
+  state_->sourceOwner = std::move(sourceOwner);
+  status = cudaEventCreateWithFlags(&state_->event, cudaEventDisableTiming);
+  if (status != cudaSuccess)
+    throw std::runtime_error(cudaGetErrorString(status));
+  status = cudaMemcpyAsync(dst, src, plan.bytes, cudaMemcpyHostToDevice,
+                           asStream(stream));
+  if (status == cudaSuccess)
+    status = cudaEventRecord(state_->event, asStream(stream));
+  if (status != cudaSuccess) {
+    if (cudaStreamSynchronize(asStream(stream)) != cudaSuccess)
+      detail::quarantine(std::move(state_));
+    throw std::runtime_error(cudaGetErrorString(status));
+  }
+}
+
+PendingUpload::~PendingUpload() {
+  if (state_ && cudaEventSynchronize(state_->event) != cudaSuccess)
+    detail::quarantine(std::move(state_));
+}
+
+bool PendingUpload::done() {
+  if (!state_)
+    return true;
+  auto status = cudaEventQuery(state_->event);
+  if (status == cudaErrorNotReady)
+    return false;
+  if (status != cudaSuccess)
+    throw std::runtime_error(cudaGetErrorString(status));
+  state_.reset();
+  return true;
+}
+
+void PendingUpload::wait() {
+  if (state_) {
+    auto status = cudaEventSynchronize(state_->event);
+    if (status != cudaSuccess) {
+      detail::quarantine(std::move(state_));
+      throw std::runtime_error(cudaGetErrorString(status));
+    }
+    state_.reset();
+  }
+}
+
+std::optional<std::string>
+PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
+                             const BufferView &output, void *stream,
+                             std::shared_ptr<void> owners) const {
+  DeviceScope scope(output.device);
+  if (scope.status != cudaSuccess)
+    return cudaGetErrorString(scope.status);
+  int ordinal = -1;
+  std::string error;
+  if (!cudaPointerDevice(reinterpret_cast<void *>(output.base), ordinal, error))
+    return error;
+  if (ordinal != output.device || !owners)
+    return "placement requires the destination device and strong owners";
+
+  // Allocate retirement state before the first submission. Never release
+  // host storage when the runtime cannot establish stream completion.
+  struct Retained : detail::QuarantineNode {
+    std::shared_ptr<void> token;
+  };
+  auto retained = std::make_unique<Retained>();
+  retained->token = std::move(owners);
+  cudaError_t status = cudaSuccess;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    auto [planes, rows, width] = regions[i];
+    for (int64_t plane = 0; plane < planes; ++plane) {
+      auto *dst = reinterpret_cast<void *>(output.base + prefixes[i] +
+                                           plane * rowCount * rowPitch);
+      auto *src =
+          reinterpret_cast<const void *>(inputs[i].base + plane * rows * width);
+      // One dense backing needs no pitch and can exceed the device's pitch
+      // limit.
+      if (rows == 1 && width == rowPitch)
+        status = cudaMemcpyAsync(dst, src, width, cudaMemcpyHostToDevice,
+                                 asStream(stream));
+      else
+        status = cudaMemcpy2DAsync(dst, rowPitch, src, width, width, rows,
+                                   cudaMemcpyHostToDevice, asStream(stream));
+      if (status != cudaSuccess)
+        break;
+    }
+    if (status != cudaSuccess)
+      break;
+  }
+  auto completion = cudaStreamSynchronize(asStream(stream));
+  if (completion != cudaSuccess) {
+    detail::quarantine(std::move(retained));
+    return std::string("placement completion unknown: ") +
+           cudaGetErrorString(completion);
+  }
+  if (status != cudaSuccess)
+    return std::string("placement copy failed: ") + cudaGetErrorString(status);
+  return std::nullopt;
 }
 
 bool cudaPointerIsPinnedHost(const void *pointer) {

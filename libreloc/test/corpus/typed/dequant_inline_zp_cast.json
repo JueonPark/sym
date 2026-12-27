@@ -79,7 +79,7 @@
       "divisibility": []
     },
     "fills": [],
-    "input_sha256": "75447de271d8e4e3dd88f185eece5a08284102df350744a6f50abdd88892c7ef",
+    "input_sha256": "ab2d39d600a31d3e129893c292c289885be9271cf26db5e83b3e0c30c622dd78",
     "logical_destination": {
       "dtype": "float16",
       "offset": [
@@ -174,7 +174,7 @@
     "symbols": [],
     "wire_version": 1
   },
-  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[8], i8>) -> !sym.tensor<[8], f16> {\n  %v0 = reloc.dequantize %x scale(dense<0x3E800000> : tensor<f32>) zero_point(dense<-3> : tensor<i32>) policy affine : !sym.tensor<[8], i8> -> !sym.tensor<[8], f32>\n  %v1 = reloc.cast %v0 policy ieee_rne : !sym.tensor<[8], f32> -> !sym.tensor<[8], f16>\n  return %v1 : !sym.tensor<[8], f16>\n}\n",
+  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[8], i8>) -> !sym.tensor<[8], f16> attributes {reloc.contract = #reloc.contract<inputs = [#reloc.tensor_desc<[8], i8>], outputs = [#reloc.tensor_desc<[8], f16>], guards = []>} {\n  %v0 = reloc.dequantize %x scale(dense<0x3E800000> : tensor<f32>) zero_point(dense<-3> : tensor<i32>) policy affine : !sym.tensor<[8], i8> -> !sym.tensor<[8], f32>\n  %v1 = reloc.cast %v0 policy ieee_rne : !sym.tensor<[8], f32> -> !sym.tensor<[8], f16>\n  return %v1 : !sym.tensor<[8], f16>\n}\n",
   "name": "dequant_inline_zp_cast",
   "parameters": {},
   "plan_sha256": "0098f1d2b7dc2e4046c3360fab17cb40aba2e44113afd9d4c873b51a8fe26726",
