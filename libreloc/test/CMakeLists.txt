@@ -30,6 +30,7 @@ add_executable(libreloc-test
   QuantTest.cpp
   PrefoldTest.cpp
   CostModelTest.cpp
+  D2HCandidatesTest.cpp
 )
 
 target_link_libraries(libreloc-test PRIVATE

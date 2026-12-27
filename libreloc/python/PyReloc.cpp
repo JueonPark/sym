@@ -12,6 +12,7 @@
 #include "reloc/Ablation.h"
 #include "reloc/Bind.h"
 #include "reloc/CostModel.h"
+#include "reloc/D2HCandidates.h"
 #include "reloc/Decode.h"
 #include "reloc/Execute.h"
 #include "reloc/GatherPool.h"
@@ -24,6 +25,7 @@
 #endif
 
 #include "PyDispatch.h"
+#include "PyPinning.h"
 #include "PyPrefold.h"
 #include "PyTransfer.h"
 
@@ -38,6 +40,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -49,6 +52,51 @@ namespace {
 struct DecodeException : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+
+py::list describeD2H(const reloc::D2HPlan &plan, bool triton, bool pinned,
+                     uint64_t maxDeviceBytes, uint64_t maxPinnedBytes,
+                     const std::string &pinning, uint64_t minPinnedBytes,
+                     std::optional<uint32_t> forceCut, bool allowTriton) {
+  using namespace reloc::costmodel;
+  if (forceCut && *forceCut >= plan.cuts.size())
+    throw py::value_error("force_cut must be a boundary from 0 to 5");
+  D2HPolicy policy{maxDeviceBytes, maxPinnedBytes, parsePinning(pinning),
+                   minPinnedBytes, forceCut,       allowTriton};
+  py::list rows;
+  for (const auto &row :
+       reloc::costmodel::describeD2H(plan, {triton, pinned}, policy)) {
+    py::dict out;
+    if (auto *error =
+            std::get_if<reloc::dispatch::Exclusion>(&row.availability)) {
+      out["id"] = error->id;
+      out["reason"] = error->reason;
+    } else {
+      out["id"] =
+          std::get<reloc::dispatch::Implementation>(row.availability).id;
+      out["reason"] = py::none();
+    }
+    out["provider"] = row.provider();
+    out["revision"] = row.revision;
+    out["implementation"] = D2HCandidate::implementation(row.fused);
+    out["fused"] = row.fused;
+    out["pinned"] = row.pinned;
+    out["cut"] = row.cut;
+    out["wire_dtype"] = row.wireType == reloc::D2HType::FP16   ? "float16"
+                        : row.wireType == reloc::D2HType::FP32 ? "float32"
+                                                               : "uint8";
+    out["expected_bytes"] = row.wireBytes;
+    out["device_bytes"] = row.deviceBytes;
+    out["pinned_bytes"] = row.pinnedBytes;
+    out["allocations"] = row.buffers.size() - 1;
+    auto work = row.work();
+    out["gpu_launches"] = work.gpuLaunches;
+    out["cpu_passes"] = work.cpuPasses;
+    out["gpu_bytes_per_element"] = work.gpuBytesPerElement;
+    out["cpu_bytes_per_element"] = work.cpuBytesPerElement;
+    rows.append(out);
+  }
+  return rows;
+}
 
 reloc::RelocationPlan loadPlan(const py::bytes &data) {
   std::string buf = data;
@@ -1049,6 +1097,39 @@ PYBIND11_MODULE(_pyreloc, m) {
         return os.str();
       });
 
+  py::class_<reloc::D2HPlan>(m, "D2HPlan")
+      .def_readonly("shape", &reloc::D2HPlan::shape)
+      .def_readonly("elements", &reloc::D2HPlan::elements)
+      .def_readonly("scale", &reloc::D2HPlan::scale)
+      .def_readonly("original_cut", &reloc::D2HPlan::originalCut)
+      .def_property_readonly("cuts",
+                             [](const reloc::D2HPlan &p) { return p.cuts; })
+      .def_property_readonly("stages",
+                             [](const reloc::D2HPlan &p) {
+                               py::list names;
+                               for (const auto &stage : p.stages)
+                                 names.append(stage.name);
+                               return names;
+                             })
+      .def("describe", &describeD2H, py::kw_only(), py::arg("triton"),
+           py::arg("pinned_available") = true,
+           py::arg("max_device_bytes") =
+               reloc::costmodel::D2HPolicy{}.maxDeviceBytes,
+           py::arg("max_pinned_bytes") = 0, py::arg("pinning") = "auto",
+           py::arg("min_pinned_bytes") = 0, py::arg("force_cut") = py::none(),
+           py::arg("allow_triton") = true,
+           "Unpriced snapshots of every blocking D2H path and its first "
+           "exclusion.");
+  m.def("load_d2h_plan", [](const py::bytes &blob) {
+    auto data = static_cast<std::string_view>(blob);
+    auto result = reloc::decodeD2HPlan(
+        reinterpret_cast<const uint8_t *>(data.data()), data.size());
+    if (auto *error = std::get_if<reloc::DecodeError>(&result))
+      throw DecodeException("decode error at byte offset " +
+                            std::to_string(error->offset) + ": " +
+                            error->message);
+    return std::get<reloc::D2HPlan>(std::move(result));
+  });
   py::class_<reloc::AsyncH2DPlan> upload(m, "AsyncH2DPlan");
   upload.def_readonly("shape", &reloc::AsyncH2DPlan::shape)
       .def_property_readonly(

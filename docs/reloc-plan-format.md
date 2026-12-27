@@ -442,8 +442,12 @@ A static blocking D2H byte conversion has the following little-endian fields.
 The version fixes the order to exact FP16 widening to FP32, clamp to
 [0, 1], FP32 scaling, round to nearest even and UINT8 conversion. NaN
 produces zero. The FP32 footprint must fit a signed 64-bit byte count.
-The Torch decoder in `reloc_torch/d2h.py` requires exactly 48 + 8R bytes.
-The selected implementation and scratch budgets are local to the backend.
+`reloc::decodeD2HPlan` requires exactly 48 + 8R bytes and exposes the fixed
+stage sequence through `pyreloc.load_d2h_plan`. The Torch frontend checks
+the decoded plan against the submitted recipe, the schema 12 manifest and
+the SHA-256 digests of both the MLIR input and the plan. Target capabilities,
+budgets, [implementation descriptions](d2h-bytes.md#inspecting-the-alternatives)
+and estimates stay outside the wire format.
 
 ## Wire Format v6
 

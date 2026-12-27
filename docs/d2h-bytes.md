@@ -32,10 +32,11 @@ ties-to-even rounding and conversion to unsigned bytes in that order.
 It rejects escaping intermediates, mutation, a floating result, unsupported
 layouts, nonblocking calls and gradient-requiring execution.
 
-The compiler folds one verified chain into `reloc.d2h_plan`. The
-[wire v5](reloc-plan-format.md#wire-format-v5) decoder checks the recipe,
-shape, scale, original cut, legal cuts, stage order and hashes before
-replacement. A rejected artifact or empty choice set preserves the FX region.
+The compiler folds one verified chain into `reloc.d2h_plan`. The native
+[wire v5](reloc-plan-format.md#wire-format-v5) decoder checks the shape,
+scale, original cut and legal cuts. The frontend checks the recipe, stage
+order and hashes against the manifest before replacement. A rejected
+artifact or empty choice set preserves the FX region.
 Live guard failure runs the saved region. Transfers complete on the caller's
 current CUDA stream. Each result owns fresh pageable CPU storage, including
 when pinned staging is enabled.
@@ -92,6 +93,42 @@ and `torch_executions` identify the selected implementation. The compiler
 generates the plan and selects from existing implementations, including
 the handwritten packer shared with #306. This path has zero native
 libreloc executions and uses no prepared H2D resources.
+
+### Inspecting the alternatives
+
+Given a v5 plan from the exporter, a CPU-only build can describe a CUDA
+target without importing Torch or running a kernel.
+
+```python
+import pyreloc
+
+plan = pyreloc.load_d2h_plan(plan_bytes)
+rows = plan.describe(triton=False, max_device_bytes=4 * plan.elements)
+assert len(rows) == 14
+assert [row["cut"] for row in rows if row["reason"] is None] == list(range(5))
+```
+
+`reloc::costmodel::describeD2H` enumerates the table above in order,
+pageable then pinned for each entry. Each native candidate shares an
+immutable snapshot of the plan. Its ID identifies the implementation
+revision, cut and staging mode, for example `triton_pack.v1@5/pinned`.
+The revision tracks the implementation contract. The installed Torch and
+Triton versions belong to the target.
+
+Each physical pass depends on the preceding pass. Compute passes name a
+half-open range of stages, so the fused pack covers [0, 5) in one launch.
+Buffers record their first and last use. An in-place pass reuses its input
+buffer. The final buffer is always fresh pageable storage. The Python
+snapshots summarize launches, traffic and allocations for the existing
+heuristic. They include the first exclusion for each rejected row, even
+when several rows transfer the same number of bytes.
+
+The caller supplies Triton availability and can disable pinned staging
+with `pinned_available=False`. Triton requires fewer than 2³¹ elements.
+The Torch cut 5 scratch footprint must fit a signed 64-bit byte count.
+`force_cut` can only narrow the eligible set. The frontend still reports
+the heuristic estimates for excluded rows for compatibility and ranks
+only eligible rows.
 
 ## Real-ESRGAN x4plus
 
