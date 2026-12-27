@@ -74,7 +74,7 @@ def wire_bytes(recipe, shape, path):
 
 
 @lru_cache(maxsize=8)
-def _hardware(device):
+def _hardware(device, require_locality=True):
     """Cold-only discovery. Affinity and Torch thread settings are checked live."""
     import torch
     import pyreloc
@@ -90,7 +90,17 @@ def _hardware(device):
     pci = topology[2].lower()
     pci = pci[-12:]
     sysfs = Path('/sys/bus/pci/devices') / pci
-    extension, = Path(pyreloc.__file__).parent.glob('_pyreloc*.so')
+    extension = Path(pyreloc._pyreloc.__file__)
+
+    def locality(name):
+        # WSL can expose a physical GPU bus ID without its host sysfs tree.
+        try:
+            return (sysfs / name).read_text().strip()
+        except FileNotFoundError:
+            if require_locality:
+                raise
+            return None
+
     library = Path(pyreloc.__file__).parents[2] / 'libreloc/libreloc_runtime.so'
     # Installed wheels may carry the shared library beside the extension.
     if not library.exists():
@@ -99,20 +109,20 @@ def _hardware(device):
     return dict(cpu=cpu, cpu_flags=flags, torch=str(torch.__version__), cuda=torch.version.cuda,
         gpu=props.name, gpu_uuid=str(props.uuid), capability=[props.major, props.minor],
         driver=topology[1], pci_bus=pci, pcie_max=topology[3:],
-        gpu_numa=(sysfs/'numa_node').read_text().strip(),
-        gpu_local_cpus=(sysfs/'local_cpulist').read_text().strip(),
+        gpu_numa=locality('numa_node'),
+        gpu_local_cpus=locality('local_cpulist'),
         native_sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
         extension_sha256=hashlib.sha256(extension.read_bytes()).hexdigest(),
         frontend_sha256=hashlib.sha256(b''.join(p.read_bytes() for p in
             sorted(Path(__file__).parent.glob('*.py')))).hexdigest())
 
 
-def hardware(device):
+def hardware(device, *, require_locality=True):
     import torch
     device = torch.device(device)
     if device.type == 'cuda' and device.index is None:
         device = torch.device('cuda', torch.cuda.current_device())
-    return dict(_hardware(str(device)), affinity=sorted(os.sched_getaffinity(0)),
+    return dict(_hardware(str(device), require_locality), affinity=sorted(os.sched_getaffinity(0)),
                 torch_threads=torch.get_num_threads(), interop_threads=torch.get_num_interop_threads(),
                 thread_environment={k:os.environ.get(k) for k in
                     ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OMP_WAIT_POLICY', 'GOMP_SPINCOUNT')})
