@@ -97,7 +97,7 @@
       "divisibility": []
     },
     "fills": [],
-    "input_sha256": "4d9e3ff5ade31386e05a7193293546d45ab21760301fa10b42232615ed394b87",
+    "input_sha256": "60636cdb3b8c32df500ec0f26fba9156df67b7f57e6d985125b66cc500510958",
     "logical_destination": {
       "dtype": "int8",
       "offset": [
@@ -169,7 +169,7 @@
     "symbols": [],
     "wire_version": 1
   },
-  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[16], f32>) -> !sym.tensor<[16], i8> {\n  %v0 = reloc.quantize %x scale(dense<0x3F000000> : tensor<f32>) policy symmetric_rne : !sym.tensor<[16], f32> -> !sym.tensor<[16], i8>\n  return %v0 : !sym.tensor<[16], i8>\n}\n",
+  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[16], f32>) -> !sym.tensor<[16], i8> attributes {reloc.contract = #reloc.contract<inputs = [#reloc.tensor_desc<[16], f32>], outputs = [#reloc.tensor_desc<[16], i8>], guards = []>} {\n  %v0 = reloc.quantize %x scale(dense<0x3F000000> : tensor<f32>) policy symmetric_rne : !sym.tensor<[16], f32> -> !sym.tensor<[16], i8>\n  return %v0 : !sym.tensor<[16], i8>\n}\n",
   "name": "quantize_edges",
   "parameters": {},
   "plan_sha256": "be8341eb57710c737b0683a071a3e56fa19317018b33c26ec94914296ab8e36a",

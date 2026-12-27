@@ -77,6 +77,7 @@ class CountingRuntime:
     """
 
     capability_identity = "cpu-test-adapter/1"
+    execution_kind = "native"  # calls pyreloc.relocate
 
     def __init__(self, *, fail_execution=None):
         self.executions = 0

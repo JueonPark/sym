@@ -114,7 +114,7 @@
       "divisibility": []
     },
     "fills": [],
-    "input_sha256": "add5f4bede985d1fc1225f011f5fbd3c8d81af4d6a54267720c6c415d8ed1b0e",
+    "input_sha256": "7f65dc2dba60b22b1f3f3cc8f3e97755cbc94fa11b93ecc85b44989b24ea7a11",
     "logical_destination": {
       "dtype": "float32",
       "offset": [
@@ -280,7 +280,7 @@
     "symbols": [],
     "wire_version": 1
   },
-  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[2, 3, 4], i8>) -> !sym.tensor<[3, 2, 4], f32> {\n  %v0 = reloc.dequantize %x axis 1 scale(#reloc.binding<\"scales\" : [3], f32>) zero_point(#reloc.binding<\"zero_points\" : [3], i32>) policy affine : !sym.tensor<[2, 3, 4], i8> -> !sym.tensor<[2, 3, 4], f32>\n  %v1 = reloc.transpose %v0 perm [1, 0, 2] : !sym.tensor<[2, 3, 4], f32> -> !sym.tensor<[3, 2, 4], f32>\n  return %v1 : !sym.tensor<[3, 2, 4], f32>\n}\n",
+  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[2, 3, 4], i8>) -> !sym.tensor<[3, 2, 4], f32> attributes {reloc.contract = #reloc.contract<inputs = [#reloc.tensor_desc<[2, 3, 4], i8>], outputs = [#reloc.tensor_desc<[3, 2, 4], f32>], guards = []>} {\n  %v0 = reloc.dequantize %x axis 1 scale(#reloc.binding<\"scales\" : [3], f32>) zero_point(#reloc.binding<\"zero_points\" : [3], i32>) policy affine : !sym.tensor<[2, 3, 4], i8> -> !sym.tensor<[2, 3, 4], f32>\n  %v1 = reloc.transpose %v0 perm [1, 0, 2] : !sym.tensor<[2, 3, 4], f32> -> !sym.tensor<[3, 2, 4], f32>\n  return %v1 : !sym.tensor<[3, 2, 4], f32>\n}\n",
   "name": "dequant_channel_runtime_transpose",
   "parameters": {
     "scales": {

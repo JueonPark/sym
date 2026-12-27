@@ -256,6 +256,13 @@ class LayoutProgram(_Program):
             raise UnsupportedRecipe("no_copy_layout", "a no-copy layout has nothing to transfer")
 
     def group_entry(self, source, out):
+        # Match the optional ATen bridge on builds using Python buffer views.
+        import torch
+        for tensor in (source, out):
+            if tensor.is_neg() or tensor.is_conj():
+                raise ValueError("layout requires physical values")
+            if tensor.dtype in (torch.int32, torch.int64) and tensor.data_ptr() % tensor.element_size():
+                raise ValueError("unaligned storage")
         return (self.bound, self.source_view(source), self.output_view(out), self.direction)
 
     def tensor_entry(self, source, out):
@@ -1014,6 +1021,8 @@ class FastTransfers:
                 outputs = self._allocate_outputs([p for p, _ in items], pin_outputs=pin_outputs)
             for position, (program, source) in enumerate(items):
                 out = outputs[position]
+                if isinstance(program, LayoutProgram) and out.dtype != program._out_dtype:
+                    raise ValueError("output dtype differs from prepared layout")
                 host |= program.direction == "d2h"
                 sources.append(source)
                 outs.append(out)

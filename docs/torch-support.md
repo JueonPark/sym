@@ -4,6 +4,10 @@ The combined entry point, examples and CPU/CUDA integration evidence are
 [runtime-integration.md](runtime-integration.md) (R4, issue [#148](https://github.com/JueonPark/sym/issues/148)); typed rows
 are [typed-relocation-support.md](typed-relocation-support.md).
 
+[Blocking FP16 downloads to bytes](d2h-bytes.md) support CPU-first and
+GPU-first conversion in static inference graphs. A verified plan lists
+six legal transfer positions for the ordered FP32 conversion.
+
 Layout transfers through `RelocBackend()` now retain staging, streams and
 workers by default; explicit `transfer_resources=None` disables reuse. Direct
 calls remain ephemeral unless configured. The [resource enablement record](transfer-resource-enablement.md)
@@ -105,8 +109,68 @@ rounding, dynamic CUDA capture and stale index snapshots. The runnable
 fused feature transfers with the GNN example's 128-column shape. Any measured
 gain applies to that region; it is not an end-to-end GNN speedup.
 
-The indexed executor uses the retained typed transform/H2D ring: chunks contain
-whole selected rows and write directly to local wire-format staging. Configure
+`torch.gather`, `Tensor.gather` and `aten.gather.default` support blocking
+H2D from a CPU FP32 or FP16 matrix with an optional FP32↔FP16 cast. Both
+the source and the CPU int32/int64 index matrix must be nonempty, dense
+row-major and zero-offset. Either axis works, including negative spellings.
+
+```python
+def load_samples(features, columns):
+    return torch.gather(features, -1, columns).half().cuda()
+```
+
+The result has exactly the index shape. On the other axis the index extent
+may be smaller than the source extent. No broadcasting occurs. The compiler
+folds `reloc.gather` and the optional cast into one indexed plan. Each call
+snapshots the current indices and checks bounds before dispatch. Invalid
+indices return to PyTorch for its bounds error. Empty inputs, `sparse_grad=True`,
+`out=`, mutation inside the region and unsupported layouts stay in PyTorch.
+Run `python -m bench.issue333.gather_rows --profile` for transfer and request
+timings, including a separate native index preparation measurement.
+
+Explicit-axis `torch.take_along_dim`, `Tensor.take_along_dim` and
+`aten.take_along_dim.default` use the same source, layout and cast rules
+with an **int64** CPU index matrix. For example, a `[1, 64]` index matrix
+can select 64 columns from each row of a `[128, 256]` source.
+
+```python
+def load_shared_columns(features, columns):
+    return torch.take_along_dim(features, columns, dim=-1).half().cuda()
+```
+
+On the non-selected axis, the extents must agree or one operand must have
+extent 1. The compiler verifies the broadcast shape. The execution plan
+keeps the indices compact even when many results share the same ID.
+With an explicit axis PyTorch 2.14 wraps signed IDs modulo the selected
+source extent. Omitting the dimension or passing `dim=None` stays in PyTorch
+to preserve flattening and its distinct bounds errors. Empty tensors,
+unproven broadcasts and `out=` also retain the original graph. Run
+`python -m bench.issue333.take_along --profile` to compare allocation
+events, index payloads and completed transfers.
+
+Read-only `torch.nn.functional.embedding`, `torch.embedding` and
+`aten.embedding.default` can start an indexed region. Use a dense CPU FP32
+or FP16 table and a positive-rank CPU int32 or int64 ID tensor. Both operands
+must be nonempty, row-major and zero-offset. A blocking H2D copy can include
+one FP32↔FP16 cast.
+
+```python
+def load_tokens(weight, tokens):
+    return torch.nn.functional.embedding(tokens, weight, padding_idx=0).half().cuda()
+```
+
+For `[16,128]` IDs and a `[4096,128]` table, the verified result is
+`[16,128,128]`. Each call reads the current rows, including the stored value
+of a valid padding row. Repeated IDs preserve their order. An invalid ID
+returns to the original lookup before transfer. Scalar or empty IDs, unproven
+padding bounds, gradient-requiring calls, `max_norm`, `scale_grad_by_freq`,
+sparse gradients and pooling stay in PyTorch. Use
+`python -m bench.issue333.embedding_rows --profile` for the CPU-table
+comparison and a separate GPU-resident control.
+
+The indexed executor uses the retained typed transform/H2D ring. Chunks
+contain whole rows for `index_select` and `embedding` or individual elements
+for `gather` and `take_along_dim`. All write directly to staging. Configure
 `pinning="pinned"` in `RelocBackend(transfer_options=...)` to permit asynchronous
 DMA; unconfigured automatic pinning remains pageable. Source descriptors and
 symbolic metadata proofs are reused. Each call snapshots and validates current
@@ -143,6 +207,59 @@ bound = pyreloc.bind(plan, compiled.bind_values(source_tensor))
 
 This surface prepares and binds a host relocation plan only; the sections
 below describe execution.
+
+## Integer and boolean layout transfers
+
+```python
+def upload(ids):
+    return ids.t().contiguous().cuda()
+
+
+def download(mask):
+    return mask.t().contiguous().cpu()
+```
+
+For blocking H2D and D2H, `RelocBackend` can fold a materialized permutation
+with supported reshapes on dense, zero-offset, positive-rank `int32`, `int64`,
+`uint8` and `bool` tensors. Inputs and results keep their logical dtype.
+Each boolean occupies one byte. A GPU embedding table can consume the
+uploaded IDs in Inductor. This support does not extend the element types
+accepted for indexed reads, padding, casts or quantization.
+
+Unaligned integer storage returns to PyTorch with `unaligned_storage`.
+Noncontiguous roots, unmaterialized noncanonical results and nonblocking
+copies retain the existing layout and transfer exclusions. Direct copies
+and reshape-only transfers stay with PyTorch (`native_dense_copy`). Explicit
+identity plans remain available through `reloc_torch.backend.identity_recipe`
+and `CompilerClient.compile`. The distinction avoids paying staging overhead
+when there is no layout work to combine with the transfer.
+
+Run `python -m bench.issue333.storage_payloads --profile` for direct copy
+controls, isolated reorders in both directions and token lookup requests
+with the embedding table resident on CUDA.
+
+## Host scalar masked fill
+
+```python
+def scores(x, mask):
+    return x.masked_fill(mask, -float("inf")).cuda()
+```
+
+Capture with `dynamic=False`. The source and mask must be dense, zero-offset
+CPU inputs of positive static shape. Use FP16 or FP32 for the source and
+`torch.bool` for the mask. A mask of shape `[3, 1]` on `[2, 3, 5]` reads with
+strides `[0, 1, 0]`. Each invocation snapshots three predicate bytes and fills
+the selected rows directly in host staging. Only the result crosses to CUDA.
+The mask can change between calls. The fill scalar is constant and converted
+to the source type during import. Signed zero, infinities and NaNs are supported.
+
+This fold covers the out-of-place scalar form followed by a blocking H2D
+without conversion. Source expansion, tensor values, escaping intermediates,
+mutation, in-place fills and CUDA predicates stay with PyTorch. CUDA-only
+consumers can still fuse in Inductor. Backend statistics report physical
+predicate bytes in `masked_fill_mask_bytes` separately from `typed_payload_bytes`.
+The default uses one worker for row broadcasts up to 1 MiB to avoid multiple
+small uploads. Explicit thread and pool settings take precedence.
 
 ## R2: tensor, stream and lifetime adapter ([#146](https://github.com/JueonPark/sym/issues/146))
 

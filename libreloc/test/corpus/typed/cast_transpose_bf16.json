@@ -115,7 +115,7 @@
       "divisibility": []
     },
     "fills": [],
-    "input_sha256": "10c4371993ba1ce7eaf74459121faf8be8df24fa8c32d839e92459d848b6f4d7",
+    "input_sha256": "23c1fb85659af22cba84ed40df7f2fe848695bedfe8a73c305818045faeac131",
     "logical_destination": {
       "dtype": "bfloat16",
       "offset": [
@@ -200,7 +200,7 @@
     "symbols": [],
     "wire_version": 1
   },
-  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[4, 6], f32>) -> !sym.tensor<[6, 4], bf16> {\n  %v0 = reloc.transpose %x perm [1, 0] : !sym.tensor<[4, 6], f32> -> !sym.tensor<[6, 4], f32>\n  %v1 = reloc.cast %v0 policy ieee_rne : !sym.tensor<[6, 4], f32> -> !sym.tensor<[6, 4], bf16>\n  return %v1 : !sym.tensor<[6, 4], bf16>\n}\n",
+  "mlir": "func.func @torch_relocation(%x: !sym.tensor<[4, 6], f32>) -> !sym.tensor<[6, 4], bf16> attributes {reloc.contract = #reloc.contract<inputs = [#reloc.tensor_desc<[4, 6], f32>], outputs = [#reloc.tensor_desc<[6, 4], bf16>], guards = []>} {\n  %v0 = reloc.transpose %x perm [1, 0] : !sym.tensor<[4, 6], f32> -> !sym.tensor<[6, 4], f32>\n  %v1 = reloc.cast %v0 policy ieee_rne : !sym.tensor<[6, 4], f32> -> !sym.tensor<[6, 4], bf16>\n  return %v1 : !sym.tensor<[6, 4], bf16>\n}\n",
   "name": "cast_transpose_bf16",
   "parameters": {},
   "plan_sha256": "6ded7045bf1657cf18d50cbed6de6b4f705a62ebd1c29b3da142e4e16e572760",

@@ -129,9 +129,13 @@ def test_native_source_shape_and_capacity_rechecked(compiler):
 
 
 def test_native_output_size_overflow_is_checked_without_reading_source(compiler):
-    artifact = indexed_artifact(compiler, (1, 2**60), 3)
+    # A known count must fail during contract verification. Keep the native
+    # overflow witness by binding the same count through a symbolic axis.
+    with pytest.raises(RuntimeError, match='binding byte count overflows i64'):
+        indexed_artifact(compiler, (1, 2**60), 3)
+    artifact = indexed_artifact(compiler, (1, 2**60), None)
     with pytest.raises(pyreloc.BindError, match='overflow'):
-        pyreloc.bind_indexed(artifact.decoded_plan, {}, ('int64', [3], bytes(24)))
+        pyreloc.bind_indexed(artifact.decoded_plan, {'M': 3}, ('int64', [3], bytes(24)))
 
 
 def test_empty_indices_and_standalone_selection_keep_torch():

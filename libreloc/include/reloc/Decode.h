@@ -51,6 +51,12 @@ using TypedDecodeResult = std::variant<TypedRelocationPlan, DecodeError>;
 /// capability.
 TypedDecodeResult decodeTypedPlan(const uint8_t *data, size_t size);
 
+std::variant<MaskedFillPlan, DecodeError>
+decodeMaskedFillPlan(const uint8_t *data, size_t size);
+
+/// Validate broadcast reads and byte footprints before using a plan.
+std::optional<std::string> validateMaskedFillPlan(const MaskedFillPlan &plan);
+
 using IndexedDecodeResult = std::variant<IndexedRelocationPlan, DecodeError>;
 IndexedDecodeResult decodeIndexedPlan(const uint8_t *data, size_t size);
 

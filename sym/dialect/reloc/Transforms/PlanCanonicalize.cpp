@@ -54,7 +54,8 @@ static bool contiguousOn(const CanonAxis &outer, const CanonAxis &inner,
                                 info(inner.extent, innerStride));
 }
 
-PlanAttr mlir::reloc::canonicalizePlan(PlanAttr plan, Location loc) {
+PlanAttr mlir::reloc::canonicalizePlan(PlanAttr plan, Location loc,
+                                       bool allowNoCopy) {
   MLIRContext *ctx = plan.getContext();
   auto simp = [&](Attribute expr) { return resimplify(expr, ctx); };
   auto mul = [&](Attribute lhs, Attribute rhs) {
@@ -258,7 +259,9 @@ PlanAttr mlir::reloc::canonicalizePlan(PlanAttr plan, Location loc) {
       ArrayRef<AlignmentAttr>(alignments),
       DenseBoolArrayAttr::get(ctx, contiguous), /*noCopy=*/false,
       runtimePadCheck, inverse);
-  bool noCopy = isPureView(candidate);
+  // A contiguous subrange is not proof that the entire source may alias
+  // the result. A window has an additional displacement outside the layout.
+  bool noCopy = allowNoCopy && isPureView(candidate);
 
   return PlanAttr::getChecked(
       [&]() { return emitError(loc); }, ctx, src, dst,
