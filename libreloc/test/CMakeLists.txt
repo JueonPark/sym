@@ -30,6 +30,7 @@ add_executable(libreloc-test
   QuantTest.cpp
   PrefoldTest.cpp
   CostModelTest.cpp
+  CostEvaluatorTest.cpp
   D2HCandidatesTest.cpp
 )
 

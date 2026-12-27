@@ -1,0 +1,18 @@
+# Synthetic v5 plan [34], scale 127, CPU first. Evidence is for target A.
+# Completed times in us. Zero latency denotes absent evidence. A dash denotes no pair or no selection.
+# case           target known triton cap floor fraction baselineL cut0U cut1U cut2U fusedU pair0L expected_id                reason
+conservative     A 1 1 170 10 0.05 200 170 180   0   0   -  torch_stages.v1@0/pageable profitable
+absolute_equal   A 1 1 170 10 0.05 100  90   0   0   0   -  -                          insufficient_gain
+relative_equal   A 1 1 170 10 0.05 400 380   0   0   0   -  -                          insufficient_gain
+lower_floor      A 1 1 170  5 0.05 100  90   0   0   0   -  torch_stages.v1@0/pageable profitable
+overlap          A 1 1 170 10 0.05 200 205   0   0   0   -  -                          insufficient_gain
+paired_win       A 1 1 170 10 0.05 200 205   0   0   0  15  torch_stages.v1@0/pageable profitable
+paired_loss      A 1 1 170 10 0.05 200 170   0   0   0  -3  -                          insufficient_gain
+no_baseline      A 1 1 170 10 0.05   0 100   0   0   0   -  -                          baseline_cost_unknown
+unknown_fusion   A 0 1 170 10 0.05 200 100   0   0   0   -  -                          unknown_fusion_context
+other_machine    B 1 1 170 10 0.05 200 100   0   0   0   -  -                          baseline_cost_unknown
+no_costs         A 1 1 170 10 0.05 200   0   0   0   0   -  -                          no_priced_candidate
+device_tie       A 1 1 170 10 0.05 200   0 100   0 100   -  triton_pack.v1@5/pageable  profitable
+id_tie           A 1 1 170 10 0.05 200   0 100 100   0   -  torch_stages.v1@1/pageable profitable
+budget           A 1 1  33 10 0.05 200 170 100   0  80   -  torch_stages.v1@0/pageable profitable
+capability       A 1 0 170 10 0.05 200 170 100   0  80   -  torch_stages.v1@1/pageable profitable
