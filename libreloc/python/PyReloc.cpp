@@ -1049,6 +1049,37 @@ PYBIND11_MODULE(_pyreloc, m) {
         return os.str();
       });
 
+  py::class_<reloc::AsyncH2DPlan> upload(m, "AsyncH2DPlan");
+  upload.def_readonly("shape", &reloc::AsyncH2DPlan::shape)
+      .def_property_readonly(
+          "dtype",
+          [](const reloc::AsyncH2DPlan &p) { return dtypeName(p.type); })
+      .def_readonly("bytes", &reloc::AsyncH2DPlan::bytes);
+#ifdef RELOC_ENABLE_CUDA
+  py::class_<reloc::PendingUpload>(m, "PendingUpload")
+      .def("done", &reloc::PendingUpload::done)
+      .def("wait", &reloc::PendingUpload::wait);
+  upload.def("submit", [](const reloc::AsyncH2DPlan &plan,
+                          const reloc::BufferView &source,
+                          const reloc::BufferView &destination,
+                          uintptr_t stream, const py::object &sourceOwner) {
+    if (sourceOwner.is_none())
+      throw py::value_error("expected source storage owner");
+    return std::make_unique<reloc::PendingUpload>(
+        plan, source, destination, reinterpret_cast<void *>(stream),
+        std::make_shared<py::object>(sourceOwner));
+  });
+#endif
+  m.def("load_async_h2d_plan", [](const py::bytes &blob) {
+    auto data = static_cast<std::string_view>(blob);
+    auto result = reloc::decodeAsyncH2DPlan(
+        reinterpret_cast<const uint8_t *>(data.data()), data.size());
+    if (auto *error = std::get_if<reloc::DecodeError>(&result))
+      throw DecodeException("decode error at byte offset " +
+                            std::to_string(error->offset) + ": " +
+                            error->message);
+    return std::get<reloc::AsyncH2DPlan>(std::move(result));
+  });
   py::class_<reloc::MaskedFillPlan>(m, "MaskedFillPlan")
       .def_readonly("shape", &reloc::MaskedFillPlan::shape)
       .def_readonly("mask_shape", &reloc::MaskedFillPlan::maskShape)

@@ -51,6 +51,9 @@ using TypedDecodeResult = std::variant<TypedRelocationPlan, DecodeError>;
 /// capability.
 TypedDecodeResult decodeTypedPlan(const uint8_t *data, size_t size);
 
+std::variant<AsyncH2DPlan, DecodeError> decodeAsyncH2DPlan(const uint8_t *data,
+                                                           size_t size);
+
 std::variant<MaskedFillPlan, DecodeError>
 decodeMaskedFillPlan(const uint8_t *data, size_t size);
 

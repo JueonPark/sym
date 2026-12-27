@@ -119,6 +119,28 @@ LogicalResult broadcastLayout(Operation *op, SmallVectorImpl<int64_t> &reads,
 }
 } // namespace
 
+static LogicalResult verifyUpload(Operation *op) {
+  auto src = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
+  auto elements = staticElementCount(src);
+  auto type = src.getElementType();
+  if (!elements || src.getShape().empty() || src.getShape().size() > 64 ||
+      src != op->getResult(0).getType() ||
+      !(type.isF16() || type.isBF16() || type.isF32() ||
+        type.isSignlessInteger(8)))
+    return op->emitOpError(
+        "expected an identical static FP16, BF16, FP32 or i8 tensor");
+  int64_t width = type.getIntOrFloatBitWidth() / 8;
+  if (*elements > INT64_MAX / width)
+    return op->emitOpError("upload byte count overflows i64");
+  if (auto plan = dyn_cast<AsyncH2DPlanOp>(op))
+    if (plan.getBytesAttr().getInt() != *elements * width)
+      return op->emitOpError("incorrect upload byte count");
+  return success();
+}
+
+LogicalResult AsyncH2DOp::verify() { return verifyUpload(*this); }
+LogicalResult AsyncH2DPlanOp::verify() { return verifyUpload(*this); }
+
 static LogicalResult checkByteStage(Operation *op) {
   auto src = cast<sym::SymbolicTensorType>(op->getOperand(0).getType());
   auto dst = cast<sym::SymbolicTensorType>(op->getResult(0).getType());

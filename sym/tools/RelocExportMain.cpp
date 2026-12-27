@@ -54,6 +54,8 @@ llvm::cl::opt<bool>
     indexedPlans("indexed",
                  llvm::cl::desc("Admit dimension-0 index selection with "
                                 "optional cast (wire v2, schema 3)."));
+llvm::cl::opt<bool> asyncH2DPlans(
+    "async-h2d", llvm::cl::desc("Export pinned uploads (wire v6, schema 13)."));
 llvm::cl::opt<bool> d2hPlans(
     "d2h-bytes",
     llvm::cl::desc("Export ordered D2H byte conversion (wire v5, schema 12)."));
@@ -673,6 +675,52 @@ int main(int argc, char **argv) {
     return unsupported(
         "unsupported_signature",
         "expected one block, one result, and one source with optional indices");
+  if (asyncH2DPlans) {
+    auto &block = function.front();
+    auto ret = dyn_cast<func::ReturnOp>(block.getTerminator());
+    auto upload = dyn_cast<reloc::AsyncH2DOp>(block.front());
+    if (!upload || !ret ||
+        !llvm::hasSingleElement(block.without_terminator()) ||
+        function.getNumArguments() != 1 ||
+        upload.getInput() != function.getArgument(0) ||
+        ret.getOperand(0) != upload.getResult() || storage ||
+        function.getArgAttr(0, "reloc.shape_input") ||
+        upload->hasAttr("reloc.fallback"))
+      return unsupported("async_h2d_signature",
+                         "expected a single direct upload");
+    PassManager passes(&context);
+    passes.addPass(reloc::createRelocFoldPass());
+    if (failed(passes.run(*module)) || failed(verify(*module)))
+      return 1;
+    auto plan = ret.getOperand(0).getDefiningOp<reloc::AsyncH2DPlanOp>();
+    if (!plan || !llvm::hasSingleElement(block.without_terminator()))
+      return unsupported("async_h2d_chain",
+                         "expected a verified pinned upload plan");
+    auto encoded = reloc::encodeAsyncH2DPlan(plan);
+    if (encoded.empty())
+      return 1;
+    StringRef blob(reinterpret_cast<const char *>(encoded.data()),
+                   encoded.size());
+    auto meta = baseManifest("ok", 13, 6);
+    auto src = cast<sym::SymbolicTensorType>(plan.getInput().getType());
+    json::Array shape;
+    for (auto dim : src.getShape())
+      shape.push_back(cast<sym::ConstantExprAttr>(dim).getValue());
+    meta["plan_count"] = 1;
+    meta["shape"] = std::move(shape);
+    auto type = src.getElementType();
+    meta["dtype"] = type.isF16()    ? "float16"
+                    : type.isBF16() ? "bfloat16"
+                    : type.isF32()  ? "float32"
+                                    : "int8";
+    meta["bytes"] = plan.getBytesAttr().getInt();
+    meta["pinned"] = true;
+    meta["current_stream"] = true;
+    meta["retain_until_complete"] = true;
+    meta["input_sha256"] = inputHash;
+    meta["plan_sha256"] = digest(blob);
+    return outputs.publish(std::move(meta), blob) ? 0 : 1;
+  }
   if (d2hPlans) {
     if (function.getNumArguments() != 1)
       return unsupported("d2h_signature", "expected one CUDA input");

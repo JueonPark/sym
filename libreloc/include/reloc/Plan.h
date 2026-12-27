@@ -191,6 +191,13 @@ struct IndexedRelocationPlan {
   bool embedding = false; // Append the table width to the original ID shape.
 };
 
+/// Wire v6. Direct dense upload from pinned storage.
+struct AsyncH2DPlan {
+  ElementType type{};
+  int64_t bytes = 0;
+  std::vector<int64_t> shape;
+};
+
 /// Wire v4. Each host mask element occupies one byte. The source and result
 /// have the same dense shape. The fill is an exact f16 or f32 bit pattern.
 struct MaskedFillPlan {

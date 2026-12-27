@@ -38,7 +38,7 @@ split, constant pad, transpose+pad, float32/float16/int8 exact bytes, compiler
 bail, invalid guards, stale/malformed manifests, and fresh-process artifact
 reload. An actual captured symbolic FX candidate reuses one artifact at multiple
 shapes. Unsupported nodes, noncontiguous roots, mutation, escaping users,
-training inputs, and nonblocking transfers retain their reason-coded original
+training inputs, and unsupported nonblocking transfers retain their reason-coded original
 PyTorch path.
 
 The FX frontend also recognizes `squeeze`, `unsqueeze`, and integer-dimension
@@ -410,7 +410,7 @@ identical values, aliases and version counters.
 | Prefold bridge conformance (declared int8 semantics through `s8_gather_quant`), validation, lifecycle | Passed; quantized weight preparation itself stays gated on C4 (`typed_artifacts_unavailable`): C3's typed artifact and binding exist ([reloc-export.md](reloc-export.md), `pyreloc.bind_typed`) and R3 executes typed plans and publishes the prefold capability (`pyreloc.typed_prefold_spec`, [runtime-dispatch.md](runtime-dispatch.md)); T4 wires them behind C4's conformance gate |
 
 Only the "R2 absent" regression test now skips, by design. Still excluded:
-`non_blocking=True` (falls back to PyTorch with `nonblocking_unavailable`),
+nonblocking transfers outside the [pinned FX subset](#compiled-nonblocking-uploads-335),
 mutation (`copy_`), gradients, subclasses, nonzero offsets, non-dense sources,
 casts, and regions T2 does not import (for example a Dynamo `contiguous()`
 after a derived extent such as `s0 // 2`, which is `conditional_materialization`
@@ -499,7 +499,7 @@ kernel execution. Turing qualification remains pending hardware.
 | Constant pad | `torch._C._nn.pad` | `aten.constant_pad_nd.default` | Padding recipe | No; compiler/runtime evidence absent |
 | Symbolic size and division | `operator.floordiv` with shape input | `aten.sym_size.int`, `operator.floordiv` | Shape expressions | No; not a transfer |
 | Intervening `add_` | `add_` | `aten.add_.Tensor` | Mutation; provenance cleared | No; `mutation` |
-| Nonblocking `.to()` | `to` | `aten._to_copy.default` | H2D/D2H | No; `nonblocking_unavailable` (T3 redispatches to PyTorch before any adapter call) |
+| Nonblocking `.to()` | `to` | `aten._to_copy.default` | H2D | [Pinned direct FX uploads](#compiled-nonblocking-uploads-335). Eager and D2H keep PyTorch. |
 
 Current tests: [raw Dynamo / symbolic ATen / real CUDA graph tests](../libreloc/python/tests/torch_frontend/test_graph_inventory.py),
 [eager CPU/CUDA observations](../libreloc/python/tests/torch_frontend/test_inventory.py),
@@ -569,13 +569,38 @@ works from a CMake build configured with pybind11 disabled; importing
 The legacy runtime CI job keeps Torch absent, while the sibling CPU job installs
 3.14.7 and builds its own ABI-specific artifacts.
 
+## Compiled nonblocking uploads (#335)
+
+`RelocBackend` can replace `host.to("cuda:0", non_blocking=True)` or
+`host.cuda(non_blocking=True)` in an inference graph. The host input must
+be a pinned, dense, zero-offset placeholder with canonical strides and a
+positive static shape. The supported dtypes are FP16, BF16, FP32 and int8.
+A [wire-v6 plan](reloc-plan-format.md#wire-format-v6) preserves the dtype
+and shape. Device consumers, including Qwen's transpose, contiguous copy
+and unbind, stay in the graph.
+
+The caller must finish CPU writes before submitting the upload. Order
+pending CUDA producers on the destination's current stream, using
+`wait_stream` or `wait_event` for another stream. Keep the host contents
+and allocation unchanged through completion, including through aliases.
+The caller can drop the Python tensor immediately. The native event keeps
+its storage alive through DMA. Consume the result on the same stream or
+use normal PyTorch cross-stream dependencies and allocator tracking.
+
+The backend polls completed events at each submission. It retains at most
+16 outstanding input storages across its graphs and drains them on
+`close()`. At capacity it runs the original transfer once. Pageable inputs,
+host transforms, casts within the upload, nonblocking downloads, unsupported
+layouts and rejected plans also keep PyTorch semantics. A submission error
+propagates without retry. If completion cannot be proved the runtime
+quarantines the source storage.
+
 ## Explicit asynchronous groups and model prefetch (#223)
 
 `TransferQueue` submits prepared layout/typed groups and returns a
 `TransferCompletion`. CPU binding, transformation and CUDA enqueueing happen on
-the submitting thread. GPU completion is asynchronous; this is an explicit API,
-not a change to the blocking tensor-return contract of `torch.compile` or its
-`non_blocking=True` fallback. Indexed recipes are not currently group members.
+the submitting thread. GPU completion is asynchronous. This explicit API
+has its own queue and handle lifetime. Indexed recipes are excluded.
 
 ```python
 from reloc_torch import TransferQueue, prepare_transfer_group

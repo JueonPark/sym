@@ -77,6 +77,18 @@ public:
     return assemble(3, nullptr);
   }
 
+  std::vector<uint8_t> encodeAsyncH2D(AsyncH2DPlanOp plan) {
+    auto src = cast<sym::SymbolicTensorType>(plan.getInput().getType());
+    // The verifier restricts the element type to representable payloads.
+    if (failed(emitType(src.getElementType())))
+      return {};
+    emitU32(src.getShape().size());
+    emitI64(plan.getBytes());
+    for (Attribute dim : src.getShape())
+      emitI64(cast<sym::ConstantExprAttr>(dim).getValue());
+    return assemble(6, nullptr);
+  }
+
   std::vector<uint8_t> encodeD2H(D2HPlanOp plan) {
     auto shape =
         cast<sym::SymbolicTensorType>(plan.getInput().getType()).getShape();
@@ -602,6 +614,10 @@ PlanEncoder::assemble(uint32_t version, std::vector<std::string> *symbolNames) {
 }
 
 } // namespace
+
+std::vector<uint8_t> mlir::reloc::encodeAsyncH2DPlan(AsyncH2DPlanOp plan) {
+  return PlanEncoder(plan.getLoc()).encodeAsyncH2D(plan);
+}
 
 std::vector<uint8_t> mlir::reloc::encodeD2HPlan(D2HPlanOp plan) {
   return PlanEncoder(plan.getLoc()).encodeD2H(plan);

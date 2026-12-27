@@ -116,7 +116,13 @@ def classify(record: TransferRecord) -> Eligibility:
             return Eligibility(category, False, reason)
     if {record.source.device_type, record.destination.device_type} != {"cpu", "cuda"}:
         return Eligibility(category, False, "unsupported_device")
-    if record.non_blocking:
+    if record.non_blocking and not (
+        record.source.device_type == "cpu" and record.source.pinned
+        and record.source.dtype in ("float16", "bfloat16", "float32", "int8")
+        and record.source.dtype == record.destination.dtype
+        and record.source.shape == record.destination.shape
+        and len(record.source.shape) <= 64 and not record.layout_history
+    ):
         return Eligibility(category, False, "nonblocking_unavailable")
     if record.aliases_source:
         return Eligibility(category, False, "unsupported_layout")

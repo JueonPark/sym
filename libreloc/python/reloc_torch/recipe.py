@@ -33,6 +33,22 @@ class TensorSpec:
 
 
 @dataclass(frozen=True)
+class AsyncH2DRecipe:
+    """Direct upload. Live pinning and ownership are checked at submission."""
+    shape: tuple[int, ...]
+    dtype: str
+    kind = 'async_h2d'
+    direction = 'h2d'
+
+    def __post_init__(self):
+        from math import prod
+        if (self.dtype not in _TENSOR_DTYPES or not 1 <= len(self.shape) <= 64
+                or any(type(n) is not int or n <= 0 for n in self.shape)
+                or prod(self.shape) * ELEMENT_BYTES[self.dtype] >= 2**63):
+            raise ValueError('invalid static upload')
+
+
+@dataclass(frozen=True)
 class D2HByteRecipe:
     """Exact FP16 widening, unit clamp, scale, ties-to-even and byte conversion."""
     shape: tuple[int, ...]
