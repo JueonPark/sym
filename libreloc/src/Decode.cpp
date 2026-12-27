@@ -1030,6 +1030,46 @@ validateIndexedPlan(const IndexedRelocationPlan &plan) {
   return "indexed plan has an unsupported type/policy pair";
 }
 
+std::variant<D2HPlan, DecodeError> decodeD2HPlan(const uint8_t *data,
+                                                 size_t size) {
+  // Bound even the symbol-table reader before inspecting untrusted counts.
+  if (!data || size > 48 + 64 * 8)
+    return DecodeError{0, "invalid D2H plan length"};
+  ByteReader reader(data, size);
+  std::vector<std::string> symbols;
+  uint32_t scale, original, rank;
+  if (!parseHeader(reader, data, kD2HWireFormatVersion, symbols) ||
+      !reader.readU32(scale) || !reader.readU32(original) ||
+      !reader.readU32(rank))
+    return reader.error();
+  if (!symbols.empty())
+    return DecodeError{8, "D2H plan must have zero symbols"};
+  if (!scale || scale > 255)
+    return DecodeError{12, "D2H scale outside [1, 255]"};
+  if (original >= D2HPlan::cuts.size())
+    return DecodeError{16, "invalid original D2H cut"};
+  if (!rank || rank > 64 || size != 48 + rank * 8)
+    return DecodeError{20, "invalid D2H rank or length"};
+  for (uint32_t expected : D2HPlan::cuts) {
+    uint32_t cut;
+    if (!reader.readU32(cut))
+      return reader.error();
+    if (cut != expected)
+      return DecodeError{reader.offset() - 4, "invalid D2H cut sequence"};
+  }
+  uint64_t elements = 1;
+  std::vector<int64_t> shape(rank);
+  for (auto &extent : shape) {
+    if (!reader.readI64(extent))
+      return reader.error();
+    if (extent <= 0 || elements > static_cast<uint64_t>(INT64_MAX / 4) / extent)
+      return DecodeError{reader.offset() - 8,
+                         "invalid D2H extent or FP32 footprint"};
+    elements *= extent;
+  }
+  return D2HPlan(std::move(shape), elements, scale, original);
+}
+
 std::variant<AsyncH2DPlan, DecodeError> decodeAsyncH2DPlan(const uint8_t *data,
                                                            size_t size) {
   ByteReader reader(data, size);

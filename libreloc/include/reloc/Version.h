@@ -26,6 +26,7 @@ inline constexpr uint32_t kIndexedWireFormatVersion = 2;
 /// Static window regions with ordered results and embedded v0/v1 plans.
 inline constexpr uint32_t kWindowWireFormatVersion = 3;
 inline constexpr uint32_t kMaskedFillWireFormatVersion = 4;
+inline constexpr uint32_t kD2HWireFormatVersion = 5;
 inline constexpr uint32_t kAsyncH2DWireFormatVersion = 6;
 
 /// Human-readable library identification.

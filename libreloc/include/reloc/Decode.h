@@ -12,11 +12,14 @@
 
 #include "reloc/Plan.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace reloc {
 
@@ -50,6 +53,42 @@ using TypedDecodeResult = std::variant<TypedRelocationPlan, DecodeError>;
 /// version. A decoded plan is a validated representation, not an execution
 /// capability.
 TypedDecodeResult decodeTypedPlan(const uint8_t *data, size_t size);
+
+/// Wire v5 fixes the ordered FP16-to-byte pipeline. Values are byte widths.
+enum class D2HType : uint8_t { FP16 = 2, FP32 = 4, UInt8 = 1 };
+
+struct D2HStage {
+  const char *name;
+  D2HType result;
+};
+
+/// Only the decoder can construct a plan. The owner of the input still has
+/// to check its layout, the submitted recipe and the manifest digests.
+class D2HPlan {
+public:
+  static constexpr std::array<D2HStage, 5> stages{{
+      {"widen_f32", D2HType::FP32},
+      {"clamp_unit", D2HType::FP32},
+      {"scale", D2HType::FP32},
+      {"round_even", D2HType::FP32},
+      {"to_uint8", D2HType::UInt8},
+  }};
+  static constexpr std::array<uint32_t, 6> cuts{0, 1, 2, 3, 4, 5};
+  const std::vector<int64_t> shape;
+  const uint64_t elements;
+  const uint32_t scale, originalCut;
+
+private:
+  D2HPlan(std::vector<int64_t> shape, uint64_t elements, uint32_t scale,
+          uint32_t originalCut)
+      : shape(std::move(shape)), elements(elements), scale(scale),
+        originalCut(originalCut) {}
+  friend std::variant<D2HPlan, DecodeError> decodeD2HPlan(const uint8_t *,
+                                                          size_t);
+};
+
+std::variant<D2HPlan, DecodeError> decodeD2HPlan(const uint8_t *data,
+                                                 size_t size);
 
 std::variant<AsyncH2DPlan, DecodeError> decodeAsyncH2DPlan(const uint8_t *data,
                                                            size_t size);
