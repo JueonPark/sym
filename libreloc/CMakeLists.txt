@@ -39,6 +39,7 @@ add_library(reloc_runtime SHARED
   src/TransferResourceCache.cpp
   src/Prefold.cpp
   src/CostModel.cpp
+  src/CostEvaluator.cpp
   src/D2HCandidates.cpp
   quant/Quant.cpp
 )

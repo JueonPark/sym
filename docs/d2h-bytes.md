@@ -130,6 +130,11 @@ The Torch cut 5 scratch footprint must fit a signed 64-bit byte count.
 the heuristic estimates for excluded rows for compatibility and ranks
 only eligible rows.
 
+For offline comparison with the unchanged FX graph, the
+[completed-cost evaluator](completed-cost-evaluator.md) accepts measured
+intervals for the same row IDs. Its decisions leave this backend's
+dispatch unchanged.
+
 ## Real-ESRGAN x4plus
 
 For each size, both automatic graphs selected cut 5 with the handwritten
