@@ -78,6 +78,11 @@ per GPU launch, 3 µs per CPU pass, 2 µs per allocation and a 5 µs pinned
 premium. These are heuristics. `force_cut` restricts the search for
 measurement and `allow_triton=False` disables the fused candidate.
 
+The [D2H decision benchmark](../bench/issue401/README.md) compares this
+heuristic with both intact Inductor graphs and eligible forced paths. It
+includes direct measurements with Triton disabled and restricted scratch,
+plus a pinned staging control that returns pageable storage.
+
 `stats()["d2h_bytes"]` gives the last plan, selected row, all cost terms
 and rejection reasons. Executions and observed bytes accumulate across
 completed plans on that backend. Observed bytes use the actual wire
