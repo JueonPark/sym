@@ -7,6 +7,33 @@ There are two comparisons. How much time does the chosen implementation lose
 to the best eligible Sym path? How much could we save by keeping the original
 FX graph in Inductor?
 
+## Download and verify the recorded run
+
+The [#401 Artifacts Wiki](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-401)
+hosts [`evaluation-issue403-2026-12-27-v1`](https://raw.githubusercontent.com/wiki/JueonPark/sym/artifacts/evaluation-issue403-2026-12-27-v1/manifest.json).
+It contains the raw timings, copy records, historical replay, environment
+and the Nsight data needed to check all 45 transfers. From the repository
+root, download the single archive part and verify it on CPU with Python 3.10+
+and the standard library.
+
+```sh
+downloads=$(mktemp -d)
+base=https://raw.githubusercontent.com/wiki/JueonPark/sym/artifacts/evaluation-issue403-2026-12-27-v1
+archive="$downloads/sym-issue403-2026-12-27-v1.tar.gz"
+curl -fsSL "$base/sym-issue403-2026-12-27-v1.tar.gz.part-001" -o "$archive"
+printf '%s  %s\n' '27a7d8e04bea2a25f154c279d833cf19fd9996a5ed92f8c8da9608652440e99f' "$archive" | sha256sum -c - &&
+  tar -xzf "$archive" -C "$downloads"
+data="$downloads/sym-issue403-2026-12-27-v1"
+(cd "$data" && sha256sum -c SHA256SUMS)
+python3 -m bench.issue401.trace "$data/decisions.json" "$data" --output "$downloads/checked.json"
+cmp "$data/copies.json" "$downloads/checked.json"
+```
+
+For subsequent #401 work, keep benchmark code, tests, minimal offline
+fixtures and result summaries in the source tree. Publish raw samples,
+profiles, calibration and evaluation data as [versioned Wiki artifacts](https://github.com/JueonPark/sym/wiki/Artifact-Management).
+Link each version and pin its archive checksum alongside the results.
+
 ## Replay the historical decisions on CPU
 
 From the repository root, set `PYTHONPATH` to the build's Python directory
@@ -114,7 +141,7 @@ be D2H with the expected payload. A staged CPU copy stays local to the host.
 
 ## Boundaries for later calibration
 
-Reserve these three shapes and all results in this directory for regression.
+Reserve these three shapes and the archived results for regression.
 For [#406](https://github.com/JueonPark/sym/issues/406), assign new shapes
 and contexts to separate fit, validation and untouched test sets before fitting.
 Use independent process rounds on each target. Include sizes around allocator
@@ -125,7 +152,7 @@ These single-process measurements cannot qualify a new default.
 
 ## Measured results on an RTX 4070 Ti SUPER
 
-The [timing run](../../docs/qualification/d2h-decisions/decisions.json) used
+The [timing run](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-401) (`decisions.json`) used
 Sym runtime and compiler revision [`f6bdbea`](https://github.com/JueonPark/sym/tree/f6bdbea6a89e831068d008133660a1c92cc4128e),
 Torch 2.14.0+cu126, Triton 3.8.0 and driver 617.42. The asset and output hashes
 match #400 at all three sizes. All 12 Sym arms per size completed 30 calls
@@ -164,8 +191,8 @@ The intact GPU-first graph had a lower median than default Sym at every
 size. Original placement therefore matters even when both automatic graphs
 select the same packer.
 
-[Nsight Systems 2025.6.3](../../docs/qualification/d2h-decisions/copies.json)
-recorded one download of the expected size in each of 45 ranges. At 4K,
+Nsight Systems 2025.6.3 recorded one download of the expected size in each
+of 45 ranges (see `copies.json` in the [archive](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-401)). At 4K,
 the limited call downloaded 99,532,800 bytes and peaked at 94.92 MiB of
 incremental CUDA allocation during warm conversion. The default call
 downloaded 24,883,200 bytes and peaked at 23.73 MiB. Cut 0 downloaded
