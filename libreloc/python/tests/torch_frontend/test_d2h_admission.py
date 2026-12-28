@@ -236,3 +236,35 @@ def test_decision_identity_separates_binding_policy_profile_target_and_options(c
     machine["gpu"] = "other"
     stale = decide()
     assert stale["decision_cache"] == "miss" and stale["action"] == "keep_fx"
+
+
+@pytest.mark.gpu
+def test_admission_declines_surrounding_graph_and_stale_owner(cuda_device, compiler):
+    from reloc_torch import D2HAdmission, TransferResources
+
+    shape = (3, 32, 32)
+    p = profile(compiler, shape, 255, 0, "triton_pack.v1@5/pageable", target())
+    config = D2HAdmission(profile=p, state="warm", context="isolated_inference")
+    resources = TransferResources()
+    backend = RelocBackend(compute_backend="inductor", transfer_resources=resources,
+                           d2h_admission=config)
+    fn = conversion(0, 255)
+    try:
+        with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+            x = torch.rand(shape, device=cuda_device, dtype=torch.float16)
+            for transform in (lambda x: fn(x).clone(), lambda x: fn(x).contiguous()):
+                gm = torch.fx.symbolic_trace(transform)
+                run = backend(gm, (x,))
+                assert run.rewritten is gm and not run.handles
+                assert torch.equal(run(x), transform(x))
+            resources.close()
+            plain = torch.fx.symbolic_trace(fn)
+            run = backend(plain, (x,))
+            assert run.rewritten is plain and not run.handles
+        stats = backend.stats()
+        assert stats["d2h_admission"]["declines"] == {"unknown_fusion_context": 2, "resources_closed": 1}
+        assert stats["d2h_admission"]["lookups"] == {"miss": 2, "bypass": 1}
+        assert not stats["fallbacks"]
+    finally:
+        backend.close()
+        resources.close()
