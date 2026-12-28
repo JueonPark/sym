@@ -35,6 +35,7 @@ __all__ = (
     "lower_consumer_layout",
     "PreparedExecutionPolicy",
     "D2HPolicy",
+    "D2HShadow",
     "eager_transfers",
     "prepare_weights",
     "PreparedWeights",
@@ -75,6 +76,10 @@ def __getattr__(name):
         value = getattr(memory, name)
         globals()[name] = value
         return value
+    if name == "D2HShadow":
+        from .d2h_shadow import D2HShadow
+        globals()[name] = D2HShadow
+        return D2HShadow
     if name == "D2HPolicy":
         from .d2h import D2HPolicy
         globals()[name] = D2HPolicy

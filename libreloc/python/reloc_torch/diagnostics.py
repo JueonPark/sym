@@ -4,7 +4,7 @@ Counters are process-local, thread-safe integers. Snapshots are plain copies
 that hold no tensor, graph or runtime references.
 """
 
-from collections import Counter
+from collections import Counter, OrderedDict
 import threading
 
 
@@ -64,6 +64,8 @@ class Diagnostics:
         self.dispatches = Counter()
         self.staging_decisions = Counter()
         self.staging_reuse = Counter()
+        self._shadow = OrderedDict()
+        self._shadow_evictions = 0
         self._d2h = dict(selected=None, candidates=[], observed_bytes=0, executions=0)
 
     def record_async_h2d(self, size):
@@ -79,8 +81,25 @@ class Diagnostics:
             self._d2h.update(selected=selected, candidates=rows, original_cut=artifact.recipe.original_cut,
                              shape=artifact.recipe.shape, scale=artifact.recipe.scale)
 
-    def record_d2h(self, row, observed):
+    def record_shadow(self, record, cache):
+        key = record["decision_id"]
         with self._lock:
+            if len(self._shadow) == 128:
+                self._shadow.popitem(last=False)
+                self._shadow_evictions += 1
+            self._shadow[key] = dict(record, artifact_cache=cache)
+        return key
+
+    def record_d2h(self, row, observed, decision_id=None):
+        with self._lock:
+            if decision_id is not None and decision_id in self._shadow:
+                actual = self._shadow[decision_id]["observed"]
+                actual["row_id"] = row["id"]
+                dispatches = actual["dispatches"]
+                impl = row["implementation"]
+                dispatches[impl] = dispatches.get(impl, 0) + 1
+                actual["executions"] += 1
+                actual["bytes"] += observed
             self._d2h['observed_bytes'] += observed
             self._d2h['executions'] += 1
             self._counters['runtime_executions'] += 1
@@ -127,8 +146,11 @@ class Diagnostics:
                 if source == "disk":
                     self._counters["disk_cache_hits"] += 1
 
-    def record_fallback(self, reason):
+    def record_fallback(self, reason, decision_id=None):
         with self._lock:
+            if decision_id is not None and decision_id in self._shadow:
+                counts = self._shadow[decision_id]["observed"]["fallbacks"]
+                counts[reason] = counts.get(reason, 0) + 1
             self.fallbacks[str(reason)] += 1
 
     def record_exclusion(self, reason):
@@ -162,6 +184,9 @@ class Diagnostics:
             from copy import deepcopy
             result = dict(self._counters)
             result['d2h_bytes'] = deepcopy(self._d2h)
+            if self._shadow:
+                result["d2h_shadow"] = dict(decisions=deepcopy(list(self._shadow.values())),
+                                             evictions=self._shadow_evictions)
             result["fold_failures"] = dict(self.fold_failures)
             result["fallbacks"] = dict(self.fallbacks)
             result["exclusions"] = dict(self.exclusions)

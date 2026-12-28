@@ -98,3 +98,32 @@ def test_mislabeled_validation_shape_cannot_match_a_fit_plan():
     rounds = [dict(sample(i), shape=[3, 16, 64], strides=[1024, 64, 1]) for i in range(7)]
     with pytest.raises(ValueError, match="plan"):
         aggregate(rounds)
+
+
+def test_replayed_shadow_rejects_duplicate_ids_and_stale_exclusions():
+    import hashlib
+    from copy import deepcopy
+
+    from bench.issue401.analyze import aggregate, compare
+    from bench.issue401.shadow_report import check_prediction
+    from reloc_torch.d2h_profile import D2HProfile, digest
+
+    case = aggregate([sample(i) for i in range(7)])
+    target = {"gpu": "mock"}
+    profile = D2HProfile.build(target=target, execution=EXECUTION, cases=[case],
+                               provenance={"rounds": list("abcdefg")})
+    _, limited = compare(profile, case, target, "warm")
+    decision = dict(decision_id="unique", phase="compile", graph=case["graph"],
+                    plan_sha256=hashlib.sha256(bytes.fromhex(case["plan_hex"])).hexdigest(),
+                    shape=case["shape"], scale=case["scale"], original_cut=case["original_cut"],
+                    artifact_cache="miss", decision_cache="disabled", state="warm",
+                    target=digest(target), execution=digest([digest(EXECUTION), "warm"]),
+                    heuristic={"id": limited["heuristic"]}, proposal=deepcopy(limited["decision"]),
+                    profile_sha256=profile.sha256, profile_status="matched")
+    ids = set()
+    check_prediction(decision, limited, case, target, profile, ids)
+    with pytest.raises(ValueError, match="ID"):
+        check_prediction(decision, limited, case, target, profile, ids)
+    decision["proposal"]["rows"][0]["exclusion"] = "invalid"
+    with pytest.raises(ValueError, match="reproduced"):
+        check_prediction(decision, limited, case, target, profile, set())

@@ -95,3 +95,54 @@ a reason, including unknown fusion context, missing baseline, no eligible
 or priced candidate, and insufficient gain. The comparison, when available,
 identifies the proposed row, the bound used and the required savings.
 Neither action modifies the graph.
+
+## Observe the heuristic in Torch
+
+Pass `d2h_shadow=D2HShadow()` to `RelocBackend` for a comparison without
+a profile. The default is `None`, which skips the evaluator. With a frozen
+[profile](../bench/issue401/CALIBRATION.md), explicitly declare the cost
+state and workload that the prediction should describe.
+
+```python
+import torch
+from reloc_torch import D2HShadow, RelocBackend
+from reloc_torch.d2h_profile import D2HProfile
+
+profile = D2HProfile.load(path, sha256=expected_sha256)
+backend = RelocBackend(
+    compute_backend="inductor",
+    d2h_shadow=D2HShadow(profile=profile, state="warm", context="isolated_inference"),
+)
+try:
+    with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+        run = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
+        result = run(x)
+    for decision in backend.stats().get("d2h_shadow", {}).get("decisions", []):
+        print(decision["decision_id"], decision["proposal"], decision["observed"])
+finally:
+    backend.close()
+```
+
+Use `isolated_inference` only for the single-worker, static full-graph
+conversion in the [frozen protocol](../bench/issue401/CALIBRATION.md).
+Dynamo can suspend inference mode inside the backend callback. The caller
+declares this context. The backend checks the graph, stream, options and
+machine identity separately. Additional FX nodes, unknown context, missing
+target metadata or an incompatible profile leave the estimate unsupported.
+The graph fingerprint normalizes placeholder and intermediate names and
+the singleton output wrapper. Operator targets and arguments stay specific
+to the conversion. A rebuilt exporter or changed frontend can invalidate a
+profile even on the same machine.
+
+For each admitted blocking byte plan the backend scores the original graph
+and the candidate catalog before replacing nodes. The compile-time proposal
+describes one requested state (default `cold`). It never runs probes,
+compiles an alternative or controls dispatch. `heuristic` is the existing
+choice including force controls. `observed` counts completed calls, actual
+dispatches, bytes and guard fallbacks for that registration. It starts
+empty, including when no path fits. The decision ID is independent of the
+artifact cache, so two graphs that reuse a plan still get separate counters.
+There is no decision cache. Snapshots retain the latest 128 decisions and
+an eviction count. Older live graphs still update aggregate totals.
+
+See the [held-out replay and limitations](../bench/issue401/SHADOW.md).

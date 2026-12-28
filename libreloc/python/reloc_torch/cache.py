@@ -103,13 +103,14 @@ class ArtifactCache:
         while len(table) > self.capacity:
             table.popitem(last=False)
 
-    def get_or_compile(self, key, compile, diagnostics):
+    def get_or_compile(self, key, compile, diagnostics, *, with_status=False):
         with self._condition:
             while True:
                 if key in self._entries:
                     self._entries.move_to_end(key)
                     diagnostics.record_cache_hit("memory")
-                    return self._entries[key]
+                    value = self._entries[key]
+                    return (value, "memory") if with_status else value
                 if key in self._rejections:
                     self._rejections.move_to_end(key)
                     diagnostics.record_cache_hit("rejection")
@@ -148,6 +149,8 @@ class ArtifactCache:
             self._trim(self._entries)
             self._pending.discard(key)
             self._condition.notify_all()
+        if with_status:
+            return compiled, "disk" if getattr(compiled, "_disk_hit", False) else "miss"
         return compiled
 
 

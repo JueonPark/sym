@@ -12,7 +12,7 @@ import pyreloc
 from reloc_torch.d2h import D2HPolicy, choose
 from reloc_torch.d2h_profile import BASELINE, D2HProfile, STATES, descriptors
 
-from .protocol import EXECUTION, ROUNDS, SAMPLES, SEED, cases
+from .protocol import EXECUTION, ROUNDS, SAMPLES, cases, round_seed
 
 
 def _check_arm(name, row, arm):
@@ -53,7 +53,7 @@ def aggregate(rounds):
     return dict(record, rows=rows)
 
 
-def read_rounds(directory, split):
+def read_rounds(directory, split, *, reduce_case=aggregate):
     expected = list(cases(split))
     groups = {key: [] for key in expected}
     targets, revisions, ids, hashes = {}, set(), [], []
@@ -62,7 +62,7 @@ def read_rounds(directory, split):
         report = json.loads(raw)
         if (report["format"] != "sym.d2h-round/1" or report["execution"] != EXECUTION or
                 report["index"] != i or report["split"] != split or
-                report["seed"] != SEED + i + (ROUNDS if split == "validation" else 0)):
+                report["seed"] != round_seed(split, i)):
             raise ValueError("wrong split or protocol")
         revisions.add(report["revision"])
         ids.append(report["round_id"])
@@ -83,7 +83,7 @@ def read_rounds(directory, split):
     if len(revisions) != 1 or len(set(ids)) != ROUNDS:
         raise ValueError("mixed revisions or repeated round")
     provenance = dict(source=revisions.pop(), rounds=ids, sha256=hashes, split=split)
-    return provenance, targets, [(key[-1], aggregate(groups[key])) for key in expected]
+    return provenance, targets, [(key[-1], reduce_case(groups[key])) for key in expected]
 
 
 def fit(directory):

@@ -589,7 +589,7 @@ def _fallback(entry, src, symbols, reason, promised=None, parameters=()):
                     "cannot evaluate the original region's scalar placeholders for a "
                     f"source of rank {src.dim()} (recipe symbols {entry.compiled.symbols})"
                 )
-    entry.diagnostics.record_fallback(reason)
+    entry.diagnostics.record_fallback(reason, getattr(entry, "d2h_decision_id", None))
     result = entry.fallback(src, *symbols, parameters=tuple(parameters))
     return result if promised is None else verify_result(result, src, promised)
 

@@ -4,27 +4,19 @@ from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
-import platform
 import random
 import subprocess
 import sys
 from time import perf_counter_ns
 from uuid import uuid4
 
-from .protocol import EXECUTION, OPTIONS, ROUNDS, SAMPLES, SEED, cases
+from .protocol import EXECUTION, OPTIONS, ROUNDS, SAMPLES, cases, round_seed
 
 
 def target():
-    import triton
     from reloc_torch.compiler import CompilerClient
-    from reloc_torch.placement import hardware
-    from reloc_torch.d2h_profile import digest
-
-    info = hardware("cuda", require_locality=False)
-    info["gpu_id_sha256"] = digest(info.pop("gpu_uuid"))
-    exporter = CompilerClient.from_environment().executable
-    return dict(info, python=platform.python_version(), kernel=platform.release(),
-                triton=triton.__version__, exporter_sha256=hashlib.sha256(exporter.read_bytes()).hexdigest())
+    from reloc_torch.d2h_profile import current_target
+    return current_target("cuda", CompilerClient.from_environment())
 
 
 def conversion(original, scale):
@@ -39,7 +31,7 @@ def conversion(original, scale):
     return convert
 
 
-def measure(shape, scale, original, *, seed, samples):
+def measure(shape, scale, original, *, seed, samples, extra=None):
     import torch
     from reloc_torch import D2HPolicy, RelocBackend
     from reloc_torch.compiler import CompilerClient
@@ -57,6 +49,8 @@ def measure(shape, scale, original, *, seed, samples):
     graph = digest(torch.fx.symbolic_trace(fn).code)
     expected = fn(source)
     arms = descriptors(artifact.program)
+    extra = extra or {}
+    arms.update({name: {} for name in extra})
     names = sorted(arms)
     runs, order, backends = {}, [], {}
     with ExitStack() as stack, torch._dynamo.config.patch(recompile_limit=32):
@@ -66,7 +60,9 @@ def measure(shape, scale, original, *, seed, samples):
             row = arms[name]
             start = perf_counter_ns()
             backend = OPTIONS["backend"]
-            if name != BASELINE:
+            if name in extra:
+                backend = extra[name]()
+            elif name != BASELINE:
                 pinned = bool(row["pinned_bytes"])
                 fused = row["implementation"] == "triton_pack"
                 # At the last cut the N-byte budget admits only fused Triton.
@@ -75,6 +71,7 @@ def measure(shape, scale, original, *, seed, samples):
                                    max_pinned_bytes=row["pinned_bytes"])
                 backend = RelocBackend(compute_backend=backend, d2h_policy=policy,
                                        transfer_options={"pinning": "pinned" if pinned else "pageable"})
+            if name != BASELINE:
                 stack.callback(backend.close)
                 backends[name] = backend
             run = runs[name] = torch.compile(fn, **(OPTIONS | {"backend": backend}))
@@ -91,6 +88,8 @@ def measure(shape, scale, original, *, seed, samples):
             if name != BASELINE:
                 report = backend.stats()["d2h_bytes"]
                 chosen = report["selected"]
+                if name in extra and chosen:
+                    row.update(chosen)
                 if (report["original_cut"] != original or not chosen or chosen["reason"] or
                         any(chosen[k] != row[k] for k in ("implementation", "cut", "wire_dtype",
                                                          "expected_bytes", "device_bytes", "pinned_bytes"))):
@@ -109,14 +108,16 @@ def measure(shape, scale, original, *, seed, samples):
                 del result
         for name, backend in backends.items():
             arms[name].update(_check_execution(name, backend, samples + 2, arms[name]))
+            if name in extra:
+                arms[name].update(backend.observation())
     return dict(shape=list(shape), strides=list(source.stride()), scale=scale, original_cut=original,
                 graph=graph, plan_hex=artifact.plan.hex(), seed=seed, arms=arms, order=order,
                 output_sha256=hashlib.sha256(expected.numpy().tobytes()).hexdigest())
 
 
-def worker(split, index, output):
+def worker(split, index, output, *, extra_arms=None):
     import torch
-    seed = SEED + index + (0 if split == "fit" else ROUNDS)
+    seed = round_seed(split, index)
     rng = random.Random(seed)
     schedule = list(cases(split))
     rng.shuffle(schedule)
@@ -128,7 +129,8 @@ def worker(split, index, output):
             torch.set_num_threads(threads)
             if str(threads) not in report["targets"]:
                 report["targets"][str(threads)] = target()
-            case = measure(shape, scale, original, seed=rng.randrange(2**32), samples=SAMPLES)
+            extra = extra_arms(shape) if extra_arms else None
+            case = measure(shape, scale, original, seed=rng.randrange(2**32), samples=SAMPLES, extra=extra)
             report["cases"].append(dict(case, threads=threads))
             print(split, index, shape, scale, original, threads, flush=True)
     with output.open("x") as f:
