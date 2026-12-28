@@ -46,8 +46,8 @@ def execution_context(device, backend, options, context):
 
 
 @dataclass(frozen=True)
-class D2HShadow:
-    """Observe one declared resource state without changing the FX rewrite."""
+class D2HComparison:
+    """Describe a completed-cost query in one declared resource state."""
     profile: D2HProfile | None = None
     state: str = "cold"
     context: str = "unknown"
@@ -56,25 +56,39 @@ class D2HShadow:
         if self.profile is not None and not isinstance(self.profile, D2HProfile):
             raise TypeError("profile must be a D2HProfile or None")
         if self.state not in STATES or self.context not in ("unknown", "isolated_inference"):
-            raise ValueError("unsupported D2H shadow state or context")
+            raise ValueError("unsupported D2H cost state or context")
+
+    def target(self, graph, device, compiler):
+        if self.profile is None or graph == "unknown":
+            return {}
+        try:
+            return current_target(device, compiler)
+        except (ImportError, OSError, subprocess.SubprocessError, StopIteration, RuntimeError,
+                AttributeError, TypeError, ValueError, IndexError):
+            # Unavailable metadata cannot justify a rewrite.
+            return {}
+
+    def query(self, program, graph, execution, target):
+        if target:
+            context, evidence = self.profile.lookup(program, graph=graph, target=target,
+                                                    execution=execution, state=self.state)
+            return context, evidence, "matched" if evidence else "unmatched"
+        status = ("missing" if self.profile is None else
+                  "unknown_fusion_context" if graph == "unknown" else "target_unavailable")
+        context = pyreloc.CostContext(program, graph=graph, endpoint=ENDPOINT,
+                                      target="unknown", state=self.state, fusion_known=graph != "unknown")
+        return context, [], status
+
+
+@dataclass(frozen=True)
+class D2HShadow(D2HComparison):
+    """Observe one declared resource state without changing the FX rewrite."""
 
     def evaluate(self, artifact, policy, transfer, triton, selection, rows, *,
                  graph, execution, device, compiler):
         program = artifact.program
-        evidence = []
-        status = "missing" if self.profile is None else "unknown_fusion_context"
-        context = pyreloc.CostContext(program, graph=graph, endpoint=ENDPOINT,
-                                      target="unknown", state=self.state, fusion_known=graph != "unknown")
-        if self.profile is not None and graph != "unknown":
-            try:
-                target = current_target(device, compiler)
-                context, evidence = self.profile.lookup(program, graph=graph, target=target,
-                                                        execution=execution, state=self.state)
-                status = "matched" if evidence else "unmatched"
-            except (ImportError, OSError, subprocess.SubprocessError, StopIteration, RuntimeError,
-                    AttributeError, TypeError, ValueError, IndexError):
-                # Failure to discover target metadata must leave dispatch alone.
-                status = "target_unavailable"
+        target = self.target(graph, device, compiler)
+        context, evidence, status = self.query(program, graph, execution, target)
         proposal = pyreloc.select(program, context, evidence, **selection_options(
             policy, triton, transfer.get("pinning", "auto"), transfer.get("min_pinned_bytes")))
         heuristic = None

@@ -477,6 +477,13 @@ class TransportAdapter:
             return "reloc_torch.transport/unavailable"
         return f"reloc_torch.transport/{getattr(self._module, 'CAPABILITY_IDENTITY', '0')}"
 
+    def d2h_resource_state(self):
+        """Blocking D2H uses ephemeral buffers and never leases retained capacity."""
+        resources = self._resources
+        if resources is None:
+            return (0, not self._closed)
+        return (resources.native.stats()["generation"], not self._closed and not resources.closed)
+
     def placement_configuration(self):
         """Scalar settings plus owner generation; pinning remains a separate knob."""
         self._require_open()

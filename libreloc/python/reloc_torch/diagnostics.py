@@ -64,8 +64,11 @@ class Diagnostics:
         self.dispatches = Counter()
         self.staging_decisions = Counter()
         self.staging_reuse = Counter()
-        self._shadow = OrderedDict()
-        self._shadow_evictions = 0
+        self._decisions = OrderedDict()
+        self._decision_evictions = 0
+        self._declines = Counter()
+        self._decision_cache = Counter()
+        self._admission = False
         self._d2h = dict(selected=None, candidates=[], observed_bytes=0, executions=0)
 
     def record_async_h2d(self, size):
@@ -82,18 +85,26 @@ class Diagnostics:
                              shape=artifact.recipe.shape, scale=artifact.recipe.scale)
 
     def record_shadow(self, record, cache):
+        return self.record_decision(record, cache, admission=False)
+
+    def record_decision(self, record, cache, *, admission):
         key = record["decision_id"]
         with self._lock:
-            if len(self._shadow) == 128:
-                self._shadow.popitem(last=False)
-                self._shadow_evictions += 1
-            self._shadow[key] = dict(record, artifact_cache=cache)
+            self._admission = admission
+            if admission:
+                self._decision_cache[record["decision_cache"]] += 1
+                if record["action"] == "keep_fx":
+                    self._declines[record["reason"]] += 1
+            if len(self._decisions) == 128:
+                self._decisions.popitem(last=False)
+                self._decision_evictions += 1
+            self._decisions[key] = dict(record, artifact_cache=cache)
         return key
 
     def record_d2h(self, row, observed, decision_id=None):
         with self._lock:
-            if decision_id is not None and decision_id in self._shadow:
-                actual = self._shadow[decision_id]["observed"]
+            if decision_id is not None and decision_id in self._decisions:
+                actual = self._decisions[decision_id]["observed"]
                 actual["row_id"] = row["id"]
                 dispatches = actual["dispatches"]
                 impl = row["implementation"]
@@ -148,8 +159,8 @@ class Diagnostics:
 
     def record_fallback(self, reason, decision_id=None):
         with self._lock:
-            if decision_id is not None and decision_id in self._shadow:
-                counts = self._shadow[decision_id]["observed"]["fallbacks"]
+            if decision_id is not None and decision_id in self._decisions:
+                counts = self._decisions[decision_id]["observed"]["fallbacks"]
                 counts[reason] = counts.get(reason, 0) + 1
             self.fallbacks[str(reason)] += 1
 
@@ -184,9 +195,12 @@ class Diagnostics:
             from copy import deepcopy
             result = dict(self._counters)
             result['d2h_bytes'] = deepcopy(self._d2h)
-            if self._shadow:
-                result["d2h_shadow"] = dict(decisions=deepcopy(list(self._shadow.values())),
-                                             evictions=self._shadow_evictions)
+            if self._decisions:
+                report = dict(decisions=deepcopy(list(self._decisions.values())),
+                              evictions=self._decision_evictions)
+                if self._admission:
+                    report.update(declines=dict(self._declines), lookups=dict(self._decision_cache))
+                result["d2h_admission" if self._admission else "d2h_shadow"] = report
             result["fold_failures"] = dict(self.fold_failures)
             result["fallbacks"] = dict(self.fallbacks)
             result["exclusions"] = dict(self.exclusions)
