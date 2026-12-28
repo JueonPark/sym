@@ -93,6 +93,26 @@ struct GraphDecision : ImplementationDecision {
   GraphAction action = GraphAction::KeepFX;
 };
 
+/// A blocking placement can compare rows with different wire dtypes and
+/// reuse states. Capability and the executable incumbent come from the caller.
+struct PlacementRow {
+  std::string id, state;
+  uint64_t wireBytes;
+  std::optional<std::string> exclusion = std::nullopt;
+  uint64_t deviceBytes = 0;
+};
+
+struct PlacementBinding {
+  std::string plan;   // recipe family, concrete shape and strides
+  std::string target; // hardware, execution options and load context
+
+  CostContext context(const std::string &state, uint64_t wireBytes) const;
+  ImplementationDecision select(const std::string &incumbent,
+                                const std::vector<PlacementRow> &,
+                                const std::vector<CompletedCost> &,
+                                const SavingsPolicy & = {}) const;
+};
+
 /// Standalone typed dispatch has an executable CPU incumbent. The caller
 /// declares the live target and execution state independently of evidence.
 struct TypedCosts {

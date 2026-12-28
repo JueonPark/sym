@@ -60,6 +60,34 @@ def gpu_implementation(recipe):
     return 'cuda_relocate_f32' if recipe.source.dtype == 'float32' else 'cpu_stages_cuda_stages@0'
 
 
+def _routes(compiled, source, eligible, execution):
+    """Map each qualified frontend path to one concrete executable row."""
+    import pyreloc
+    recipe = compiled.recipe
+    ids = {p: f'placement.v1/{recipe.direction}/{p}' for p in eligible}
+    excluded, scratch = {}, {}
+    if recipe.typed and 'sym_cpu' in eligible:
+        bound = pyreloc.bind_typed(compiled.decoded_plan, compiled.bind_values(source), {})
+        capability = pyreloc.query_capability(bound, recipe.direction, 'cuda')
+        available = {r['implementation']: r for r in capability['eligible']}
+        limits = execution.get('resource_limits') or {}
+        # The owner splits its live byte budget across contexts. Device
+        # temporaries alone can rule out a row before staging is allocated.
+        limit = limits.get('max_typed_live_bytes', 0)
+        slots = limits.get('max_typed_contexts', 1)
+        reasons = {r['implementation']: r['reason'] for r in capability['excluded']}
+        for path, label in (('sym_cpu', 'cpu_reference'), ('sym_gpu', gpu_implementation(recipe))):
+            if path in ids:
+                if label in available:
+                    ids[path] = available[label]['id']
+                    scratch[path] = available[label]['device_temp_bytes']
+                    if limit and scratch[path] > limit // slots:
+                        excluded[path] = 'typed_scratch_limit'
+                else:
+                    excluded[path] = reasons.get(label, 'implementation_unavailable')
+    return ids, excluded, scratch
+
+
 def wire_bytes(recipe, shape, path):
     if path == 'native':
         # The saved Torch graph is intentionally opaque to this policy. For
@@ -148,8 +176,8 @@ class PlacementProfile:
     closest shapes in log2 extent space, with inverse-square distance weights.
     """
     def __init__(self, *, hardware, execution, observations):
-        self.hardware = json.loads(json.dumps(hardware))
-        self.execution = json.loads(json.dumps(execution))
+        self._hardware = json.loads(json.dumps(hardware))
+        self._execution = json.loads(json.dumps(execution))
         self._observations = json.loads(json.dumps(observations))
         if len(self._observations) > 4096:
             raise ValueError('placement profile exceeds 4096 observations')
@@ -171,9 +199,17 @@ class PlacementProfile:
             key = (row['family'], row['path'], row['resource_state'], json.dumps(context, sort_keys=True))
             self._index.setdefault(key, []).append(row)
 
+    @property
+    def hardware(self):
+        return json.loads(json.dumps(self._hardware))
+
+    @property
+    def execution(self):
+        return json.loads(json.dumps(self._execution))
+
     def to_dict(self):
-        return json.loads(json.dumps(dict(format=FORMAT, hardware=self.hardware,
-            execution=self.execution, observations=self._observations)))
+        return json.loads(json.dumps(dict(format=FORMAT, hardware=self._hardware,
+            execution=self._execution, observations=self._observations)))
 
     @classmethod
     def from_dict(cls, value):
@@ -187,6 +223,33 @@ class PlacementProfile:
 
     def save(self, path):
         Path(path).write_text(json.dumps(self.to_dict(), indent=2)+'\n')
+
+    def _select(self, identity, shape, strides, context, states, wires, ids, excluded, scratch, fallback):
+        """Adapt measured intervals to the shared evaluator. Never interpolate here."""
+        import pyreloc
+        target = json.dumps((self._hardware, self._execution, context), sort_keys=True)
+        binding = pyreloc.PlacementBinding(json.dumps((identity, shape, strides)),
+                                           hashlib.sha256(target.encode()).hexdigest())
+        rows, evidence = [], []
+        for path, row_id in ids.items():
+            state, wire = states[path], wires[path]
+            rows.append(pyreloc.PlacementRow(row_id, state, wire, excluded.get(path), scratch.get(path, 0)))
+            if path in excluded:
+                continue
+            key = (identity, path, state, json.dumps(context, sort_keys=True))
+            for row in self._index.get(key, ()):
+                if (row.get('implementation_id') != row_id or tuple(row['shape']) != shape or
+                        tuple(row['strides']) != strides or row['wire_bytes'] != wire):
+                    continue
+                lo, hi = row.get('lower_ms'), row.get('upper_ms')
+                sample = row.get('evidence_id')
+                if (not isinstance(sample, str) or
+                        any(type(x) not in (int, float) for x in (lo, row['completed_ms'], hi))):
+                    continue
+                evidence.append(pyreloc.CompletedCost(
+                    binding.context(state, wire), row_id, sample, lower_us=1000*lo,
+                    median_us=1000*row['completed_ms'], upper_us=1000*hi))
+        return binding.select(ids[fallback], rows, evidence)
 
     def predict(self, identity, shape, path, state, context, wire):
         rows = self._index.get((identity, path, state, json.dumps(context, sort_keys=True)), ())
@@ -218,11 +281,14 @@ class PlacementPolicy:
     resource owner invalidates warm assumptions. Profiles describe blocking
     calls only and are not installed in asynchronous/grouped APIs.
     """
-    def __init__(self, profile=None, *, context=None, capacity=128):
+    def __init__(self, profile=None, *, context=None, capacity=128, evaluator='legacy'):
         if profile is not None and not isinstance(profile, PlacementProfile):
             raise TypeError('profile must be PlacementProfile or None')
         if type(capacity) is not int or capacity < 1:
             raise ValueError('capacity must be positive')
+        if evaluator not in ('legacy', 'shared'):
+            raise ValueError("evaluator must be 'legacy' or 'shared'")
+        self._shared = evaluator == 'shared'
         self.profile, self.capacity = profile, capacity
         self._context = context if context is not None else dict(cpu_load='unknown', gpu_load='unknown', overlap='none')
         if not callable(self._context):
@@ -295,10 +361,18 @@ class PlacementPolicy:
             eligible = tuple(p for p in eligible if p != 'native')
         fallback = 'torch_cpu' if recipe.typed else 'native'
         choice, reason, predictions, states = fallback, 'no_profile', {}, {}
+        stamp = runtime.placement_capacity(recipe.typed) if self._shared and retained and any(
+            p.startswith('sym') for p in eligible) else None
         with self._lock:
             for path in eligible:
-                states[path] = 'warm' if (key,path) in self._seen and (retained or not path.startswith('sym')) else 'cold'
+                seen = (key, path) in self._seen
+                if path.startswith('sym'):
+                    seen = seen and retained and self._seen[key, path] == stamp
+                states[path] = 'warm' if seen else 'cold'
         forced = getattr(self._local, 'forced', None)
+        if self._shared:
+            return self._choose_shared(compiled, source, key, cuda_device, execution, context,
+                                       eligible, states, fallback, forced)
         if forced is not None:
             if forced not in eligible:
                 raise ValueError(f'placement {forced} is not qualified for this recipe')
@@ -310,9 +384,9 @@ class PlacementPolicy:
                 current_hardware = None
             if current_hardware is None:
                 reason = 'profile_hardware_unavailable'
-            elif self.profile.hardware != current_hardware:
+            elif self.profile._hardware != current_hardware:
                 reason = 'profile_hardware_mismatch'
-            elif self.profile.execution != execution:
+            elif self.profile._execution != execution:
                 reason = 'profile_execution_mismatch'
             else:
                 prediction_key = (key, tuple(states.items()))
@@ -348,13 +422,78 @@ class PlacementPolicy:
             self._counts[f'{choice}:{reason}'] += 1
         return choice, key, record
 
-    def succeeded(self, decision, runtime):
-        choice, key, _ = decision
-        # AUTO may have created its owner during this call.
-        _, epoch, _ = runtime.placement_configuration()
-        key = (*key[:-1], epoch)
+    def _choose_shared(self, compiled, source, key, device, execution, context,
+                       eligible, states, fallback, forced):
+        identity, shape, strides = key[:3]
+        profile = self.profile
+        reason = 'no_profile'
+        if forced is not None:
+            reason = 'forced'
+        elif profile is not None:
+            try:
+                current = hardware(device, require_locality=False)
+            except (OSError, RuntimeError, ValueError, StopIteration, subprocess.SubprocessError):
+                current = None
+            if current is None:
+                reason = 'profile_hardware_unavailable'
+            elif current != profile._hardware:
+                reason = 'profile_hardware_mismatch'
+            elif execution != profile._execution:
+                reason = 'profile_execution_mismatch'
+            else:
+                reason = None
+
+        lookup = (key, tuple(states.items()), reason, forced)
         with self._lock:
-            self._seen[key,choice] = None
+            if self._cached_profile is not profile:
+                self._predictions.clear()
+                self._cached_profile = profile
+            result = self._predictions.get(lookup)
+            if result is not None:
+                self._predictions.move_to_end(lookup)
+        hit = result is not None
+        if not hit:
+            ids, excluded, scratch = _routes(compiled, source, eligible, execution)
+            wires = {p: wire_bytes(compiled.recipe, shape, p) for p in eligible}
+            choice, decision, predictions = forced or fallback, None, {}
+            if choice not in ids or choice in excluded:
+                raise ValueError(f'placement {choice} is not qualified for this recipe')
+            if reason is None:
+                decision = profile._select(identity, shape, strides, context, states, wires,
+                                           ids, excluded, scratch, fallback)
+                paths = {v: k for k, v in ids.items()}
+                choice, reason = paths[decision['selected_id']], decision['reason']
+                predictions = {paths[r['id']]: r['estimate']['median_us']/1000
+                               for r in decision['rows'] if r['estimate'] and
+                               r['estimate']['status'] == 'known'}
+            result = dict(family=identity, shape=list(shape), strides=list(strides), path=choice,
+                          implementation_id=ids[choice], wire_bytes=wires[choice],
+                          resource_state=states[choice], context=context, reason=reason,
+                          predicted_ms=predictions, cost_decision=decision, exclusions=excluded,
+                          unprofiled_paths=[p for p in eligible if p not in predictions and p not in excluded])
+            with self._lock:
+                if self._cached_profile is profile:
+                    self._predictions[lookup] = result
+                    while len(self._predictions) > self.capacity:
+                        self._predictions.popitem(last=False)
+        record = dict(result, cache_hit=hit)
+        with self._lock:
+            self._last = record
+            self._counts[f"{record['path']}:{record['reason']}"] += 1
+        return record['path'], key, record
+
+    def succeeded(self, decision, runtime):
+        choice, key, record = decision
+        # AUTO may have created its owner during this call.
+        _, epoch, retained = runtime.placement_configuration()
+        if self._shared and key[-1] != epoch:
+            return
+        key = (*key[:-1], epoch)
+        stamp = None
+        if self._shared and retained and choice.startswith('sym'):
+            stamp = runtime.placement_capacity(record['implementation_id'].startswith('typed.v1/'))
+        with self._lock:
+            self._seen[key,choice] = stamp
             self._seen.move_to_end((key,choice))
             while len(self._seen) > self.capacity:
                 self._seen.popitem(last=False)

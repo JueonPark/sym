@@ -90,6 +90,27 @@ void registerCostEvaluatorBindings(py::module_ &m) {
            "lower_us"_a, "median_us"_a, "upper_us"_a,
            "components_us"_a = py::dict(), "paired"_a = py::none());
 
+  py::class_<PlacementRow>(m, "PlacementRow")
+      .def(py::init<std::string, std::string, uint64_t,
+                    std::optional<std::string>, uint64_t>(),
+           "id"_a, "state"_a, "wire_bytes"_a, "exclusion"_a = py::none(),
+           "device_bytes"_a = 0);
+  py::class_<PlacementBinding>(m, "PlacementBinding")
+      .def(py::init<std::string, std::string>(), "plan"_a, "target"_a)
+      .def("context", &PlacementBinding::context, "state"_a, "wire_bytes"_a)
+      .def(
+          "select",
+          [](const PlacementBinding &binding, const std::string &incumbent,
+             const std::vector<PlacementRow> &rows,
+             const std::vector<CompletedCost> &evidence, double floor,
+             double relative) {
+            return decisionReport(
+                binding.select(incumbent, rows, evidence, {floor, relative}));
+          },
+          "incumbent"_a, "rows"_a, "evidence"_a, py::kw_only(),
+          "min_saving_us"_a = SavingsPolicy{}.minSavingUs,
+          "relative_margin"_a = SavingsPolicy{}.relativeMargin);
+
   py::class_<TypedCosts>(m, "TypedCosts")
       .def(py::init([](std::string target, std::string state,
                        std::vector<CompletedCost> evidence, double floor,

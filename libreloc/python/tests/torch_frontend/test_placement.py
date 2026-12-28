@@ -25,6 +25,8 @@ class Runtime:
     epoch = 0
     def _require_open(self):
         pass
+    def placement_capacity(self, typed):
+        return ()
     def placement_configuration(self):
         return {}, self.epoch, True
 
@@ -230,3 +232,187 @@ def test_automatic_profile_uses_live_values_and_composes_with_inductor(cuda_devi
             compiled(x)
     finally:
         backend.close()
+
+
+def bounded(r, path, lo, mid, hi, *, state='cold', n=8):
+    row = next(row for row in observations(r, path)
+               if row['resource_state'] == state and row['shape'][0] == n)
+    return dict(row, lower_ms=lo/1000, completed_ms=mid/1000, upper_ms=hi/1000,
+                implementation_id=f'placement.v1/{r.direction}/{path}', evidence_id=path+'-'+state)
+
+
+def test_shared_placement_uses_exact_intervals_and_conservative_reference(monkeypatch):
+    monkeypatch.setattr(placement, 'hardware', lambda *a, **kw: {'gpu': 'here'})
+    r, runtime = recipe(), Runtime()
+    cpu = bounded(r, 'native', 100, 110, 120)
+    gpu = bounded(r, 'torch_gpu', 60, 70, 80)
+
+    def profile(*rows):
+        return PlacementProfile(hardware={'gpu': 'here'}, execution={}, observations=rows)
+
+    policy = PlacementPolicy(profile(cpu, gpu), evaluator='shared', context=CONTEXT)
+
+    def choose(n=8):
+        return policy.choose(SimpleNamespace(recipe=r), torch.zeros(n, 8), 'cuda:0', runtime)
+
+    path, _, record = choose()
+    assert path == 'torch_gpu' and record['reason'] == 'profitable'
+    assert record['implementation_id'] == 'placement.v1/h2d/torch_gpu'
+    assert record['cost_decision']['comparison']['saving_lower_us'] == pytest.approx(20)
+    assert record['predicted_ms'] == {'native': .11, 'torch_gpu': .07}
+    assert choose()[2]['cache_hit']
+    policy.profile = profile(cpu, dict(gpu, upper_ms=.09))
+    assert choose()[0] == 'native' and choose()[2]['reason'] == 'insufficient_gain'
+    policy.profile = profile(cpu, gpu, bounded(r, 'native', 200, 210, 220, n=32),
+                             bounded(r, 'torch_gpu', 60, 70, 80, n=32))
+    assert choose(16)[2]['reason'] == 'baseline_cost_unknown'
+    for bad in (dict(gpu, wire_bytes=128), dict(gpu, implementation_id='old'),
+                dict(gpu, resource_state='warm'), observations(r, 'torch_gpu')[0]):
+        policy.profile = profile(cpu, bad)
+        assert choose()[2]['reason'] == 'no_priced_candidate'
+    policy.profile = profile(cpu, gpu, gpu)
+    decision = choose()[2]['cost_decision']
+    assert decision['reason'] == 'no_priced_candidate'
+    assert any(row['estimate'] == {'status': 'unknown', 'reason': 'ambiguous_evidence'}
+               for row in decision['rows'])
+    policy.profile = profile(gpu)
+    assert choose()[2]['reason'] == 'baseline_cost_unknown'
+    with policy.force('torch_cpu'):
+        assert choose()[2]['reason'] == 'forced'
+
+
+def test_shared_warmth_does_not_cross_owner_clear_during_execution(monkeypatch):
+    monkeypatch.setattr(placement, 'hardware', lambda *a, **kw: {})
+    r, runtime = recipe(), Runtime()
+    policy = PlacementPolicy(evaluator='shared')
+    args = SimpleNamespace(recipe=r), torch.zeros(8, 8), 'cuda:0', runtime
+    cold = policy.choose(*args)
+    runtime.epoch += 1
+    policy.succeeded(cold, runtime)
+    fresh = policy.choose(*args)
+    assert fresh[2]['resource_state'] == 'cold'
+    policy.succeeded(fresh, runtime)
+    assert policy.choose(*args)[2]['resource_state'] == 'warm'
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize('direction', ['h2d', 'd2h'])
+def test_shared_placement_routes_one_typed_id_and_tracks_capacity(cuda_device, direction, monkeypatch):
+    from reloc_torch import TransferResources, dispatch
+    monkeypatch.setattr(placement, 'hardware', lambda *a, **kw: {'gpu': 'here'})
+    policy = PlacementPolicy(evaluator='shared', context=CONTEXT)
+    resources = TransferResources()
+    backend = RelocBackend(placement=policy, transfer_resources=resources,
+                           transfer_options={'pinning': 'pageable'})
+    target = cuda_device if direction == 'h2d' else 'cpu'
+    fn = lambda x: x.t().contiguous().half().to(target)
+    run = torch.compile(fn, backend=backend, dynamic=True, fullgraph=True)
+    label = 'cuda_relocate_f32' if direction == 'h2d' else 'cuda_stages_then_cpu@1'
+    expected_id = f'typed.v1/{direction}/{label}'
+    r = recipe(True, direction)
+    rows = [bounded(r, 'torch_cpu', 100, 110, 120, state=s, n=32) for s in ('cold', 'warm')]
+    rows += [dict(bounded(r, 'sym_gpu', 50, 60, 70, state=s, n=32),
+                  implementation_id=expected_id) for s in ('cold', 'warm')]
+    original = dispatch.prepare_typed_transfer
+    routed = []
+
+    def capture(*args, **kwargs):
+        routed.append(kwargs['implementation'])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, 'prepare_typed_transfer', capture)
+    try:
+        with torch.no_grad(), torch.cuda.stream(torch.cuda.Stream(device=cuda_device)):
+            x = torch.randn(32, 8, device='cpu' if direction == 'h2d' else cuda_device)
+            torch.testing.assert_close(run(x), fn(x))
+            execution = backend.runtime.placement_configuration()[0]
+            policy.profile = PlacementProfile(hardware={'gpu': 'here'}, execution=execution,
+                                              observations=rows)
+            for state in ('cold', 'warm', 'warm'):
+                torch.testing.assert_close(run(x), fn(x))
+                last = policy.stats()['last']
+                assert last['implementation_id'] == expected_id
+                assert last['resource_state'] == state
+                assert last['reason'] == 'profitable'
+                selected = next(row for row in last['cost_decision']['rows'] if row['id'] == expected_id)
+                assert selected['device_bytes'] == (2048 if direction == 'h2d' else 512)
+            assert last['cache_hit']
+            assert routed == [expected_id]*3
+            assert backend.stats()['dispatches'] == {label: 3}
+            large = torch.randn(4096, 8, device=x.device)
+            with policy.force('sym_gpu'):
+                torch.testing.assert_close(run(large), fn(large))
+            assert policy.stats()['last']['resource_state'] == 'cold'
+            torch.testing.assert_close(run(x), fn(x))
+            assert policy.stats()['last']['resource_state'] == 'cold'
+            resources.clear()
+            torch.testing.assert_close(run(x), fn(x))
+            assert policy.stats()['last']['resource_state'] == 'cold'
+            assert not backend.stats()['fallbacks']
+    finally:
+        backend.close()
+        resources.close()
+
+
+def test_shared_profile_guards_pin_settings_load_and_measured_target(monkeypatch):
+    machine, context, runtime, r = {'gpu': 'A'}, dict(CONTEXT), Runtime(), recipe()
+    monkeypatch.setattr(placement, 'hardware', lambda *a, **kw: dict(machine))
+    execution = {'pinning': 'pageable'}
+    runtime.placement_configuration = lambda: (dict(execution), 0, False)
+    profile = PlacementProfile(hardware=machine, execution=execution, observations=[
+        bounded(r, 'native', 100, 110, 120), bounded(r, 'torch_cpu', 60, 70, 80)])
+    policy = PlacementPolicy(profile, context=lambda: context, evaluator='shared')
+
+    def choose():
+        return policy.choose(SimpleNamespace(recipe=r), torch.zeros(8, 8), 'cuda:0', runtime)[2]
+
+    assert choose()['path'] == 'torch_cpu'
+    context['gpu_load'] = 'busy'
+    assert choose()['reason'] == 'baseline_cost_unknown'
+    context['gpu_load'] = 'idle'
+    execution['pinning'] = 'pinned'
+    assert choose()['reason'] == 'profile_execution_mismatch'
+    execution['pinning'] = 'pageable'
+    machine['gpu'] = 'B'
+    assert choose()['reason'] == 'profile_hardware_mismatch'
+    # Retagging a public metadata dictionary must not authorize a stale cached result.
+    profile.hardware.update(machine)
+    assert choose()['reason'] == 'profile_hardware_mismatch'
+
+
+@pytest.mark.gpu
+def test_shared_placement_rejects_known_typed_scratch_overflow_before_launch(cuda_device, compiler):
+    from reloc_torch import TransferResources
+    from reloc_torch.runtime import TransportAdapter
+    compiled = compiler.compile(recipe(True))
+    with TransferResources(max_typed_live_bytes=512) as resources:
+        runtime = TransportAdapter(transfer_resources=resources)
+        policy = PlacementPolicy(evaluator='shared')
+        with pytest.raises(ValueError, match='not qualified'), policy.force('sym_gpu'):
+            policy.choose(compiled, torch.zeros(32, 8), cuda_device, runtime)
+        assert resources.stats()['typed']['requests'] == 0
+        assert runtime.placement_configuration()[0]['resource_limits']['max_typed_live_bytes'] == 512
+
+
+@pytest.mark.gpu
+def test_shared_single_slot_replacement_invalidates_warm_path(cuda_device):
+    from reloc_torch import TransferResources
+
+    policy = PlacementPolicy(evaluator='shared')
+    with TransferResources(max_typed_contexts=1) as resources:
+        backend = RelocBackend(placement=policy, transfer_resources=resources,
+                               transfer_options={'pinning': 'pageable', 'gather_threads': 8})
+        fn = lambda x: x.t().contiguous().half().to(cuda_device)
+        run = torch.compile(fn, backend=backend, fullgraph=True, dynamic=True)
+        try:
+            with torch.no_grad():
+                x = torch.randn(512, 256)
+                states = []
+                for path in ('sym_cpu', 'sym_cpu', 'sym_gpu', 'sym_cpu'):
+                    with policy.force(path):
+                        torch.testing.assert_close(run(x), fn(x))
+                    states.append(policy.stats()['last']['resource_state'])
+                assert resources.stats()['typed']['evictions'] > 0
+                assert states == ['cold', 'warm', 'cold', 'cold']
+        finally:
+            backend.close()

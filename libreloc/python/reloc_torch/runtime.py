@@ -406,6 +406,8 @@ class TransportAdapter:
         self._transfer_options = _transfer_configuration(transfer_resources, transfer_options)
         self._owns_resources = transfer_resources is AUTO
         self.placement = placement
+        # Stable through AUTO materialization, unique even after an adapter dies.
+        self._placement_owner = object()
         self._resources = None if self._owns_resources else transfer_resources
         self._pid = os.getpid()
         self._lock = threading.Lock()
@@ -498,7 +500,21 @@ class TransportAdapter:
             options['gather_pool_threads'] = pool.threads
         generation = resources.native.stats()['generation'] if resources is not None else 0
         return dict(options=options, resource_limits=limits, retained=retained,
-                    completion='blocking'), (id(resources), generation), retained
+                    completion='blocking'), (self._placement_owner, generation), retained
+
+    def placement_capacity(self, typed):
+        """Invalidate observed reuse after growth, replacement or eviction."""
+        with self._lock:
+            resources = self._resources
+        if resources is None:
+            return None
+        if typed:
+            stats = resources.native_typed.stats()
+            return tuple(stats[k] for k in ('context_creations', 'evictions', 'device_allocations',
+                                             'host_allocations', 'frees', 'retained_bytes'))
+        stats = resources.native.stats()
+        return tuple(stats[k] for k in ('growths', 'evictions', 'staging_allocations',
+                                         'staging_frees', 'retained_allocated_bytes'))
 
     def preflight(self, compiled, src, device, *, non_blocking=False, parameters=None, index=None, implementation=""):
         self._require_open()
@@ -704,8 +720,8 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
                 entry.diagnostics.record_execution("torch", fx_region=entry.fx_region)
                 return result
             if typed:
-                options['implementation'] = ('cpu_reference' if path == 'sym_cpu' else
-                                             gpu_implementation(entry.compiled.recipe))
+                options['implementation'] = decision[2].get('implementation_id') or (
+                    'cpu_reference' if path == 'sym_cpu' else gpu_implementation(entry.compiled.recipe))
         if entry.indexed:
             if not isinstance(entry.runtime, TransportAdapter):
                 return _fallback(entry, src, symbols, 'indexed_runtime_unavailable', promised, parameters)
