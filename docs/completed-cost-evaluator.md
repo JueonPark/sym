@@ -146,3 +146,75 @@ There is no decision cache. Snapshots retain the latest 128 decisions and
 an eviction count. Older live graphs still update aggregate totals.
 
 See the [held-out replay and limitations](../bench/issue401/SHADOW.md).
+
+## Apply a static D2H decision
+
+Use `d2h_admission` for an explicit opt-in on the blocking CUDA FP16
+to pageable CPU byte chain. Omit it to retain compatibility. The backend
+rejects combining admission with `d2h_shadow`. Both modes accept the same
+profile and declared workload. Only admission acts on the comparison.
+
+```python
+import torch
+from reloc_torch import D2HAdmission, D2HPolicy, RelocBackend
+from reloc_torch.d2h_profile import D2HProfile
+
+# Use evidence fitted on this build and machine.
+profile = D2HProfile.load(path, sha256=expected_sha256)
+config = D2HAdmission(profile=profile, state="warm", context="isolated_inference")
+backend = RelocBackend(compute_backend="inductor", d2h_admission=config,
+                       d2h_policy=D2HPolicy(max_device_bytes=96 << 20))
+try:
+    with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+        run = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
+        result = run(x)
+    print(backend.stats()["d2h_admission"])
+finally:
+    backend.close()
+```
+
+Declare `warm` only when evaluating repeated use. The default state is
+`cold`, which includes setup and first use. The state applies to the
+whole specialization. The backend never changes the graph after counting
+calls. `isolated_inference` declares the same static workload described
+above. The default context is unknown. The profile must match the
+unchanged graph and current target exactly.
+
+| Condition | Result |
+|---|---|
+| Missing or stale evidence, unknown fusion context, tie, or insufficient conservative gain | Keep the original region for Inductor. No D2H op or registration is created. |
+| Profitable verified implementation | Resolve its ID against the eligible catalog, then register that single implementation. |
+| Explicit `force_cut` | Bypass profitability for diagnostics and use the existing forced selection within the provider, pinning and byte limits. Keep FX when no row fits. |
+| Artifact verification fails | Reject it before consulting the decision cache. Record a fold failure. |
+| A live input or environment guard fails | Execute the saved region once before any submission and record a runtime fallback. |
+| An execution error occurs after possible submission | Propagate the error without retry. |
+
+### Lifetime and diagnostics
+
+The per-backend LRU for admission decisions and the artifact cache each use
+`cache_capacity`. The decision key includes the verified plan digest, graph
+and execution context, device and dense binding, target digest, provider
+revisions and availability, pinning and budgets, cost state, profile digest
+and resource generation. It stores no tensor references. Recompilation
+checks the current catalog and target before reusing a proposal. A hit
+skips rebuilding cost evidence and reranking. Each registration still has
+its own decision ID. An existing graph keeps its chosen row across eviction.
+
+The usual source guards run on every call. Additional checks cover device,
+runtime capability, resource generation, required provider, and, for
+calibrated rows, inference mode, stream class, Torch threads and affinity.
+These checks run before the first stage. The download uses private scratch
+and ephemeral host buffers. There is no shared slot to reserve. The byte
+limits apply to Sym's per-invocation allocations and do not limit intact
+Inductor or the entire process. Recompile for a different profile, workload
+or resource generation. A runtime fallback cannot restore lost fusion.
+
+`stats()["d2h_admission"]` reports LRU size and evictions. After a decision
+it includes lookups, decline counts by reason and the most recent 128
+decisions with separate observations. `stats()["fallbacks"]` counts calls
+that actually ran a saved region. A declined isolated graph has zero
+`live_handles`, `replaced_regions` and `folded_executions`.
+
+The [local evaluation](../bench/issue401/ADMISSION.md) keeps the transparent
+Torch experiment outside the candidate catalog. Default promotion remains
+a separate decision.

@@ -14,6 +14,10 @@ synthetic inputs and keeps these three historical shapes out of fitting.
 The [shadow evaluation](SHADOW.md) uses the reserved test split and checks
 the actual dispatches against compatibility mode for [#407](https://github.com/JueonPark/sym/issues/407).
 
+The [admission study](ADMISSION.md) measures retained and replaced graphs,
+Real-ESRGAN request latency and the separate transparent Torch experiment for
+[#408](https://github.com/JueonPark/sym/issues/408).
+
 ## Download and verify the recorded run
 
 The [#401 Artifacts Wiki](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-401)

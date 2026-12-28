@@ -22,6 +22,11 @@ finally:
     backend.close()
 ```
 
+The example uses the compatibility heuristic. See
+[shadow observation](completed-cost-evaluator.md#observe-the-heuristic-in-torch)
+and [opt-in graph admission](completed-cost-evaluator.md#apply-a-static-d2h-decision)
+for comparing the original graph to verified implementations.
+
 ## Eligibility and semantics
 
 The region starts at a plain CUDA FP16 graph input with positive static
