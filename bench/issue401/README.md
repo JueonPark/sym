@@ -21,6 +21,9 @@ Real-ESRGAN request latency and the separate transparent Torch experiment for
 The [typed H2D study](TYPED.md) compares equal-wire implementations and
 checks CPU fallback on held-out shapes for [#409](https://github.com/JueonPark/sym/issues/409).
 
+The [completed placement study](PLACEMENT.md) compares the four eligible
+placement paths with the original eager FX graph for [#409](https://github.com/JueonPark/sym/issues/409).
+
 ## Download and verify the recorded run
 
 The [#401 Artifacts Wiki](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-401)
