@@ -90,4 +90,40 @@ TEST(CostEvaluator, CompletedTimeOwnsItsComponents) {
   EXPECT_EQ(std::get<UnknownCost>(estimate(context, cost.rowId, {cost})).reason,
             "no_matching_evidence");
 }
+TEST(CostEvaluator, PlacementUsesEachRowsWireAndState) {
+  PlacementBinding binding{"transpose-32x8", "machine-1"};
+  std::vector<PlacementRow> rows{{"cpu", "warm", 512},
+                                 {"gpu", "cold", 1024},
+                                 {"other", "warm", 1024, "unsupported"}};
+  auto cpu = binding.context("warm", 512);
+  auto gpu = binding.context("cold", 1024);
+  std::vector<CompletedCost> evidence{
+      {cpu, "cpu", "cpu-run", 100, 110, 120},
+      {gpu, "gpu", "gpu-run", 60, 70, 80},
+      {binding.context("warm", 1024), "other", "other-run", 1, 2, 3}};
+  auto choose = [&] { return binding.select("cpu", rows, evidence); };
+  auto picked = choose();
+  EXPECT_EQ(picked.selectedId, "gpu");
+  EXPECT_EQ(picked.reason, "profitable");
+  ASSERT_TRUE(picked.comparison);
+  EXPECT_EQ(picked.comparison->savingLowerUs, 20);
+  EXPECT_EQ(picked.rows.back().exclusion, "unsupported");
+  EXPECT_FALSE(picked.rows.back().cost);
+  rows[1].wireBytes = 512;
+  EXPECT_EQ(choose().reason, "no_priced_candidate");
+  rows[1].wireBytes = 1024;
+  rows[1].state = "warm";
+  EXPECT_EQ(choose().selectedId, "cpu");
+  rows[1].state = "cold";
+  evidence[1].upperUs = 90;
+  EXPECT_EQ(choose().reason, "insufficient_gain");
+  rows[0].state = "cold";
+  EXPECT_EQ(choose().reason, "baseline_cost_unknown");
+  rows[0].exclusion = "unsupported";
+  EXPECT_THROW(choose(), std::invalid_argument);
+  rows[0].exclusion.reset();
+  rows.push_back(rows[1]);
+  EXPECT_THROW(choose(), std::invalid_argument);
+}
+
 } // namespace

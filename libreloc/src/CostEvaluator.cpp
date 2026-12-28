@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -128,6 +129,48 @@ void compare(ImplementationDecision &decision, const SavingsPolicy &policy,
 }
 
 } // namespace
+
+CostContext PlacementBinding::context(const std::string &state,
+                                      uint64_t wireBytes) const {
+  return {plan,
+          "placement.v1/" + std::to_string(wireBytes),
+          "completed_placement",
+          target,
+          state,
+          true};
+}
+
+ImplementationDecision
+PlacementBinding::select(const std::string &incumbent,
+                         const std::vector<PlacementRow> &rows,
+                         const std::vector<CompletedCost> &evidence,
+                         const SavingsPolicy &policy) const {
+  validate(policy);
+  ImplementationDecision result;
+  std::set<std::string> ids;
+  bool found = false;
+  for (const auto &row : rows) {
+    if (!known(row.id) || !ids.insert(row.id).second || !row.wireBytes)
+      throw std::invalid_argument("invalid or duplicate placement row");
+    RowAssessment assessment{row.id, row.deviceBytes, 0, row.exclusion,
+                             std::nullopt};
+    if (!row.exclusion) {
+      assessment.cost =
+          estimate(context(row.state, row.wireBytes), row.id, evidence);
+      if (row.id == incumbent) {
+        result.baseline = *assessment.cost;
+        found = true;
+      }
+    }
+    result.rows.push_back(std::move(assessment));
+  }
+  if (!found)
+    throw std::invalid_argument("placement requires an eligible incumbent");
+  compare(result, policy, incumbent);
+  if (!result.selectedId)
+    result.selectedId = incumbent;
+  return result;
+}
 
 // Serialize the semantic binding, never addresses, live views or timing advice.
 // Length prefixes distinguish dimensions, postfix streams and parameter names.

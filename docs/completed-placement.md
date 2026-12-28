@@ -18,6 +18,62 @@ compiled = torch.compile(model, backend=backend)
 print(backend.stats()["placement"])
 ```
 
+### Shared evaluator (opt-in)
+
+Pass `evaluator="shared"` to `PlacementPolicy` to compare exact observations
+with the [native completed-cost evaluator](completed-cost-evaluator.md).
+The default `"legacy"` keeps the interpolating policy below. Both choose
+an implementation of an already admitted blocking region. Only the
+compiler can decide whether to keep FX intact before rewriting.
+
+The shared policy takes the same profile format. Each measured row needs
+four additional fields. For a given path, obtain `implementation_id`,
+`wire_bytes`, `resource_state`, shape, strides, family and context from
+`policy.stats()["last"]` after a successful forced call. For example,
+given a matching set of independent process medians in milliseconds,
+
+```python
+from statistics import median
+
+record = policy.stats()["last"]
+row = {k: record[k] for k in (
+    "family", "shape", "strides", "context", "resource_state",
+    "wire_bytes", "path", "implementation_id")}
+row.update(evidence_id=sample_id, lower_ms=min(times_ms),
+           completed_ms=median(times_ms), upper_ms=max(times_ms))
+```
+
+Use an evaluator configured as `"shared"` for these forced measurements.
+Calibrate the incumbent too. For layouts it is the saved `native` region.
+For casts it is the controlled `torch_cpu` replay. A median alone gives
+no interval. Missing, duplicate, mismatched or invalid measurements cannot
+win. Shape interpolation is disabled in this mode. The C++ comparison
+uses microseconds and requires the incumbent lower bound minus the best
+alternative's upper bound to exceed both 10 µs and 5% of the incumbent
+lower bound. The [study and replay](../bench/issue401/PLACEMENT.md)
+show how to build and check these profiles.
+
+The binding checks the current hardware, execution configuration and load
+context. On systems without PCI locality data, shared mode records missing
+NUMA fields as null and requires the same values on replay. Profile metadata
+accessors return copies. Replace `policy.profile` to install new evidence.
+The bounded cache distinguishes device, shape, strides, context, owner,
+generation and each path's reuse state. Growth, eviction or replacement of
+Sym scratch invalidates observed Sym reuse. A successful call spanning a
+resource clear cannot warm the new generation.
+
+Torch and layout routes use `placement.v1/<direction>/<path>`. Typed Sym
+routes use the [qualified typed ID](runtime-dispatch.md#opt-in-to-completed-costs-for-typed-v1)
+and pass it directly to dispatch. Device temporaries exceeding a context's
+share of the typed live limit exclude that implementation even when forced.
+This check is a lower bound on required scratch. Staging, pinning, worker
+availability and final reservation remain the allocator's responsibility.
+The diagnostic `cost_decision` contains the interval comparison, row
+exclusions and evidence IDs. `cache_hit` and `implementation_id` identify
+the lookup result. Forced and incompatible-profile calls skip pricing.
+
+### Scheduling context
+
 The context must describe the application's scheduling state. Use `unknown`
 when the application cannot establish idle/busy status. An idle profile must
 not be applied to known contention. `overlap` distinguishes `none`, `cpu_h2d`
@@ -73,7 +129,7 @@ streams/buffers and completion semantics form a separate execution fingerprint.
 This keeps placement separate from [pinning allocation](pinning-cost-model.md).
 No hardware profile is silently transferred to a different device or build.
 
-Interpolation uses up to four nearby shapes in log2 extent space, bounded by
+Legacy interpolation uses up to four nearby shapes in log2 extent space, bounded by
 measured per-axis minima/maxima and a maximum nearest distance of two. No
 extrapolation is allowed. Only compatible wire representations are compared.
 Selection requires coverage for the conservative Torch alternative; missing
