@@ -88,8 +88,11 @@ def measure(shape, scale, original, *, seed, samples, extra=None):
             if name != BASELINE:
                 report = backend.stats()["d2h_bytes"]
                 chosen = report["selected"]
-                if name in extra and chosen:
-                    row.update(chosen)
+                if name in extra:
+                    if chosen is None and "d2h_admission" in backend.stats():
+                        continue
+                    if chosen:
+                        row.update(chosen)
                 if (report["original_cut"] != original or not chosen or chosen["reason"] or
                         any(chosen[k] != row[k] for k in ("implementation", "cut", "wire_dtype",
                                                          "expected_bytes", "device_bytes", "pinned_bytes"))):
@@ -107,9 +110,11 @@ def measure(shape, scale, original, *, seed, samples, extra=None):
                 _check(name, result, expected)
                 del result
         for name, backend in backends.items():
-            arms[name].update(_check_execution(name, backend, samples + 2, arms[name]))
             if name in extra:
                 arms[name].update(backend.observation())
+                if arms[name].get("intact"):
+                    continue
+            arms[name].update(_check_execution(name, backend, samples + 2, arms[name]))
     return dict(shape=list(shape), strides=list(source.stride()), scale=scale, original_cut=original,
                 graph=graph, plan_hex=artifact.plan.hex(), seed=seed, arms=arms, order=order,
                 output_sha256=hashlib.sha256(expected.numpy().tobytes()).hexdigest())

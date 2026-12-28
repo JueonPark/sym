@@ -139,6 +139,7 @@ class RelocBackend:
         placement=None,
         d2h_policy=None,
         d2h_shadow=None,
+        d2h_admission=None,
         prepared_execution=False,
         consumer_layout=False,
     ):
@@ -167,6 +168,15 @@ class RelocBackend:
             from .d2h_shadow import D2HShadow
             if not isinstance(d2h_shadow, D2HShadow):
                 raise TypeError("d2h_shadow must be a D2HShadow or None")
+        self._d2h_cache = None
+        if d2h_admission is not None:
+            from .d2h_admission import D2HAdmission, DecisionCache
+            if not isinstance(d2h_admission, D2HAdmission):
+                raise TypeError("d2h_admission must be D2HAdmission or None")
+            if d2h_shadow is not None:
+                raise ValueError("D2H admission and shadow are mutually exclusive")
+            self._d2h_cache = DecisionCache(cache_capacity)
+        self._d2h_admission = d2h_admission
         self._d2h_shadow = d2h_shadow
         self._placement = placement
         from .automatic import normalize_policy
@@ -265,6 +275,8 @@ class RelocBackend:
             decisions = tuple(self._consumer_decisions)
         result["consumer_layout"] = dict(selected=sum(d.selected for d in decisions),
             decisions=[asdict(d) for d in decisions])
+        if self._d2h_cache is not None:
+            result.setdefault("d2h_admission", {})["cache"] = self._d2h_cache.stats()
         result["cache_entries"] = len(self._cache)
         result["cache_rejections"] = self._cache.rejections
         if self._placement is not None:
@@ -499,7 +511,7 @@ class RelocBackend:
                 self.diagnostics.record_exclusion(reason)
                 continue
             try:
-                if self._d2h_shadow is not None and isinstance(candidate.recipe, D2HByteRecipe):
+                if (self._d2h_shadow or self._d2h_admission) and isinstance(candidate.recipe, D2HByteRecipe):
                     compiled, cache = self.compile_recipe(candidate.recipe, _with_status=True)
                 else:
                     compiled = self.compile_recipe(candidate.recipe)
@@ -512,28 +524,41 @@ class RelocBackend:
             if isinstance(candidate.recipe, D2HByteRecipe):
                 from .d2h import choose, triton_available
                 triton = triton_available()
-                selection, rows = choose(
-                    compiled, self._d2h_policy, triton=triton,
-                    pinning=self._transfer_options.get('pinning', 'auto'),
-                    min_pinned_bytes=self._transfer_options.get('min_pinned_bytes'))
-                decision_id = None
-                if self._d2h_shadow is not None:
+                decision_id = guard = None
+                config = self._d2h_admission or self._d2h_shadow
+                if config is not None:
                     from .d2h_shadow import execution_context, isolated_graph
-                    shadow = self._d2h_shadow
                     graph_id = isolated_graph(gm, candidate)
                     source = compat.graph_value(originals[candidate.source])
-                    if source is None and example_inputs and graph_id != "unknown":
-                        source = example_inputs[0]
+                    if source is None and example_inputs:
+                        names = (node.name for node in gm.graph.nodes if node.op == "placeholder")
+                        source = dict(zip(names, example_inputs)).get(candidate.source)
                     source_device = getattr(source, "device", None)
                     execution = execution_context(source_device, self._compute_backend,
-                                                  self._inductor_options, shadow.context)
-                    record = shadow.evaluate(compiled, self._d2h_policy, self._transfer_options,
-                                             triton, selection, rows, graph=graph_id,
-                                             execution=execution, device=source_device, compiler=self.compiler)
-                    decision_id = self.diagnostics.record_shadow(record, cache)
+                                                  self._inductor_options, config.context)
+                if self._d2h_admission is not None:
+                    if graph_id == "unknown":
+                        from .d2h_profile import digest
+                        execution["surrounding_graph"] = digest(gm.code)
+                    record, selection, rows, guard = self._d2h_cache.decide(
+                        config, compiled, self._d2h_policy, self._transfer_options, triton,
+                        graph=graph_id, execution=execution, source=source,
+                        compiler=self.compiler, runtime=self.runtime)
+                    decision_id = self.diagnostics.record_decision(record, cache, admission=True)
+                else:
+                    selection, rows = choose(
+                        compiled, self._d2h_policy, triton=triton,
+                        pinning=self._transfer_options.get('pinning', 'auto'),
+                        min_pinned_bytes=self._transfer_options.get('min_pinned_bytes'))
+                    if self._d2h_shadow is not None:
+                        record = config.evaluate(compiled, self._d2h_policy, self._transfer_options,
+                                                 triton, selection, rows, graph=graph_id,
+                                                 execution=execution, device=source_device, compiler=self.compiler)
+                        decision_id = self.diagnostics.record_shadow(record, cache)
                 self.diagnostics.record_d2h_plan(compiled, selection, rows)
                 if selection is None:
-                    self.diagnostics.record_exclusion('d2h_budget')
+                    if self._d2h_admission is None:
+                        self.diagnostics.record_exclusion('d2h_budget')
                     continue
             if graph is None:
                 graph = copy.deepcopy(gm.graph)
@@ -608,7 +633,8 @@ class RelocBackend:
             elif isinstance(candidate.recipe, D2HByteRecipe):
                 from .ops import D2H_OP
                 entry.d2h_selection = (dict(selection, id=record['heuristic']['id'])
-                                       if decision_id else selection)
+                                       if self._d2h_shadow else selection)
+                entry.d2h_guard = guard
                 entry.d2h_decision_id = decision_id
                 with graph.inserting_before(tail):
                     op_node = graph.call_function(D2H_OP, (root, registration.handle))

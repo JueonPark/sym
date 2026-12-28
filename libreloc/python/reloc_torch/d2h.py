@@ -138,6 +138,12 @@ def execute(entry, x):
                 if actual != stride:
                     return _fallback(entry, x, (), 'source_layout')
                 stride *= size
+        guard = entry.d2h_guard
+        if guard is not None:
+            reason = guard.check(x, entry.runtime)
+            if reason:
+                return _fallback(entry, x, (), reason)
+        # From here on a provider may already have submitted work. Propagate errors.
         row = entry.d2h_selection
         cut = row['cut']
         with torch.cuda.device(x.device):
