@@ -1,8 +1,10 @@
 //===- PyDispatch.cpp - typed dispatch bindings (R3, issue #147) ----------===//
 
 #include "PyDispatch.h"
+#include "PyCostEvaluator.h"
 #include "PyPinning.h"
 
+#include "reloc/CostEvaluator.h"
 #include "reloc/Dispatch.h"
 #include "reloc/DispatchResources.h"
 #include "reloc/GatherPool.h"
@@ -59,9 +61,12 @@ reloc::dispatch::Policy parsePolicy(const std::string &policy) {
                         policy + "'");
 }
 
-py::dict rowDict(const reloc::dispatch::Implementation &row) {
+py::dict rowDict(const reloc::dispatch::Implementation &row,
+                 std::optional<reloc::TransferDirection> direction) {
   py::dict out;
   out["implementation"] = row.label();
+  if (direction)
+    out["id"] = reloc::dispatch::typedId(*direction, row.label());
   out["wire_boundary"] = row.wireBoundary;
   out["wire_result_layout"] = row.wireResultLayout;
   out["wire_bytes"] = row.wireBytes;
@@ -73,6 +78,8 @@ py::dict rowDict(const reloc::dispatch::Implementation &row) {
 py::dict reportDict(const reloc::dispatch::Report &r) {
   py::dict out;
   out["implementation"] = r.implementation;
+  if (!r.implementationId.empty())
+    out["id"] = r.implementationId;
   out["policy"] = r.policy;
   out["placement_reason"] = r.placementReason;
   out["method"] = r.method;
@@ -105,13 +112,16 @@ checkedProgram(const reloc::typed::Program &program) {
   return program;
 }
 
-py::dict capabilityDict(const reloc::dispatch::Capability &capability) {
+py::dict capabilityDict(const reloc::dispatch::Capability &capability,
+                        std::optional<reloc::TransferDirection> direction) {
   py::list eligible, excluded;
   for (const auto &row : capability.eligible)
-    eligible.append(rowDict(row));
+    eligible.append(rowDict(row, direction));
   for (const auto &row : capability.excluded) {
     py::dict entry;
     entry["implementation"] = row.id;
+    if (direction)
+      entry["id"] = reloc::dispatch::typedId(*direction, row.id);
     entry["reason"] = row.reason;
     excluded.append(entry);
   }
@@ -128,9 +138,12 @@ py::dict queryCapability(const Plan &bound, const std::string &direction,
     throw py::value_error("device must be 'host' or 'cuda', got '" + device +
                           "'");
   const auto &program = checkedProgram(bound);
-  auto capability = reloc::dispatch::queryCapability(
-      program, parseDirection(direction), device == "cuda");
-  return capabilityDict(capability);
+  auto dir = parseDirection(direction);
+  auto capability =
+      reloc::dispatch::queryCapability(program, dir, device == "cuda");
+  return capabilityDict(capability, reloc::dispatch::hasTypedId(program)
+                                        ? std::optional{dir}
+                                        : std::nullopt);
 }
 
 template <typename Plan>
@@ -139,7 +152,8 @@ prepareDispatch(const Plan &bound, const reloc::BufferView &source,
                 const reloc::BufferView &destination,
                 const std::string &direction, const std::string &policy,
                 const reloc::costmodel::CostModel *calibration, int threads,
-                const std::string &implementation) {
+                const std::string &implementation,
+                const reloc::costmodel::TypedCosts *completed) {
   if (threads < 1)
     throw py::value_error("threads must be >= 1");
   reloc::dispatch::Options options;
@@ -149,6 +163,7 @@ prepareDispatch(const Plan &bound, const reloc::BufferView &source,
   options.cuda = source.kind == reloc::MemoryKind::Cuda ||
                  destination.kind == reloc::MemoryKind::Cuda;
   options.implementation = implementation;
+  options.completed = completed;
   auto prepared = reloc::dispatch::prepareDispatch(
       bound, source, destination, parseDirection(direction), options);
   if (auto *error = std::get_if<reloc::TransferError>(&prepared))
@@ -438,7 +453,8 @@ template <typename Plan>
 py::dict selectDispatch(const Plan &bound, const std::string &direction,
                         const std::string &device, const std::string &policy,
                         const reloc::costmodel::CostModel *calibration,
-                        int threads, const std::string &implementation) {
+                        int threads, const std::string &implementation,
+                        const reloc::costmodel::TypedCosts *completed) {
   if (device != "host" && device != "cuda")
     throw py::value_error("device must be 'host' or 'cuda', got '" + device +
                           "'");
@@ -450,12 +466,16 @@ py::dict selectDispatch(const Plan &bound, const std::string &direction,
   options.threads = threads;
   options.cuda = device == "cuda";
   options.implementation = implementation;
-  auto selected = reloc::dispatch::selectImplementation(
-      bound, parseDirection(direction), options);
+  options.completed = completed;
+  const auto &program = checkedProgram(bound);
+  auto dir = parseDirection(direction);
+  auto selected = reloc::dispatch::selectImplementation(program, dir, options);
   if (auto *error = std::get_if<reloc::TransferError>(&selected))
     raise(*error);
   const auto &choice = std::get<reloc::dispatch::Selection>(selected);
-  py::dict out = rowDict(choice.row);
+  py::dict out = rowDict(choice.row, reloc::dispatch::hasTypedId(program)
+                                         ? std::optional{dir}
+                                         : std::nullopt);
   out["policy"] = choice.policy;
   out["placement_reason"] = choice.reason;
   return out;
@@ -466,7 +486,8 @@ prepareTemplate(const reloc::TypedBoundPlan &bound,
                 const std::string &direction, const std::string &device,
                 const std::string &policy,
                 const reloc::costmodel::CostModel *calibration, int threads,
-                const std::string &implementation) {
+                const std::string &implementation,
+                const reloc::costmodel::TypedCosts *completed) {
   if (device != "host" && device != "cuda")
     throw py::value_error("device must be 'host' or 'cuda'");
   if (threads < 1)
@@ -477,6 +498,7 @@ prepareTemplate(const reloc::TypedBoundPlan &bound,
   options.threads = threads;
   options.cuda = device == "cuda";
   options.implementation = implementation;
+  options.completed = completed;
   auto prepared = reloc::dispatch::prepareDispatchTemplate(
       bound, parseDirection(direction), options);
   if (auto *error = std::get_if<reloc::TransferError>(&prepared))
@@ -514,6 +536,20 @@ py::dict prefoldSpec(const reloc::TypedBoundPlan &bound) {
 } // namespace
 
 void registerDispatchBindings(py::module_ &m) {
+  m.def(
+      "typed_cost_context",
+      [](const reloc::TypedBoundPlan &bound, const std::string &direction,
+         const std::string &device, const std::string &target,
+         const std::string &state, int threads) {
+        if (device != "cuda" && device != "host")
+          throw py::value_error("device must be 'host' or 'cuda'");
+        return reloc::costmodel::CostContext::forTyped(
+            bound, parseDirection(direction), device == "cuda", threads, target,
+            state);
+      },
+      py::arg("bound"), py::arg("direction"), py::arg("device"), py::kw_only(),
+      py::arg("target"), py::arg("state"), py::arg("threads") = 8,
+      "Exact completed-dispatch identity, including bound parameters.");
   py::class_<reloc::typed::Program>(m, "TypedProgram");
   m.def(
       "prepare_index_select_program",
@@ -572,11 +608,19 @@ void registerDispatchBindings(py::module_ &m) {
             return t.program;
           },
           py::return_value_policy::reference_internal)
-      .def_property_readonly(
-          "capability",
-          [](const Template &t) { return capabilityDict(t.capability); })
+      .def_property_readonly("capability",
+                             [](const Template &t) {
+                               return capabilityDict(t.capability, t.direction);
+                             })
+      .def_property_readonly("cost_decision",
+                             [](const Template &t) -> py::object {
+                               if (!t.selection.decision)
+                                 return py::none();
+                               return typedDecisionReport(
+                                   *t.selection.decision);
+                             })
       .def_property_readonly("selection", [](const Template &t) {
-        py::dict result = rowDict(t.selection.row);
+        py::dict result = rowDict(t.selection.row, t.direction);
         result["policy"] = t.selection.policy;
         result["placement_reason"] = t.selection.reason;
         return result;
@@ -615,6 +659,7 @@ void registerDispatchBindings(py::module_ &m) {
         py::arg("calibration") =
             static_cast<const reloc::costmodel::CostModel *>(nullptr),
         py::arg("threads") = 8, py::arg("implementation") = "",
+        py::arg("completed") = py::none(),
         "Prepare immutable checked arithmetic, capability and selection, "
         "without views or execution state.");
   m.def("prepare_dispatch_from_template", &fromTemplate, py::arg("prepared"),
@@ -848,6 +893,7 @@ void registerDispatchBindings(py::module_ &m) {
         py::arg("calibration") =
             static_cast<const reloc::costmodel::CostModel *>(nullptr),
         py::arg("threads") = 8, py::arg("implementation") = "",
+        py::arg("completed") = py::none(),
         "Pure selection without buffers: the row the policy picks for this "
         "program, direction and device end, with 'policy' and "
         "'placement_reason'. A bridge fixes the row here and forces exactly "
@@ -858,6 +904,7 @@ void registerDispatchBindings(py::module_ &m) {
         py::arg("calibration") =
             static_cast<const reloc::costmodel::CostModel *>(nullptr),
         py::arg("threads") = 8, py::arg("implementation") = "",
+        py::arg("completed") = py::none(),
         "Pure selection without buffers: the row the policy picks for this "
         "program, direction and device end, with 'policy' and "
         "'placement_reason'. A bridge fixes the row here and forces exactly "
@@ -868,6 +915,7 @@ void registerDispatchBindings(py::module_ &m) {
         py::arg("calibration") =
             static_cast<const reloc::costmodel::CostModel *>(nullptr),
         py::arg("threads") = 8, py::arg("implementation") = "",
+        py::arg("completed") = py::none(),
         "Validate the typed program and both dense views, enumerate the "
         "eligible rows and select one: policy 'original_cpu' forces the CPU "
         "reference pipeline, 'auto' consults `calibration` when given and "
@@ -880,6 +928,7 @@ void registerDispatchBindings(py::module_ &m) {
         py::arg("calibration") =
             static_cast<const reloc::costmodel::CostModel *>(nullptr),
         py::arg("threads") = 8, py::arg("implementation") = "",
+        py::arg("completed") = py::none(),
         "Validate the typed program and both dense views, enumerate the "
         "eligible rows and select one: policy 'original_cpu' forces the CPU "
         "reference pipeline, 'auto' consults `calibration` when given and "

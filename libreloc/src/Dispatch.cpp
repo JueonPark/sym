@@ -7,6 +7,7 @@
 #include "reloc/Ablation.h"
 
 #include "reloc/ChunkSchedule.h"
+#include "reloc/CostEvaluator.h"
 #include "reloc/GatherPool.h"
 #include "reloc/PinnedBufferPool.h"
 #include "reloc/Pipeline.h"
@@ -28,6 +29,12 @@
 
 namespace reloc {
 namespace dispatch {
+
+std::string typedId(TransferDirection direction, const std::string &label) {
+  return (direction == TransferDirection::HostToDevice ? "typed.v1/h2d/"
+                                                       : "typed.v1/d2h/") +
+         label;
+}
 
 std::string Implementation::label() const {
   if (id == kCpuStagesCudaStages || id == kCudaStagesThenCpu)
@@ -1117,10 +1124,13 @@ std::optional<TransferError> executeCuda(DispatchRequest &request,
 // Selection.
 //===----------------------------------------------------------------------===//
 
-const Implementation *findRow(const Capability &capability,
-                              const std::string &label) {
+const Implementation *
+findRow(const Capability &capability, const std::string &label,
+        std::optional<TransferDirection> direction = std::nullopt) {
+  const bool scoped = direction && label.compare(0, 6, "typed.") == 0;
   for (const Implementation &row : capability.eligible)
-    if (row.label() == label)
+    if (scoped ? typedId(*direction, row.label()) == label
+               : row.label() == label)
       return &row;
   return nullptr;
 }
@@ -1145,14 +1155,18 @@ struct Choice {
   const Implementation *row = nullptr;
   std::string policy;
   std::string reason;
+  std::shared_ptr<const costmodel::ImplementationDecision> decision;
 };
 
 std::variant<Choice, TransferError> select(const Program &program,
+                                           TransferDirection direction,
                                            const Capability &capability,
                                            const Options &options) {
   Choice out;
   if (!options.implementation.empty()) {
-    out.row = findRow(capability, options.implementation);
+    out.row =
+        findRow(capability, options.implementation,
+                hasTypedId(program) ? std::optional{direction} : std::nullopt);
     if (out.row == nullptr)
       return fail("implementation_unavailable",
                   "row '" + options.implementation +
@@ -1169,6 +1183,26 @@ std::variant<Choice, TransferError> select(const Program &program,
     out.row = reference;
     out.policy = "original_cpu";
     out.reason = "forced";
+    return out;
+  }
+  if (options.completed) {
+    if (options.model)
+      return fail("invalid_options",
+                  "completed costs and A/B calibration are mutually exclusive");
+    if (!hasTypedId(program))
+      return fail("invalid_options",
+                  "completed dispatch requires a typed v1 program");
+    auto decision =
+        costmodel::selectTyped(program.plan, direction, options.cuda,
+                               options.threads, capability, *options.completed);
+    out.row = findRow(capability, *decision.selectedId, direction);
+    if (!out.row)
+      return fail("implementation_unavailable",
+                  "selected typed ID is not eligible");
+    out.policy = "completed";
+    out.reason = decision.reason;
+    out.decision = std::make_shared<const costmodel::ImplementationDecision>(
+        std::move(decision));
     return out;
   }
   out.policy = "auto";
@@ -1234,6 +1268,8 @@ DispatchRequest makeRequest(const Program &program, const BufferView &source,
   request.selected = choice.row;
   Report &report = request.report;
   report.implementation = choice.row.label();
+  if (hasTypedId(program))
+    report.implementationId = typedId(direction, report.implementation);
   report.policy = choice.policy;
   report.placementReason = choice.reason;
   report.method = choice.row.method;
@@ -1576,11 +1612,11 @@ std::variant<Selection, TransferError>
 selectImplementation(const Program &program, TransferDirection direction,
                      const Options &options) {
   Capability capability = queryCapability(program, direction, options.cuda);
-  auto selected = select(program, capability, options);
+  auto selected = select(program, direction, capability, options);
   if (auto *error = std::get_if<TransferError>(&selected))
     return *error;
   const Choice &choice = std::get<Choice>(selected);
-  return Selection{*choice.row, choice.policy, choice.reason};
+  return Selection{*choice.row, choice.policy, choice.reason, choice.decision};
 }
 
 std::variant<DispatchRequest, TransferError>
@@ -1618,11 +1654,12 @@ prepareDispatchTemplate(const TypedBoundPlan &bound,
   DispatchTemplate result;
   result.program = std::get<Program>(std::move(program));
   result.capability = queryCapability(result.program, direction, options.cuda);
-  auto selected = select(result.program, result.capability, options);
+  auto selected = select(result.program, direction, result.capability, options);
   if (auto *error = std::get_if<TransferError>(&selected))
     return *error;
   const auto &choice = std::get<Choice>(selected);
-  result.selection = Selection{*choice.row, choice.policy, choice.reason};
+  result.selection =
+      Selection{*choice.row, choice.policy, choice.reason, choice.decision};
   result.direction = direction;
   result.cuda = options.cuda;
   return result;

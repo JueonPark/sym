@@ -14,10 +14,10 @@ immutable scalar-only report.
 
 Policies: ``"original_cpu"`` forces the CPU reference pipeline (layout and
 every stage on the CPU, then the necessary copy); ``"auto"`` consults an
-optional calibration and otherwise takes the reference with a recorded
-reason. Neither can change the requested precision or skip a stage: only
-implementations the runtime qualified as semantically equivalent are ever
-selected (see docs/runtime-dispatch.md).
+optional A/B calibration or completed-cost evidence and otherwise takes
+the reference with a recorded reason. Both policies preserve the requested
+precision and stages. The runtime selects only implementations qualified
+as semantically equivalent (see docs/runtime-dispatch.md).
 
 Expected exclusions raise ``UnsupportedRecipe``. Failures after the launch
 decision are errors, never fallback signals. Requests are single-use.
@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 import operator
 from threading import Lock
 from types import MappingProxyType
+import weakref
 
 import pyreloc
 
@@ -155,7 +156,7 @@ class _TypedTemplate:
 
 def prepare_typed_transfer(
     compiled, source, device, *, parameters=None, policy="auto", calibration=None,
-    threads=8, implementation="",
+    threads=8, implementation="", completed=None,
 ):
     import torch
 
@@ -195,17 +196,23 @@ def prepare_typed_transfer(
         raise TypeError("implementation must be a string")
     if calibration is not None and type(calibration) is not pyreloc.Calibration:
         raise TypeError("calibration must be pyreloc.Calibration or None")
+    if completed is not None:
+        if type(completed) is not pyreloc.TypedCosts:
+            raise TypeError("completed must be pyreloc.TypedCosts or None")
+        if calibration is not None:
+            raise ValueError("completed costs and A/B calibration are mutually exclusive")
     cuda_available = pyreloc.cuda_enabled and torch.cuda.is_available()
     index = (device.index if device.index is not None else
              torch.cuda.current_device() if cuda_available else None) if direction == "h2d" else source.device.index
-    # Calibration is immutable in Python. Hold its object identity in the key
-    # (not id(calibration), which can be reused after destruction).
+    # A weak key distinguishes live immutable profiles without retaining
+    # unrelated measurements or allowing a recycled object ID to hit.
+    profile = weakref.ref(completed) if completed is not None else None
     parameter_key = tuple((name, dtype, tuple(extents), data)
                           for name, (dtype, extents, data) in sorted(snapshots.items()))
     parameter_bytes = sum(len(data) for _, _, _, data in parameter_key)
     key = ("typed", tuple(sorted(bindings.items())), parameter_key, direction,
            source.device.type, source.device.index, device.type, index,
-           policy, calibration, threads, implementation)
+           policy, calibration, threads, implementation, profile)
     cache = compiled._execution_templates
     template = cache.get(key, parameter_bytes)
     try:
@@ -241,7 +248,7 @@ def prepare_typed_transfer(
         try:
             native = pyreloc.prepare_dispatch_template(
                 bound, direction, "cuda", policy=policy, calibration=calibration,
-                threads=threads, implementation=implementation,
+                threads=threads, implementation=implementation, completed=completed,
             )
         except pyreloc.TransferError as error:
             raise UnsupportedRecipe(_code(error), str(error)) from error
@@ -358,8 +365,11 @@ def _execute_typed_transfer(request, *, n_buffers, n_streams, gather_threads,
     if request.index is not None:
         report['artifact_version'] = request.compiled.wire_version
         report['host_index_select'] = True
-    report["placement_reason"] = request.selected["placement_reason"]
-    report["policy"] = request.selected["policy"]
+    if request.template is None:
+        # Legacy requests bind by explicit label. Templates already report
+        # their original policy and reason from the immutable native choice.
+        report["placement_reason"] = request.selected["placement_reason"]
+        report["policy"] = request.selected["policy"]
     return DispatchResult(out, MappingProxyType(report))
 
 

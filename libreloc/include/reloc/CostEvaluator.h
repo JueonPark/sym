@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <variant>
@@ -19,6 +20,13 @@ namespace reloc::costmodel {
 struct CostContext {
   std::string plan, graph, endpoint, target, state;
   bool fusionKnown = false;
+
+  /// Keep exact bound parameter values out of printable keys and reports.
+  std::shared_ptr<const std::vector<uint8_t>> parameterBytes = nullptr;
+
+  static CostContext forTyped(const TypedBoundPlan &, TransferDirection,
+                              bool cuda, int threads, std::string target,
+                              std::string state);
 
   static CostContext forD2H(const D2HPlan &, std::string graph,
                             std::string endpoint, std::string target,
@@ -73,14 +81,32 @@ struct Comparison {
 };
 
 enum class GraphAction { KeepFX, Choose };
-struct GraphDecision {
+struct ImplementationDecision {
   Estimate baseline;
   std::vector<RowAssessment> rows;
-  GraphAction action = GraphAction::KeepFX;
   std::string reason;
   std::optional<std::string> selectedId;
   std::optional<Comparison> comparison;
 };
+
+struct GraphDecision : ImplementationDecision {
+  GraphAction action = GraphAction::KeepFX;
+};
+
+/// Standalone typed dispatch has an executable CPU incumbent. The caller
+/// declares the live target and execution state independently of evidence.
+struct TypedCosts {
+  std::string target, state;
+  std::vector<CompletedCost> evidence;
+  SavingsPolicy margins = {};
+};
+
+/// Use the capability of this exact program. Unknown or inconclusive
+/// comparisons keep cpu_reference. Never grants a new graph rewrite.
+ImplementationDecision selectTyped(const TypedBoundPlan &, TransferDirection,
+                                   bool cuda, int threads,
+                                   const dispatch::Capability &,
+                                   const TypedCosts &);
 
 /// Evaluate a static D2H graph before any mutation. The incumbent is the
 /// intact graph. No invocation of an executor or legacy dispatch policy.

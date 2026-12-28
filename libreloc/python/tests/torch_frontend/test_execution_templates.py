@@ -241,3 +241,54 @@ def test_concurrent_template_hits_keep_requests_streams_and_outputs_independent(
     assert len({out.data_ptr() for out, _ in outputs}) == 12
     for out, expected in outputs:
         assert torch.equal(out.cpu(), expected)
+
+
+@pytest.mark.gpu
+def test_completed_typed_template_owns_one_selected_row(matrix, cuda_device, monkeypatch):
+    src = torch.arange(32*64, dtype=torch.int8).reshape(32, 64)
+    scale = torch.full((64,), .5)
+    baseline = prepare(matrix, src, scale, cuda_device)
+    context = pyreloc.typed_cost_context(baseline.bound, "h2d", "cuda", target="local", state="warm")
+    rows = {row["implementation"]: row for row in baseline.capability["eligible"]}
+    first, second = "cpu_stages_cuda_stages@0", "cuda_dequant_relocate"
+    assert rows[first]["wire_bytes"] == rows[second]["wire_bytes"] == src.numel()
+
+    def prefer(label):
+        evidence = []
+        for name, row in rows.items():
+            us = 20 if name == label else 100
+            evidence.append(pyreloc.CompletedCost(context, row["id"], "sample-" + name,
+                                                   lower_us=us, median_us=us, upper_us=us))
+        return pyreloc.TypedCosts(target="local", state="warm", evidence=evidence)
+
+    a, b = prefer(first), prefer(second)
+    one = prepare(matrix, src, scale, cuda_device, completed=a)
+    two = prepare(matrix, src, scale, cuda_device, completed=b)
+    assert one.template is not two.template
+    assert prepare(matrix, src, scale, cuda_device, completed=a).template is one.template
+    profile = weakref.ref(a)
+    del a
+    gc.collect()
+    assert profile() is None
+    with monkeypatch.context() as patch:
+        for method in ("select_dispatch", "prepare_dispatch", "prepare_dispatch_template"):
+            patch.setattr(pyreloc, method, lambda *a, **kw: pytest.fail("selected twice"))
+        with torch.cuda.stream(torch.cuda.Stream()):
+            for req, label in ((one, first), (two, second)):
+                assert req.selected["id"] == rows[label]["id"]
+                req.selected["implementation"] = "cpu_reference"
+                req.selected["policy"] = "original_cpu"
+                result = dispatch.execute_typed_transfer(req)
+                assert result.report["id"] == rows[label]["id"]
+                assert result.report["implementation"] == label and result.report["policy"] == "completed"
+                assert result.report["wire_bytes"] == src.numel()
+                assert torch.equal(result.tensor.cpu(), (src.float() * scale).t())
+                with pytest.raises(RuntimeError, match="already executed"):
+                    dispatch.execute_typed_transfer(req)
+    stale = prepare(matrix, src, scale, cuda_device, completed=b)
+    scale[0] = 1.
+    with pytest.raises(RuntimeError, match="stale typed"):
+        dispatch.execute_typed_transfer(stale)
+    fresh = prepare(matrix, src, scale, cuda_device, completed=b)
+    assert fresh.selected["implementation"] == "cpu_reference"
+    assert fresh.selected["placement_reason"] == "baseline_cost_unknown"

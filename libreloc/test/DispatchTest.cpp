@@ -12,6 +12,7 @@
 #include "reloc/Dispatch.h"
 
 #include "TypedGoldens.h"
+#include "reloc/CostEvaluator.h"
 #include "reloc/Decode.h"
 #include "reloc/HostBackend.h"
 #include "gtest/gtest.h"
@@ -190,6 +191,54 @@ DispatchRequest mustPrepareDispatch(const TypedBoundPlan &plan,
 //===----------------------------------------------------------------------===//
 // Capability.
 //===----------------------------------------------------------------------===//
+
+TEST(Dispatch, CompletedDecisionsRetainEqualWireAlternatives) {
+  using namespace reloc::costmodel;
+  auto bound = mustBind(typed_goldens::kQuantDequantSymHex, {{"N", 16}});
+  const auto direction = TransferDirection::HostToDevice;
+  auto context =
+      CostContext::forTyped(bound, direction, true, 8, "pilot", "warm");
+  TypedCosts costs{"pilot", "warm", {}};
+  auto add = [&](const std::string &label, double time) {
+    costs.evidence.push_back({context, "typed.v1/h2d/" + label,
+                              "trial-" + label, time - 1, time, time + 1});
+  };
+  add("cpu_reference", 120);
+  add("cpu_stages_cuda_stages@1", 70);
+  add("cpu_stages_cuda_stages@0", 30);
+  add("cuda_dequant_relocate", 5);
+  Options options;
+  options.cuda = true;
+  options.completed = &costs;
+  auto prepared =
+      reloc::dispatch::prepareDispatchTemplate(bound, direction, options);
+  ASSERT_TRUE(
+      std::holds_alternative<reloc::dispatch::DispatchTemplate>(prepared));
+  const auto &t = std::get<reloc::dispatch::DispatchTemplate>(prepared);
+  const auto &choice = t.selection;
+  ASSERT_TRUE(choice.decision);
+  EXPECT_EQ(choice.decision->rows.size(), 5u);
+  EXPECT_EQ(choice.row.label(), "cpu_stages_cuda_stages@0");
+  EXPECT_EQ(choice.row.wireBytes, 64);
+  EXPECT_EQ(choice.policy, "completed");
+  EXPECT_EQ(choice.reason, "profitable");
+  EXPECT_EQ(*choice.decision->selectedId,
+            "typed.v1/h2d/cpu_stages_cuda_stages@0");
+
+  // The template owns the choice. Changing evidence can affect only a fresh
+  // selection. Bind two fresh CUDA-shaped views without touching the device.
+  costs.state = "cold";
+  auto stale = reloc::dispatch::selectImplementation(bound, direction, options);
+  EXPECT_EQ(std::get<reloc::dispatch::Selection>(stale).row.label(),
+            "cpu_reference");
+  std::vector<float> src(16), dst(16);
+  auto req = reloc::dispatch::prepareDispatch(
+      t, view(src.data(), 64, {16}, 4),
+      view(dst.data(), 64, {16}, 4, MemoryKind::Cuda, 0));
+  ASSERT_TRUE(std::holds_alternative<DispatchRequest>(req));
+  EXPECT_EQ(std::get<DispatchRequest>(req).report.implementationId,
+            *choice.decision->selectedId);
+}
 
 TEST(Dispatch, CapabilityListsOnlyImplementedRows) {
   Program qd =

@@ -33,6 +33,10 @@
 #include <vector>
 
 namespace reloc {
+namespace costmodel {
+struct TypedCosts;
+struct ImplementationDecision;
+} // namespace costmodel
 namespace dispatch {
 
 /// Prepare a bound wire-v2 program against the physical host source.
@@ -71,6 +75,16 @@ inline constexpr const char *kCudaStagesThenCpu = "cuda_stages_then_cpu";
 inline constexpr const char *kCudaDequantRelocate = "cuda_dequant_relocate";
 inline constexpr const char *kCudaRelocateF32 = "cuda_relocate_f32";
 
+/// Indexed, masked and pooled producers have separate wire contracts.
+inline bool hasTypedId(const typed::Program &program) {
+  return !program.indexedSourceRows && program.mask.empty() &&
+         program.pooledTables.empty();
+}
+
+/// Direction and provider revision are part of the completed-cost identity.
+/// The original label remains valid for diagnostics and explicit routing.
+std::string typedId(TransferDirection, const std::string &label);
+
 /// One executable path with the stage partition it uses. The wire tensor is
 /// the tensor at `wireBoundary`, in the result layout (padded) or the
 /// source layout (pad-free); `wireBytes` is what crosses the link.
@@ -103,7 +117,7 @@ Capability queryCapability(const typed::Program &program,
 /// The scalar-only execution report (no live references, no pointers).
 struct Report {
   std::string implementation; // Implementation::label()
-  std::string policy;         // "original_cpu", "auto" or "explicit"
+  std::string policy; // "original_cpu", "auto", "completed" or "explicit"
   std::string placementReason;
   std::string method; // "A", "B" or ""
   uint32_t wireBoundary = 0;
@@ -121,6 +135,7 @@ struct Report {
   std::string hostKernel = "not_applicable";
   size_t hostChunks = 0, hostChunkBytes = 0, hostBuffers = 0;
   std::vector<StagingDecision> staging;
+  std::string implementationId = {}; // direction-scoped typed ID
 };
 
 struct Options {
@@ -133,6 +148,8 @@ struct Options {
   /// Explicit row selection by label (tests, conformance evidence); must be
   /// eligible or preparation fails with implementation_unavailable.
   std::string implementation;
+  /// Borrowed for selection only. Never read during execution.
+  const costmodel::TypedCosts *completed = nullptr;
 };
 
 /// A prepared, single-use request: the checked program, both views, the
@@ -151,8 +168,9 @@ struct DispatchRequest {
 /// The outcome of applying a policy to the eligible rows.
 struct Selection {
   Implementation row;
-  std::string policy; // "original_cpu", "auto" or "explicit"
+  std::string policy; // "original_cpu", "auto", "completed" or "explicit"
   std::string reason; // stable placement reason
+  std::shared_ptr<const costmodel::ImplementationDecision> decision = nullptr;
 };
 
 /// Immutable after prepareDispatchTemplate: checked arithmetic and a policy
@@ -190,6 +208,7 @@ struct GroupReport {
   uint64_t copyCalls = 0, eventRecords = 0, eventWaits = 0, callerWaits = 0;
   size_t scratchPeakBytes = 0;
   std::vector<StagingDecision> staging;
+  std::string implementationId = {}; // direction-scoped typed ID
 };
 struct GroupRequest {
   std::vector<std::variant<DispatchRequest, TransferRequest>> items;
