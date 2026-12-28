@@ -22,20 +22,20 @@ FX = "intact_fx"
 WARMUPS = 3
 
 
-def check_blocks(blocks, test, paths):
+def check_blocks(blocks, test, paths, samples=SAMPLES):
     keys = {*paths, "eager"}
     if test:
         keys.add("auto")
-    if (len(blocks) != SAMPLES or any(b.keys() != keys or not all(
+    if (len(blocks) != samples or any(b.keys() != keys or not all(
             0 < t < math.inf for t in b.values()) for b in blocks)):
         raise ValueError("invalid completed samples")
 
 
-def compare(cases, selected, paths):
+def compare(cases, selected, paths, samples=SAMPLES):
     if len(cases) != ROUNDS:
         raise ValueError("missing process")
     for c in cases:
-        check_blocks(c["samples"], True, paths)
+        check_blocks(c["samples"], True, paths, samples)
         if not 0 < c["selection_us"] < math.inf:
             raise ValueError("invalid setup time")
     times, tails = {}, {}
@@ -46,7 +46,7 @@ def compare(cases, selected, paths):
     best = min(paths, key=lambda k: times[k]["median"])
     actual, fastest = times["auto"]["median"], times[best]["median"]
     # One static decision before compilation. Show its cost over an explicit horizon.
-    amortized = median(median(b["auto"] for b in c["samples"]) + c["selection_us"]/SAMPLES
+    amortized = median(median(b["auto"] for b in c["samples"]) + c["selection_us"]/samples
                        for c in cases)
     excess = {k: max(a-b-max(10, .05*b) for a, b in zip(tails["auto"], tails[k], strict=True))
               for k in paths}
@@ -57,7 +57,7 @@ def compare(cases, selected, paths):
 
 
 def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backend, counters,
-            check, consumer=None):
+            check, consumer=None, blocks=SAMPLES):
     import torch
     from bench.issue333.padded_stack import timed
     from reloc_torch import compat
@@ -90,7 +90,7 @@ def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backe
         for arm, path in paths.items():
             runs[arm] = torch.compile(fn, backend=compiler(arm, path), fullgraph=True, dynamic=dynamic)
         order = list(runs)
-        for i in range(1 + WARMUPS + SAMPLES):
+        for i in range(1 + WARMUPS + blocks):
             rng.shuffle(order)
             block = {}
             for arm in order:
@@ -121,6 +121,7 @@ def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backe
 class Study:
     """Inputs, legal arms and execution checks are specific to each workload."""
 
+    samples = SAMPLES
     counters = ("dispatches", "typed_payload_bytes", "native_executions", "folded_executions",
                 "fallbacks", "replaced_regions", "plan_compiles")
 
@@ -140,7 +141,7 @@ class Study:
 
     def verify(self, name, case, decision):
         paths = {k: k for k in self.wires(name)}
-        check_blocks(case["samples"], decision is not None, paths)
+        check_blocks(case["samples"], decision is not None, paths, self.samples)
         if decision is not None:
             paths["auto"] = decision["selected_id"]
         if (case["decision"] != decision or case["graphs"].keys() != paths.keys()
@@ -187,7 +188,7 @@ class Study:
             cases = [r["cases"][name] for r in tests]
             for case in cases:
                 self.verify(name, case, decision)
-            result = compare(cases, decision["selected_id"], self.wires(name))
+            result = compare(cases, decision["selected_id"], self.wires(name), self.samples)
             for field in ("first_us", "peak_cuda_bytes"):
                 result[field] = {k: distribution([c[field][k] for c in cases]) for k in cases[0][field]}
             results[name] = dict(result, decision=decision, payload_bytes=self.wires(name))
