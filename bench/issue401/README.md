@@ -31,6 +31,9 @@ The [CogVideoX row-scale study](ROW_SCALE.md) measures INT8 weight
 restoration and the enclosing projection against intact Inductor for
 [#409](https://github.com/JueonPark/sym/issues/409).
 
+The [GraphSAGE lookup and inference study](GRAPHSAGE.md) compares
+indexed uploads with intact Inductor for [#409](https://github.com/JueonPark/sym/issues/409).
+
 ## Download and verify the recorded run
 
 The [#401 Artifacts Wiki](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-401)

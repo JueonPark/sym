@@ -1,6 +1,5 @@
 """Compare CogVideoX row-scale uploads with the same intact Inductor graph."""
 import argparse
-from contextlib import ExitStack
 import json
 import math
 from pathlib import Path
@@ -13,6 +12,7 @@ from uuid import uuid4
 
 import pyreloc
 from reloc_torch.d2h_profile import digest
+from . import graph_study
 from .calibrate import target
 from .placement import read, SAMPLES
 from .protocol import ROUNDS, round_seed
@@ -71,38 +71,8 @@ def check_dispatch(name, stats):
         raise ValueError(f"unexpected row-scale execution in {name}: {stats}")
 
 
-def check_blocks(blocks, test):
-    keys = {FX, SYM, "eager"}
-    if test:
-        keys.add("auto")
-    if (len(blocks) != SAMPLES or any(b.keys() != keys or not all(
-            0 < t < math.inf for t in b.values()) for b in blocks)):
-        raise ValueError("invalid completed samples")
-
-
 def compare(cases, selected):
-    if len(cases) != ROUNDS:
-        raise ValueError("missing process")
-    for c in cases:
-        check_blocks(c["samples"], True)
-        if not 0 < c["selection_us"] < math.inf:
-            raise ValueError("invalid setup time")
-    times, tails = {}, {}
-    for arm in (FX, SYM, "auto", "eager"):
-        stats = [distribution([b[arm] for b in c["samples"]]) for c in cases]
-        times[arm] = distribution([s["median"] for s in stats])
-        tails[arm] = [s["p95"] for s in stats]
-    best = min((FX, SYM), key=lambda k: times[k]["median"])
-    actual, fastest = times["auto"]["median"], times[best]["median"]
-    # One static decision before compilation. Show its cost over an explicit horizon.
-    amortized = median(median(b["auto"] for b in c["samples"]) + c["selection_us"]/SAMPLES
-                       for c in cases)
-    excess = {k: max(a-b-max(10, .05*b) for a, b in zip(tails["auto"], tails[k], strict=True))
-              for k in (FX, SYM)}
-    return dict(times_us=times, best=best, loss_us=actual-fastest, regret_pct=100*(actual/fastest-1),
-                path_regret_pct=100*(times[selected]["median"]/fastest-1),
-                selection_us=distribution([c["selection_us"] for c in cases]),
-                amortized_regret_pct=100*(amortized/fastest-1), upper_tail_excess_us=excess)
+    return graph_study.compare(cases, selected, (FX, SYM))
 
 
 def check_graphs(name, graphs, decision):
@@ -129,7 +99,7 @@ def check_graphs(name, graphs, decision):
 def verify_case(name, case, decision):
     if case["decision"] != decision or (decision is None and case["selection_us"] != 0):
         raise ValueError("admission decision mismatch")
-    check_blocks(case["samples"], decision is not None)
+    graph_study.check_blocks(case["samples"], decision is not None, (FX, SYM))
     check_graphs(name, case["graphs"], decision)
     for graph in case["graphs"].values():
         if graph["path"] == SYM:
@@ -184,69 +154,28 @@ def replay(directory):
 def measure(name, args, identity, evidence, rng):
     import torch
     from bench.issue333.row_scale import project, restore
-    from bench.issue333.padded_stack import timed
-    from reloc_torch import RelocBackend, compat
+    from reloc_torch import RelocBackend
 
     torch._dynamo.reset()
     fn = project if name.startswith("project/") else restore
     expected = fn(*args)
-    paths = {FX: FX, SYM: SYM}
     decision, selection_us = None, 0
     if evidence is not None:
         start = perf_counter_ns()
         decision = choose(name, identity, evidence)
         selection_us = (perf_counter_ns()-start)/1000
-        paths["auto"] = decision["selected_id"]
 
-    graphs, owners, runs = {}, {}, {"eager": fn}
-    first, peaks, samples = {}, {}, []
-    with ExitStack() as stack:
-        def compiler(arm, path):
-            if path == SYM:
-                owners[arm] = RelocBackend(compute_backend="inductor")
-                stack.callback(owners[arm].close)
+    def check(arm, out):
+        if (out.device != expected.device or out.dtype != expected.dtype
+                or out.stride() != expected.stride()
+                or not torch.equal(out.view(torch.int16), expected.view(torch.int16))):
+            raise ValueError(f"output mismatch in {name}/{arm}")
 
-            def capture(gm, inputs):
-                if arm in graphs:
-                    raise RuntimeError("unexpected recompilation")
-                before = gm.code
-                if path == FX:
-                    graphs[arm] = dict(path=path, before=before, after=before, stats={})
-                    return compat.compile_inductor(gm, inputs, {})
-                result = owners[arm](gm, inputs)
-                graphs[arm] = dict(path=path, before=before, after=result.rewritten.code)
-                return result
-            return capture
-
-        for arm, path in paths.items():
-            runs[arm] = torch.compile(fn, backend=compiler(arm, path), fullgraph=True, dynamic=False)
-        order = list(runs)
-        for i in range(1 + WARMUPS + SAMPLES):
-            rng.shuffle(order)
-            block = {}
-            for arm in order:
-                if arm in owners:
-                    owners[arm].stats()  # Retire the previous completed group.
-                out, ms, peak = timed(lambda: runs[arm](*args))
-                if (out.device != expected.device or out.dtype != expected.dtype
-                        or out.stride() != expected.stride()
-                        or not torch.equal(out.view(torch.int16), expected.view(torch.int16))):
-                    raise ValueError(f"output mismatch in {name}/{arm}")
-                del out
-                if i == 0:
-                    first[arm] = 1000*ms
-                elif i > WARMUPS:
-                    peaks[arm] = max(peak, peaks.get(arm, 0))
-                    block[arm] = 1000*ms
-            if block:
-                samples.append(block)
-        for arm, owner in owners.items():
-            stats = owner.stats()
-            graphs[arm]["stats"] = {key: stats[key] for key in COUNTERS}
-        case = dict(graphs=graphs, decision=decision, selection_us=selection_us, first_us=first,
-                    peak_cuda_bytes=peaks, samples=samples)
-        verify_case(name, case, decision)
-        return case
+    case = graph_study.measure(fn, args, (FX, SYM), decision, selection_us, rng, dynamic=False,
+                               make_backend=lambda path: RelocBackend(compute_backend="inductor"),
+                               counters=COUNTERS, check=check)
+    verify_case(name, case, decision)
+    return case
 
 
 def worker(directory, checkpoint, split, index):
