@@ -5,13 +5,14 @@ legality authority; the optional device-row preference is a heuristic.
 """
 from collections import Counter, OrderedDict
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 import os
 from threading import RLock
 from time import perf_counter_ns
 
 from .artifact import UnsupportedRecipe
 from . import compat
+from .prepared_placement import LAYOUT_CPU, PreparedPlacement, PreparedRows
 
 
 @dataclass(frozen=True)
@@ -27,7 +28,7 @@ class PreparedExecutionPolicy:
     max_parameter_bytes: int = 256 << 10
     min_bytes: int = 64 << 10
     min_reuses: int = 1
-    row_policy: str = 'device'
+    row_policy: str | PreparedPlacement = 'device'
     cache_specializations: bool = True
     reuse_groups: bool = True
 
@@ -41,8 +42,8 @@ class PreparedExecutionPolicy:
         for name in ('cache_specializations', 'reuse_groups'):
             if type(getattr(self, name)) is not bool:
                 raise TypeError(f'{name} must be a bool')
-        if self.row_policy not in ('device', 'cpu'):
-            raise ValueError('row_policy must be device or cpu')
+        if not isinstance(self.row_policy, PreparedPlacement) and self.row_policy not in ('device', 'cpu'):
+            raise ValueError('row_policy must be device, cpu or PreparedPlacement')
 
 
 def normalize_policy(value):
@@ -65,6 +66,9 @@ class _Specialization:
     owner: object = None
     rejection: tuple = None
     ready: bool = False
+    rows: object = None
+    active: object = None
+    selected_id: str = ''
 
 
 @dataclass
@@ -82,6 +86,7 @@ class _Invocation:
     index_snapshot: object = None
     indexed_program: object = None
     source_view: object = None
+    resource_stamp: tuple = None
     consumed: bool = False
     source_snapshot: tuple = field(init=False)
     source_flags: tuple = field(init=False)
@@ -122,6 +127,7 @@ class AutomaticPreparedExecution:
             'index_bindings', 'preparation_ns', 'parameter_snapshot_ns'), 0))
         self._exclusions, self._bypasses = Counter(), Counter()
         self._final_native = None
+        self._last_decision = None
 
     def _check_process(self):
         if os.getpid() != self._pid:
@@ -278,22 +284,49 @@ class AutomaticPreparedExecution:
         key = (compiled.plan_bytes, tuple(sorted(bindings.items())), tuple(source.shape), tuple(source.stride()),
                compat.dtype_name(source.dtype), source.storage_offset(), device.index, revision,
                None if index is None else (tuple(index.shape), tuple(index.stride()), compat.dtype_name(index.dtype)))
+        selector = self.policy.row_policy
+        shared_rows = isinstance(selector, PreparedPlacement) and not compiled.indexed
+        if shared_rows:
+            execution, epoch, _ = adapter.placement_configuration()
+            key += (epoch,)
         entry = self._specialization_entry(key, nbytes)
+        stamp = None
+        owner = None
+        if shared_rows:
+            owner = self._owner(adapter, device, compiled.typed)
+            if entry.rows is None:
+                try:
+                    entry.rows = PreparedRows(compiled, bindings, snapshots, revision, execution, self.policy)
+                except pyreloc.BindError as error:
+                    raise UnsupportedRecipe('bind_error', str(error)) from error
+                except pyreloc.TransferError as error:
+                    raise UnsupportedRecipe(_code(error), str(error)) from error
+            record, stamp = entry.rows.choose(selector, owner, source)
+            self._last_decision = record
+            selected = record['selected_id']
+            # Replace the active program without mutating outstanding invocations.
+            if entry.active is None or entry.active.selected_id != selected:
+                entry.active = _Specialization(nbytes, rows=entry.rows, selected_id=selected)
+            entry.ready = True
+            entry = entry.active
         if entry.rejection is not None:
             raise UnsupportedRecipe(*entry.rejection)
         if not entry.ready:
             try:
-                owner = self._owner(adapter, device, compiled.typed or compiled.indexed)
+                if owner is None:
+                    owner = self._owner(adapter, device, compiled.typed or compiled.indexed)
                 entry.owner = owner
                 if compiled.indexed:
                     pass  # Shape entry only: native index program belongs to this invocation.
                 elif compiled.typed:
-                    bound = pyreloc.bind_typed(compiled.decoded_plan, bindings, snapshots)
-                    capability = pyreloc.query_capability(bound, 'h2d', 'cuda')
-                    rows = capability['eligible']
-                    if self.policy.row_policy == 'cpu':
+                    bound = entry.rows.bound if shared_rows else pyreloc.bind_typed(
+                        compiled.decoded_plan, bindings, snapshots)
+                    if shared_rows:
+                        implementation = entry.selected_id
+                    elif self.policy.row_policy == 'cpu':
                         implementation = 'cpu_reference'
                     else:
+                        rows = pyreloc.query_capability(bound, 'h2d', 'cuda')['eligible']
                         # Prefer a legal device layout, then fewer CPU stages.
                         # Not a calibrated cost model; controls remain public.
                         chosen = min(rows, key=lambda row: (row['implementation'] == 'cpu_reference',
@@ -320,7 +353,7 @@ class AutomaticPreparedExecution:
                 entry.rejection = (error.reason, str(error))
                 raise
         invocation = _Invocation(self, entry, compiled, source, bindings, destination, parameters, snapshots, declared,
-                                 index=index)
+                                 index=index, resource_stamp=stamp)
         if index is not None:
             from .index_select import index_snapshot
             invocation.index_snapshot = index_snapshot(index)
@@ -349,6 +382,8 @@ class AutomaticPreparedExecution:
                 raise RuntimeError('prepared invocation was already executed')
             invocation.recheck()
             invocation.entry.owner._check_open()
+            if invocation.resource_stamp is not None:
+                invocation.entry.rows.recheck(invocation.entry.owner, invocation.resource_stamp)
             invocation.consumed = True
             if invocation.index is None:
                 # Inference under no_grad accepts Parameter inputs. The native
@@ -356,11 +391,14 @@ class AutomaticPreparedExecution:
                 # preserves this call's guarded storage and current values.
                 source = invocation.source.detach() if invocation.source.requires_grad else invocation.source
                 entry = invocation.entry
+                device_layout = entry.selected_id != LAYOUT_CPU
                 if entry.group is None:
-                    completion = entry.owner.submit([(entry.program, source)], device_layout=True)
+                    completion = entry.owner.submit([(entry.program, source)], device_layout=device_layout)
                 else:
-                    completion = entry.group.submit([source], device_layout=True)
+                    completion = entry.group.submit([source], device_layout=device_layout)
                 out = completion.wait()[0]
+                if invocation.resource_stamp is not None:
+                    entry.rows.succeeded(entry.owner, invocation.resource_stamp, entry.selected_id)
             else:
                 d = invocation.destination
                 out = torch.empty_strided(d.shape, d.strides, dtype=getattr(torch, d.dtype), device=d.device)
@@ -391,7 +429,11 @@ class AutomaticPreparedExecution:
     def stats(self):
         self._check_process()
         with self._lock:
-            return dict(self._counts, policy=asdict(self.policy), cache_entries=len(self._cache),
+            options = vars(self.policy).copy()
+            if isinstance(self.policy.row_policy, PreparedPlacement):
+                options['row_policy'] = 'shared'
+            return dict(self._counts, policy=options, cache_entries=len(self._cache),
+                last_decision=deepcopy(self._last_decision),
                 retained_parameter_bytes=self._parameter_bytes, exclusions=dict(self._exclusions),
                 legacy_bypasses=dict(self._bypasses), closed=self._closed,
                 staging_reporting='aggregate_resource_counters; legacy per-call explanations excluded',

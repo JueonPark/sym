@@ -57,6 +57,80 @@ preflight and execution; callers must not concurrently mutate operands during a
 transfer. Held outputs remain independent of later calls and resource retirement.
 Errors after the launch decision are terminal and never replay the saved graph.
 
+## Shared prepared placement
+
+Use `PreparedPlacement` to compare measured completion times **after** the
+usual size and reuse checks. The default `device` heuristic, the `cpu`
+control and the default backend setting are unchanged. This mode covers
+blocking layout and typed H2D groups with a single member. Indexed
+transfers keep their existing index binding and execution rules.
+
+```python
+import torch
+from reloc_torch import PreparedExecutionPolicy, PreparedPlacement, RelocBackend
+
+selector = PreparedPlacement()
+backend = RelocBackend(prepared_execution=PreparedExecutionPolicy(row_policy=selector))
+try:
+    run = torch.compile(lambda x: x.t().contiguous().half().to("cuda:0"),
+                        backend=backend, fullgraph=True, dynamic=True)
+    x = torch.randn(512, 256)
+    with torch.no_grad():
+        run(x)  # First use goes through the original region.
+        result = run(x)
+    record = backend.stats()["prepared_execution"]["last_decision"]
+    print(record["selected_id"], record["reason"], record["rows"])
+finally:
+    backend.close()
+```
+
+Without a profile the prepared incumbent handles the admitted call. Its ID
+is `typed.v1/h2d/cpu_reference` or `prepared.v1/h2d/layout_cpu`. Typed
+alternatives come from native capability, including distinct implementations
+that send the same number of bytes. The layout alternative
+`prepared.v1/h2d/layout_cuda` uses the native group eligibility check.
+Device scratch alone can exclude a row that exceeds the per-context live
+budget. The allocator checks all actual allocations and owns pinning.
+
+For calibration, wrap a call in `with selector.force(row_id):`. This
+thread-local override rejects unavailable IDs. Match the starting resource
+state before timing each implementation. Collect completed wall times,
+including synchronization, and use a fresh process for each independent
+round. The [collector](../bench/issue401/prepared.py) shows how to build
+a `PlacementProfile` from these measurements. Assign it to
+`selector.profile` before the next call. Use separate profiles for distinct
+priming sequences when they share a row state.
+
+Each observation copies `family`, `shape`, `strides` and `context` from
+the latest decision, plus the row's `path` and `wire_bytes`. Use the row's
+`id` as `implementation_id` and `state` as `resource_state`. Include a
+unique `evidence_id` and the interval `lower_ms`, `completed_ms`, `upper_ms`.
+The profile uses the record's `execution` and the result of
+`reloc_torch.placement.hardware("cuda:0", require_locality=False)` on the
+measured device. The optional `context` argument accepts the same load and
+overlap settings as [completed placement](completed-placement.md).
+The shared evaluator requires exact observations and keeps the incumbent
+when the target differs, evidence is missing or the saving is insufficient.
+
+The family binds the plan, symbols and exact parameter revisions. A scale or
+zero-point edit requires a fresh capability check and matching evidence.
+The decision also depends on the scratch owner and the last completed row
+for this specialization.
+
+- `warm` means that row completed with retained scratch and the observed
+  owner generation and allocation counters still match.
+- `growth` means the owner retains scratch, but even its aggregate device
+  capacity or the CPU row's host capacity is too small.
+- `cold` covers the remaining cases, including a cleared owner and unknown
+  reuse. These states describe observed scratch, not guaranteed leases.
+
+Preflight fixes the row for each invocation. A changed generation, growth
+or eviction observed before submission invalidates the pending call.
+Execution never reranks it. The last decision describes the latest shared
+preflight, including its exclusions, cache status and cost decision.
+Check bypass, fallback and native dispatch counters for actual execution.
+See the [held-out results](../bench/issue401/PREPARED.md) before opting in.
+
 ## Lifetimes and bounds
 
 The existing compiler-artifact cache, automatic specialization cache and native

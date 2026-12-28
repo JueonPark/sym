@@ -24,6 +24,9 @@ checks CPU fallback on held-out shapes for [#409](https://github.com/JueonPark/s
 The [completed placement study](PLACEMENT.md) compares the four eligible
 placement paths with the original eager FX graph for [#409](https://github.com/JueonPark/sym/issues/409).
 
+The [prepared H2D study](PREPARED.md) compares three typed implementations
+after scratch reset, growth and reuse for [#409](https://github.com/JueonPark/sym/issues/409).
+
 ## Download and verify the recorded run
 
 The [#401 Artifacts Wiki](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-401)

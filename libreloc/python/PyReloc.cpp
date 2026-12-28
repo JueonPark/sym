@@ -14,6 +14,7 @@
 #include "reloc/CostModel.h"
 #include "reloc/D2HCandidates.h"
 #include "reloc/Decode.h"
+#include "reloc/Dispatch.h"
 #include "reloc/Execute.h"
 #include "reloc/GatherPool.h"
 #include "reloc/HostBackend.h"
@@ -841,6 +842,8 @@ PYBIND11_MODULE(_pyreloc, m) {
   });
 
   py::class_<reloc::BoundPlan>(m, "BoundPlan")
+      .def_property_readonly("device_layout_eligible",
+                             &reloc::dispatch::deviceLayoutEligible)
       .def_property_readonly(
           "pad_regions",
           [](const reloc::BoundPlan &b) {

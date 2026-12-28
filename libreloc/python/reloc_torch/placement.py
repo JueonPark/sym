@@ -171,9 +171,10 @@ class PlacementProfile:
     """Owned, versioned observations of the entire completed call in ms.
 
     Each observation contains family, shape, strides, path, wire_bytes,
-    resource_state (cold/warm), context and completed_ms. No extrapolation
-    beyond measured per-axis bounds is allowed. Interpolation uses the four
-    closest shapes in log2 extent space, with inverse-square distance weights.
+    resource_state (cold/warm, also growth for prepared groups), context and
+    completed_ms. Shared selection requires exact evidence. Legacy prediction
+    interpolates within measured per-axis bounds using the four closest
+    shapes in log2 extent space, with inverse-square distance weights.
     """
     def __init__(self, *, hardware, execution, observations):
         self._hardware = json.loads(json.dumps(hardware))
@@ -185,7 +186,8 @@ class PlacementProfile:
         for row in self._observations:
             shape = row['shape']
             if (not shape or len(shape) > 8 or any(type(n) is not int or n < 1 for n in shape)
-                    or row['path'] not in PATHS or row['resource_state'] not in ('cold', 'warm')
+                    or row['path'] not in PATHS or (row['resource_state'] not in ('cold', 'warm')
+                        and not (row['resource_state'] == 'growth' and row['family'].startswith('prepared.v1/')))
                     or not math.isfinite(row['completed_ms']) or row['completed_ms'] <= 0
                     or type(row['wire_bytes']) is not int or row['wire_bytes'] <= 0):
                 raise ValueError('invalid placement observation')
@@ -224,7 +226,19 @@ class PlacementProfile:
     def save(self, path):
         Path(path).write_text(json.dumps(self.to_dict(), indent=2)+'\n')
 
-    def _select(self, identity, shape, strides, context, states, wires, ids, excluded, scratch, fallback):
+    def _mismatch(self, device, execution):
+        try:
+            current = hardware(device, require_locality=False)
+        except (OSError, RuntimeError, ValueError, StopIteration, subprocess.SubprocessError):
+            return 'profile_hardware_unavailable'
+        if current != self._hardware:
+            return 'profile_hardware_mismatch'
+        if execution != self._execution:
+            return 'profile_execution_mismatch'
+        return None
+
+    def _select(self, identity, shape, strides, context, states, wires, ids, excluded, scratch, fallback,
+                *, paths=None):
         """Adapt measured intervals to the shared evaluator. Never interpolate here."""
         import pyreloc
         target = json.dumps((self._hardware, self._execution, context), sort_keys=True)
@@ -236,7 +250,8 @@ class PlacementProfile:
             rows.append(pyreloc.PlacementRow(row_id, state, wire, excluded.get(path), scratch.get(path, 0)))
             if path in excluded:
                 continue
-            key = (identity, path, state, json.dumps(context, sort_keys=True))
+            label = paths[path] if paths is not None else path
+            key = (identity, label, state, json.dumps(context, sort_keys=True))
             for row in self._index.get(key, ()):
                 if (row.get('implementation_id') != row_id or tuple(row['shape']) != shape or
                         tuple(row['strides']) != strides or row['wire_bytes'] != wire):
@@ -430,18 +445,7 @@ class PlacementPolicy:
         if forced is not None:
             reason = 'forced'
         elif profile is not None:
-            try:
-                current = hardware(device, require_locality=False)
-            except (OSError, RuntimeError, ValueError, StopIteration, subprocess.SubprocessError):
-                current = None
-            if current is None:
-                reason = 'profile_hardware_unavailable'
-            elif current != profile._hardware:
-                reason = 'profile_hardware_mismatch'
-            elif execution != profile._execution:
-                reason = 'profile_execution_mismatch'
-            else:
-                reason = None
+            reason = profile._mismatch(device, execution)
 
         lookup = (key, tuple(states.items()), reason, forced)
         with self._lock:

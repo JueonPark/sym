@@ -57,10 +57,12 @@ def schedule(split):
             for d, t in FAMILIES for n in sizes}
 
 
-def compare(processes, choice, incumbent):
+def compare(processes, choice, incumbent, *, forced=None):
     """Count every automatic call, including conservative choices."""
     names = {"auto", "intact", "torch_cpu", "torch_gpu", "sym_cpu",
              "native" if incumbent == "native" else "sym_gpu"}
+    if forced is not None:
+        names = {"auto", "intact", *forced}
     if len(processes) != ROUNDS or any(len(p) != SAMPLES for p in processes):
         raise ValueError("incomplete processes")
     for process in processes:
@@ -83,12 +85,12 @@ def compare(processes, choice, incumbent):
                 placement_regret_pct=100*(actual/times[oracle]["median"]-1))
 
 
-def read(directory, split):
+def read(directory, split, *, cases=schedule):
     rounds = []
     for i in range(ROUNDS):
         data = json.loads((directory / f"{split}-{i}.json").read_bytes())
         if (data["split"] != split or data["index"] != i or data["seed"] != round_seed(split, i)
-                or data["cases"].keys() != schedule(split).keys()
+                or data["cases"].keys() != cases(split).keys()
                 or (i and data["identity"] != rounds[0]["identity"])):
             raise ValueError("mixed target, protocol or split")
         rounds.append(data)
@@ -253,23 +255,23 @@ def worker(directory, split, index):
                        id=uuid4().hex, cases=cases), f, allow_nan=False)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, module="bench.issue401.placement", collect=worker, analyze=replay, description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("command", choices=("collect", "replay"))
     parser.add_argument("directory", type=Path)
     parser.add_argument("--worker", choices=("fit", "test"), help=argparse.SUPPRESS)
     parser.add_argument("--index", type=int, choices=range(ROUNDS), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.command == "replay":
-        print(json.dumps(replay(args.directory), sort_keys=True, indent=2, allow_nan=False))
+        print(json.dumps(analyze(args.directory), sort_keys=True, indent=2, allow_nan=False))
     elif args.worker:
-        worker(args.directory, args.worker, args.index)
+        collect(args.directory, args.worker, args.index)
     else:
         args.directory.mkdir(parents=True, exist_ok=True)
         for split in ("fit", "test"):
             for i in range(ROUNDS):
                 print(split, i, flush=True)
-                subprocess.run([sys.executable, "-m", "bench.issue401.placement", "collect",
+                subprocess.run([sys.executable, "-m", module, "collect",
                                 str(args.directory), "--worker", split, "--index", str(i)], check=True)
 
 
