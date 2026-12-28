@@ -75,6 +75,9 @@ inline constexpr const char *kCudaStagesThenCpu = "cuda_stages_then_cpu";
 inline constexpr const char *kCudaDequantRelocate = "cuda_dequant_relocate";
 inline constexpr const char *kCudaRelocateF32 = "cuda_relocate_f32";
 
+/// Whether a grouped layout transfer can use the CUDA layout kernel.
+bool deviceLayoutEligible(const BoundPlan &);
+
 /// Indexed, masked and pooled producers have separate wire contracts.
 inline bool hasTypedId(const typed::Program &program) {
   return !program.indexedSourceRows && program.mask.empty() &&

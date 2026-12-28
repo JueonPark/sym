@@ -30,6 +30,13 @@
 namespace reloc {
 namespace dispatch {
 
+/// Layout-only items the f32 relocate kernels accept.
+bool deviceLayoutEligible(const BoundPlan &bound) {
+  return !bound.typed && !bound.noCopy && bound.elementSize == 4 &&
+         bound.padRegions.empty() && !bound.extents.empty() &&
+         bound.extents.size() <= 8;
+}
+
 std::string typedId(TransferDirection direction, const std::string &label) {
   return (direction == TransferDirection::HostToDevice ? "typed.v1/h2d/"
                                                        : "typed.v1/d2h/") +
@@ -750,13 +757,6 @@ struct GroupExecution {
   std::vector<std::function<std::optional<TransferError>()>> host;
   bool deferred = false; // completion is established later by one event
 };
-
-/// Layout-only items the f32 relocate kernels accept.
-bool deviceLayoutEligible(const BoundPlan &bound) {
-  return !bound.typed && !bound.noCopy && bound.elementSize == 4 &&
-         bound.padRegions.empty() && !bound.extents.empty() &&
-         bound.extents.size() <= 8;
-}
 
 /// Layout items of one group that share a plan (and direction) execute as
 /// one batched kernel; adjacent host buffers (views of one allocation, in

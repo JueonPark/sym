@@ -34,6 +34,7 @@ __all__ = (
     "ConsumerLayoutDecision",
     "lower_consumer_layout",
     "PreparedExecutionPolicy",
+    "PreparedPlacement",
     "D2HPolicy",
     "D2HShadow",
     "D2HAdmission",
@@ -89,6 +90,10 @@ def __getattr__(name):
         from .d2h import D2HPolicy
         globals()[name] = D2HPolicy
         return D2HPolicy
+    if name == "PreparedPlacement":
+        from .prepared_placement import PreparedPlacement
+        globals()[name] = PreparedPlacement
+        return PreparedPlacement
     if name == "PreparedExecutionPolicy":
         from .automatic import PreparedExecutionPolicy
         globals()[name] = PreparedExecutionPolicy

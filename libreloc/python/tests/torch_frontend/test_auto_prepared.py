@@ -536,3 +536,184 @@ def test_automatic_reuse_controls_keep_admission_and_live_results(compiler, cuda
         assert stats['native']['dispatches'] == {'cpu_reference': 3}
     finally:
         owner.close()
+
+
+def test_prepared_layout_capability_uses_group_contract(compiler):
+    from reloc_torch.recipe import Recipe, TensorSpec, Transpose
+    from reloc_torch.symbolic import Const, dense_strides
+    dims = (Const(5), Const(8))
+
+    def spec(shape, dtype):
+        return TensorSpec(shape, dense_strides(shape), Const(0), dtype)
+
+    for dtype, expected in [('float32', True), ('float16', False)]:
+        r = Recipe(spec(dims, dtype), (Transpose((1, 0)),), spec(dims[::-1], dtype), 'h2d')
+        assert compiler.compile(r).bind_layout({}).device_layout_eligible is expected
+
+
+def prepared_profile(record, states, winner, *, hardware=None):
+    from reloc_torch import PlacementProfile
+    observations = []
+    for row in record['rows']:
+        if row.get('exclusion'):
+            continue
+        for state in states:
+            us = 30 if row['id'] == winner else 120
+            observations.append(dict(family=record['family'], shape=record['shape'],
+                strides=record['strides'], path=row['path'], wire_bytes=row['wire_bytes'],
+                implementation_id=row['id'], resource_state=state, context=record['context'],
+                evidence_id=row['id']+'-'+state, lower_ms=(us-1)/1000,
+                completed_ms=us/1000, upper_ms=(us+1)/1000))
+    return PlacementProfile(hardware=hardware or {'gpu': 'here'}, execution=record['execution'],
+                            observations=observations)
+
+
+def test_shared_rows_respect_per_context_budget_and_profile_settings(compiler, monkeypatch):
+    from types import SimpleNamespace
+    from reloc_torch import PreparedPlacement, placement
+    from reloc_torch.prepared_placement import PreparedRows, LAYOUT_CPU, LAYOUT_CUDA
+    from reloc_torch.recipe import Recipe, TensorSpec, Transpose
+    from reloc_torch.symbolic import Const, dense_strides
+    monkeypatch.setattr(placement, 'hardware', lambda *a, **kw: {'gpu': 'here'})
+    source = torch.zeros(5, 8)
+    dims = (Const(5), Const(8))
+    def spec(shape):
+        return TensorSpec(shape, dense_strides(shape), Const(0), 'float32')
+    compiled = compiler.compile(Recipe(spec(dims), (Transpose((1, 0)),), spec(dims[::-1]), 'h2d'))
+    selector = PreparedPlacement()
+    with TransferResources(max_typed_live_bytes=256, max_typed_contexts=2) as resources:
+        owner = SimpleNamespace(_resources=resources, device='cuda:0')
+        execution = dict(resource_limits=resources._configuration)
+        rows = PreparedRows(compiled, {}, {}, (), execution, policy(row_policy=selector))
+        record, _ = rows.choose(selector, owner, source)
+        assert record['exclusions'] == {LAYOUT_CUDA: 'typed_scratch_limit'}
+        with selector.force(LAYOUT_CUDA), pytest.raises(ValueError, match='not qualified'):
+            rows.choose(selector, owner, source)
+        changed = dict(record, execution=dict(record['execution'], reuse_groups=False))
+        selector.profile = prepared_profile(changed, ('cold',), LAYOUT_CPU)
+        record, _ = rows.choose(selector, owner, source)
+        assert record['reason'] == 'profile_execution_mismatch'
+        assert record['selected_id'] == LAYOUT_CPU
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize('typed', [False, True])
+def test_shared_rows_change_without_mutating_preflighted_calls(compiler, cuda_device, monkeypatch, typed):
+    from reloc_torch import PreparedPlacement, placement
+    monkeypatch.setattr(placement, 'hardware', lambda *a, **kw: {'gpu': 'here'})
+    selector = PreparedPlacement()
+    cpu = 'typed.v1/h2d/cpu_reference' if typed else 'prepared.v1/h2d/layout_cpu'
+    gpu = 'typed.v1/h2d/cuda_relocate_f32' if typed else 'prepared.v1/h2d/layout_cuda'
+    with TransferResources() as resources:
+        owner = backend(compiler, prepared_execution=policy(row_policy=selector), transfer_resources=resources)
+        try:
+            fn = cast if typed else lambda x: x.t().contiguous().to('cuda:0')
+            x = torch.randn(32, 16)
+            _, entry = captured_entry(owner, fn, x)
+            def prepare():
+                return owner.runtime.preflight(entry.compiled, x, cuda_device)
+            def last():
+                return owner.stats()['prepared_execution']['last_decision']
+            first = prepare()
+            assert last()['selected_id'] == cpu and last()['reason'] == 'no_profile'
+            selector.profile = prepared_profile(last(), ('cold', 'warm', 'growth'), gpu)
+            other = prepare()
+            assert last()['selected_id'] == gpu and last()['reason'] == 'profitable'
+            assert first.request.entry is not other.request.entry
+            exact(owner.runtime.execute(first), fn(x))
+            with pytest.raises(RuntimeError, match='stale prepared resources'):
+                owner.runtime.execute(other)
+            exact(owner.runtime.execute(prepare()), fn(x))
+            assert last()['selected_id'] == gpu
+            exact(owner.runtime.execute(prepare()), fn(x))
+            assert last()['resource_state'] == 'warm'
+            exact(owner.runtime.execute(prepare()), fn(x))
+            assert last()['cache_hit']
+            pending = prepare()
+            resources.clear()
+            with pytest.raises(RuntimeError, match='stale prepared resources'):
+                owner.runtime.execute(pending)
+            exact(owner.runtime.execute(prepare()), fn(x))
+            assert not last()['cache_hit'] and last()['resource_state'] == 'cold'
+            native = owner.stats()['prepared_execution']['native']
+            assert native['dispatches'] == {cpu.split('/')[-1]: 1, gpu.split('/')[-1]: 4}
+            assert native['typed_executions'] == (5 if typed else 0)
+            selector.profile = prepared_profile(last(), ('cold', 'warm', 'growth'), gpu,
+                                                hardware={'gpu': 'different'})
+            assert prepare().request.entry is not pending.request.entry
+            assert last()['reason'] == 'profile_hardware_mismatch'
+        finally:
+            owner.close()
+
+
+@pytest.mark.gpu
+def test_shared_rows_exact_parameter_revisions_and_force(compiler, cuda_device, monkeypatch):
+    import torch.ao.quantization.fx._decomposed
+    from reloc_torch import PreparedPlacement, placement
+    monkeypatch.setattr(placement, 'hardware', lambda *a, **kw: {'gpu': 'here'})
+    def dequant(q, s, z):
+        return torch.ops.quantized_decomposed.dequantize_per_channel(
+            q, s, z, 1, -128, 127, torch.int8).t().contiguous().to('cuda:0', torch.float16)
+    selector = PreparedPlacement()
+    owner = backend(compiler, prepared_execution=policy(row_policy=selector))
+    q = torch.randint(-100, 100, (13, 11), dtype=torch.int8)
+    s, z = torch.full((11,), .5), torch.zeros(11, dtype=torch.int32)
+    fused = 'typed.v1/h2d/cuda_dequant_relocate'
+    try:
+        run, _ = captured_entry(owner, dequant, q, s, z)
+        def transfer():
+            actual = run(q, s, z)
+            exact(actual, dequant(q, s, z))
+            return owner.stats()['prepared_execution']['last_decision']
+        with selector.force(fused):
+            original = transfer()
+        selector.profile = prepared_profile(original, ('cold', 'warm', 'growth'), fused)
+        assert transfer()['selected_id'] == fused
+        s.fill_(.25)
+        assert transfer()['reason'] == 'baseline_cost_unknown'
+        s.fill_(.5)
+        z.fill_(3)
+        changed = transfer()
+        assert changed['selected_id'] == 'typed.v1/h2d/cpu_reference'
+        assert changed['exclusions'][fused]
+        with selector.force(fused), pytest.raises(ValueError, match='not qualified'):
+            transfer()
+        z.zero_()
+        assert transfer()['selected_id'] == fused
+        assert owner.stats()['prepared_execution']['executions'] == 5
+    finally:
+        owner.close()
+
+
+@pytest.mark.gpu
+def test_shared_rows_separate_growth_reuse_and_reset(compiler, cuda_device):
+    from reloc_torch import PreparedPlacement
+    from reloc_torch.compat import symbolic_capture
+    from reloc_torch import import_graph
+    selector = PreparedPlacement()
+    forced = 'typed.v1/h2d/cuda_relocate_f32'
+    with TransferResources() as resources:
+        owner = backend(compiler, prepared_execution=policy(row_policy=selector),
+                        transfer_resources=resources)
+        try:
+            sample = torch.randn(16, 8)
+            candidate, = import_graph(symbolic_capture(cast, sample)).candidates
+            artifact = owner.compile_recipe(candidate.recipe)
+            def transfer(x):
+                with selector.force(forced):
+                    call = owner.runtime.preflight(artifact, x, cuda_device)
+                exact(owner.runtime.execute(call), cast(x))
+                return owner.stats()['prepared_execution']['last_decision']
+            first = transfer(sample)
+            assert first['resource_state'] == 'cold'
+            assert transfer(sample)['resource_state'] == 'warm'
+            large = torch.randn(2048, 8)
+            growth = transfer(large)
+            assert growth['resource_state'] == 'growth'
+            assert growth['family'] != first['family']
+            assert transfer(large)['resource_state'] == 'warm'
+            assert transfer(sample)['resource_state'] == 'cold'
+            resources.clear()
+            assert transfer(large)['resource_state'] == 'cold'
+        finally:
+            owner.close()
