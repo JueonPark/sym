@@ -28,3 +28,18 @@ def test_padded_stack_requires_every_member_and_no_fallback():
             STUDY.verify_rewrite("request/0", STACK, after, dict(stats, **change))
     with pytest.raises(ValueError):
         STUDY.verify_rewrite("request/0", SEPARATE, after, stats)
+
+
+def test_graph_regret_includes_both_rewrites_and_the_declared_horizon():
+    from bench.issue401.detr import STUDY, FX, SEPARATE, STACK
+    from bench.issue401.graph_study import ROUNDS, compare
+    block = {FX: 120, SEPARATE: 110, STACK: 100, "auto": 120, "eager": 90}
+    cases = [dict(samples=[block.copy() for _ in range(STUDY.samples)], selection_us=40)
+             for _ in range(ROUNDS)]
+    result = compare(cases, FX, STUDY.wires("pixels/0"), STUDY.samples)
+    assert result["best"] == STACK
+    assert result["regret_pct"] == pytest.approx(20)
+    assert result["amortized_regret_pct"] == pytest.approx(22)
+    del cases[0]["samples"][0][SEPARATE]
+    with pytest.raises(ValueError):
+        compare(cases, FX, STUDY.wires("pixels/0"), STUDY.samples)
