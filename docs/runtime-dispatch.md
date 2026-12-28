@@ -21,7 +21,7 @@ qualified paths and reports what it did. Three questions are kept apart:
    launch decision propagate; no second path is tried.
 
 The Torch bridge is `reloc_torch.dispatch.prepare_typed_transfer(compiled,
-source, device, *, parameters, policy="auto", calibration=None)` and
+source, device, *, parameters, policy="auto", calibration=None, completed=None)` and
 `execute_typed_transfer(request) -> DispatchResult(tensor, report)`;
 parameters are CPU tensors bound **by declared name**, snapshotted at
 preparation and re-checked by value at execution.
@@ -183,12 +183,71 @@ a pad enters later than the cut.
 | `auto`, decision A | cheapest-wire class-A row (`cpu_stages_cuda_stages@k` or `cpu_reference`) | `cost_model_prefers_a` |
 | `auto`, decision B | cheapest-wire class-B row | `cost_model_prefers_b`; `advice_unavailable_path` (falls back to the class-A row) when no B row is eligible |
 | `auto`, decision APrefold | the class-A row | `prefold_requires_prepared_artifact` (prefolding is T4's; the dispatcher never quantizes a weight to use it) |
-| explicit label | that row | `explicit_selection`; `implementation_unavailable` when it is not eligible |
+| `auto` with `completed` | best supported improvement or `cpu_reference` | `profitable`, `baseline_cost_unknown`, `no_priced_candidate`, `no_eligible_candidate` or `insufficient_gain` |
+| explicit label or typed ID | that row | `explicit_selection`; `implementation_unavailable` when it is not eligible |
 
-`auto` calls `costmodel::decide(model, classify(layout), sourceBytes, r,
+With A/B calibration, `auto` calls `costmodel::decide(model, classify(layout), sourceBytes, r,
 threads)` with `r` = (cheapest class-A wire) / source bytes. Missing
 calibration therefore changes placement only; it never disables the
 reference nor authorizes another precision.
+
+### Opt in to completed costs for typed v1
+
+For standalone typed H2D and D2H transfers, supply `completed=` instead of
+an A/B calibration. The [shared evaluator](completed-cost-evaluator.md)
+compares the completed time of every eligible alternative with the CPU
+reference. This API runs after the caller has committed to a typed transfer.
+FX admission and the allocation policy remain independent.
+
+Each capability entry has a direction-scoped `id`, such as
+`typed.v1/h2d/cpu_stages_cuda_stages@0` or
+`typed.v1/h2d/cuda_dequant_relocate`. Even when the wire bytes agree,
+each row keeps its own cost. Pass the ID as `implementation=` to force a
+qualified row. Explicit routing takes precedence, followed by
+`policy="original_cpu"`. Indexed, masked and pooled producers use their
+existing labels and have no typed v1 ID.
+
+For example, given a bound plan and measurements of that same binding
+in microseconds, build a profile once and reuse it for matching requests.
+
+```python
+ctx = pyreloc.typed_cost_context(
+    bound, "h2d", "cuda", target=measured_target, state=measured_state, threads=8)
+evidence = [
+    pyreloc.CompletedCost(ctx, row_id, sample_id, lower_us=lo, median_us=mid, upper_us=hi)
+    for row_id, sample_id, lo, mid, hi in measurements
+]
+costs = pyreloc.TypedCosts(target=live_target, state=live_state, evidence=evidence)
+template = pyreloc.prepare_dispatch_template(bound, "h2d", "cuda", completed=costs)
+print(template.selection, template.cost_decision)
+request = pyreloc.prepare_dispatch_from_template(template, source_view, destination_view)
+```
+
+The caller supplies the live hardware and software fingerprint and the
+execution state. Include pinning, streams, buffers, resource reuse and
+completion settings in that state. Rebuild the profile with the new live
+identities when they change. Dispatch cannot infer these settings from
+the plan or check options supplied later at execution. The native lookup
+also checks direction, device kind, threads, bound layout, stage arithmetic,
+shapes and exact parameter bytes. The printable `plan_key` omits parameter
+values and is insufficient as a cache key on its own.
+
+The selector ranks alternatives by upper time bound, device scratch and ID.
+It requires a saving strictly above the larger of 10 µs and 5% of the CPU
+lower bound by default. A matching paired bound takes precedence over
+subtracting the candidate upper bound from the CPU lower bound.
+Missing, ambiguous or invalid evidence leaves that row unpriced.
+The decision records exclusions and the comparison. Its `pinned_bytes`
+field is zero because typed rows reserve no pinned capacity at selection.
+See the execution report for actual staging.
+
+In Torch, pass the same `completed=costs` to `prepare_typed_transfer`.
+The cached native template owns the selected row. Execution rechecks live
+inputs and binds fresh views without consulting the profile again.
+The report's `id` identifies the executed implementation and `policy`
+is `completed` even when the comparison keeps the CPU reference.
+The [local H2D study](../bench/issue401/TYPED.md) missed the held-out
+targets. The default remains unchanged.
 
 ## Byte accounting
 

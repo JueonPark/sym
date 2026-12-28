@@ -18,6 +18,9 @@ The [admission study](ADMISSION.md) measures retained and replaced graphs,
 Real-ESRGAN request latency and the separate transparent Torch experiment for
 [#408](https://github.com/JueonPark/sym/issues/408).
 
+The [typed H2D study](TYPED.md) compares equal-wire implementations and
+checks CPU fallback on held-out shapes for [#409](https://github.com/JueonPark/sym/issues/409).
+
 ## Download and verify the recorded run
 
 The [#401 Artifacts Wiki](https://github.com/JueonPark/sym/wiki/Artifacts-Issue-401)

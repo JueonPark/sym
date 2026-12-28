@@ -1331,8 +1331,8 @@ PYBIND11_MODULE(_pyreloc, m) {
 
   // R2 (issue #146): validated forward transfer requests; Torch-free.
   registerTransferBindings(m);
-  registerDispatchBindings(m);
   registerCostEvaluatorBindings(m);
+  registerDispatchBindings(m);
   // T4 Task 3 (issue #137): owned bridge to the existing prefolder; Torch-free.
   registerPrefoldBindings(m);
 }

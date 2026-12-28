@@ -359,3 +359,73 @@ def test_dispatch_template_revalidates_views_and_has_no_execution_state(artifact
     cuda_template = pyreloc.prepare_dispatch_template(bound, "h2d", "cuda", policy="original_cpu")
     with pytest.raises(pyreloc.TransferError, match="backend_mismatch"):
         pyreloc.prepare_dispatch_from_template(cuda_template, view(src), view(dst))
+
+
+def measured(bound, prices, *, direction="h2d", device="cuda", target="pilot", state="warm",
+             threads=8, **overrides):
+    context = pyreloc.typed_cost_context(bound, direction, device, target=target, state=state, threads=threads)
+    evidence = [pyreloc.CompletedCost(context, f"typed.v1/{direction}/{label}", "sample-" + label,
+                                      lower_us=us-1, median_us=us, upper_us=us+1)
+                for label, us in prices.items()]
+    return pyreloc.TypedCosts(target=overrides.get("live_target", target),
+                             state=overrides.get("live_state", state), evidence=evidence)
+
+
+@pytest.mark.parametrize("winner", ["cpu_stages_cuda_stages@0", "cuda_relocate_f32"])
+def test_completed_dispatch_compares_equal_wire_rows_before_pruning(artifacts, winner):
+    bound = bound_for(artifacts, "quant_dequant", {"N": 16})
+    costs = measured(bound, {"cpu_reference": 120, "cpu_stages_cuda_stages@1": 70,
+                             winner: 30, "cuda_dequant_relocate": 5})
+    expected = f"typed.v1/h2d/{winner}"
+    direct = pyreloc.select_dispatch(bound, "h2d", "cuda", completed=costs)
+    template = pyreloc.prepare_dispatch_template(bound, "h2d", "cuda", completed=costs)
+    assert template.selection == direct
+    assert direct["id"] == expected and direct["implementation"] == winner
+    assert direct["policy"] == "completed" and direct["placement_reason"] == "profitable"
+    assert direct["wire_bytes"] == 64
+    decision = template.cost_decision
+    assert decision["selected_id"] == expected
+    assert decision["baseline"]["evidence_id"] == "sample-cpu_reference"
+    rows = {r["id"]: r for r in decision["rows"]}
+    assert len(rows) == 5
+    assert rows["typed.v1/h2d/cuda_dequant_relocate"]["exclusion"]
+    assert rows["typed.v1/h2d/cuda_dequant_relocate"]["estimate"] is None
+    assert rows[expected]["estimate"]["median_us"] == 30
+    assert pyreloc.select_dispatch(bound, "h2d", "cuda", implementation=expected)["id"] == expected
+    with pytest.raises(pyreloc.TransferError, match="implementation_unavailable"):
+        pyreloc.select_dispatch(bound, "d2h", "cuda", implementation=expected)
+
+
+def test_completed_dispatch_keeps_cpu_when_context_or_gain_is_missing(artifacts):
+    bound = bound_for(artifacts, "quant_dequant", {"N": 16})
+    prices = {"cpu_reference": 120, "cpu_stages_cuda_stages@0": 30}
+    for kwargs in (dict(live_state="cold"), dict(live_target="other"), dict(threads=2),
+                   dict(device="host"), dict(direction="d2h")):
+        costs = measured(bound, prices, **kwargs)
+        result = pyreloc.select_dispatch(bound, "h2d", "cuda", completed=costs)
+        assert result["implementation"] == "cpu_reference"
+        assert result["placement_reason"] == "baseline_cost_unknown"
+    near = measured(bound, {"cpu_reference": 120, "cpu_stages_cuda_stages@0": 108})
+    assert pyreloc.select_dispatch(bound, "h2d", "cuda", completed=near)["placement_reason"] == "insufficient_gain"
+    costs = measured(bound, prices)
+    other = bound_for(artifacts, "quant_dequant", {"N": 32})
+    assert pyreloc.select_dispatch(other, "h2d", "cuda", completed=costs)["implementation"] == "cpu_reference"
+    forced = pyreloc.select_dispatch(bound, "h2d", "cuda", completed=costs, policy="original_cpu")
+    assert forced["policy"] == "original_cpu"
+    assert pyreloc.select_dispatch(bound, "h2d", "cuda", completed=costs,
+                                   implementation="cpu_stages_cuda_stages@1")["wire_bytes"] == 16
+
+
+def test_completed_dispatch_d2h_and_parameter_identity(artifacts):
+    def bind(s, zp):
+        return bound_for(artifacts, "dequant_runtime", {"N": 8},
+                         {"s": scalar_f32(s), "zp": scalar_i32(zp)})
+
+    bound = bind(.5, 0)
+    costs = measured(bound, {"cpu_reference": 120, "cuda_stages_then_cpu@1": 30}, direction="d2h")
+    selected = pyreloc.select_dispatch(bound, "d2h", "cuda", completed=costs)
+    assert selected["id"] == "typed.v1/d2h/cuda_stages_then_cpu@1"
+    for stale in (bind(.25, 0), bind(.5, 1)):
+        row = pyreloc.select_dispatch(stale, "d2h", "cuda", completed=costs)
+        assert row["implementation"] == "cpu_reference"
+        assert row["placement_reason"] == "baseline_cost_unknown"

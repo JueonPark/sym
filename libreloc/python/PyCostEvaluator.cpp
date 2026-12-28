@@ -25,7 +25,7 @@ py::dict report(const Estimate &estimate) {
   return result;
 }
 
-py::dict report(const GraphDecision &decision) {
+py::dict decisionReport(const ImplementationDecision &decision) {
   py::list rows;
   for (const auto &row : decision.rows) {
     py::dict description("id"_a = row.id, "device_bytes"_a = row.deviceBytes,
@@ -36,19 +36,27 @@ py::dict report(const GraphDecision &decision) {
       description["estimate"] = report(*row.cost);
     rows.append(std::move(description));
   }
-  py::dict result(
-      "action"_a =
-          (decision.action == GraphAction::Choose ? "choose" : "keep_fx"),
-      "reason"_a = decision.reason, "selected_id"_a = decision.selectedId,
-      "baseline"_a = report(decision.baseline), "rows"_a = rows,
-      "comparison"_a = py::none());
+  py::dict result("reason"_a = decision.reason,
+                  "selected_id"_a = decision.selectedId,
+                  "baseline"_a = report(decision.baseline), "rows"_a = rows,
+                  "comparison"_a = py::none());
   if (const auto &c = decision.comparison)
     result["comparison"] = py::dict("id"_a = c->id, "paired"_a = c->paired,
                                     "saving_lower_us"_a = c->savingLowerUs,
                                     "required_us"_a = c->requiredUs);
   return result;
 }
+py::dict report(const GraphDecision &decision) {
+  auto result = decisionReport(decision);
+  result["action"] =
+      decision.action == GraphAction::Choose ? "choose" : "keep_fx";
+  return result;
+}
 } // namespace
+
+py::dict typedDecisionReport(const ImplementationDecision &decision) {
+  return decisionReport(decision);
+}
 
 void registerCostEvaluatorBindings(py::module_ &m) {
   py::class_<CostContext>(m, "CostContext")
@@ -81,6 +89,21 @@ void registerCostEvaluatorBindings(py::module_ &m) {
            "context"_a, "row_id"_a, "evidence_id"_a, py::kw_only(),
            "lower_us"_a, "median_us"_a, "upper_us"_a,
            "components_us"_a = py::dict(), "paired"_a = py::none());
+
+  py::class_<TypedCosts>(m, "TypedCosts")
+      .def(py::init([](std::string target, std::string state,
+                       std::vector<CompletedCost> evidence, double floor,
+                       double relative) {
+             return TypedCosts{std::move(target),
+                               std::move(state),
+                               std::move(evidence),
+                               {floor, relative}};
+           }),
+           py::kw_only(), "target"_a, "state"_a, "evidence"_a,
+           "min_saving_us"_a = SavingsPolicy{}.minSavingUs,
+           "relative_margin"_a = SavingsPolicy{}.relativeMargin)
+      .def_readonly("target", &TypedCosts::target)
+      .def_readonly("state", &TypedCosts::state);
 
   m.def(
       "estimate",

@@ -41,6 +41,13 @@ def test_symbolic_native_execution_and_accounting(artifact, rows, width, count):
     assert bound.result_extents == [count, width]
     out = np.empty((count, width), np.float16)
     program = pyreloc.prepare_index_select_program(bound, view(x))
+    assert 'id' not in pyreloc.query_capability(program, 'h2d', 'host')['eligible'][0]
+    assert 'id' not in pyreloc.select_dispatch(program, 'h2d', 'host')
+    with pytest.raises(pyreloc.TransferError, match='implementation_unavailable'):
+        pyreloc.select_dispatch(program, 'h2d', 'host', implementation='typed.v1/h2d/cpu_reference')
+    costs = pyreloc.TypedCosts(target='local', state='warm', evidence=[])
+    with pytest.raises(pyreloc.TransferError, match='invalid_options'):
+        pyreloc.select_dispatch(program, 'h2d', 'host', completed=costs)
     request = pyreloc.prepare_dispatch(program, view(x), view(out), 'h2d')
     report = pyreloc.execute_dispatch(request, gather_threads=2)
     np.testing.assert_array_equal(out, x[indices].astype(np.float16))

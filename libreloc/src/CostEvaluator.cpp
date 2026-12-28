@@ -24,7 +24,10 @@ std::string planKey(const D2HPlan &plan) {
 bool matches(const CostContext &a, const CostContext &b) {
   return a.plan == b.plan && a.graph == b.graph && a.endpoint == b.endpoint &&
          a.target == b.target && a.state == b.state &&
-         a.fusionKnown == b.fusionKnown;
+         a.fusionKnown == b.fusionKnown &&
+         (a.parameterBytes == b.parameterBytes ||
+          (a.parameterBytes && b.parameterBytes &&
+           *a.parameterBytes == *b.parameterBytes));
 }
 
 bool known(const std::string &id) { return !id.empty() && id != "unknown"; }
@@ -79,7 +82,14 @@ void checkPinning(const std::vector<D2HCandidate> &candidates,
   }
 }
 
-void compare(GraphDecision &decision, const SavingsPolicy &policy) {
+void validate(const SavingsPolicy &policy) {
+  if (!nonnegative(policy.minSavingUs) || !nonnegative(policy.relativeMargin))
+    throw std::invalid_argument(
+        "savings margins must be finite and nonnegative");
+}
+
+void compare(ImplementationDecision &decision, const SavingsPolicy &policy,
+             const std::string &incumbent) {
   const auto *baseline = std::get_if<CompletedCost>(&decision.baseline);
   if (!baseline) {
     decision.reason = "baseline_cost_unknown";
@@ -90,11 +100,13 @@ void compare(GraphDecision &decision, const SavingsPolicy &policy) {
     return std::tie(priced(r)->upperUs, r.deviceBytes, r.pinnedBytes, r.id);
   };
   for (const auto &row : decision.rows)
-    if (priced(row) && (!best || rank(row) < rank(*best)))
+    if (row.id != incumbent && priced(row) &&
+        (!best || rank(row) < rank(*best)))
       best = &row;
   if (!best) {
-    bool eligible = std::any_of(decision.rows.begin(), decision.rows.end(),
-                                [](const auto &row) { return !row.exclusion; });
+    bool eligible = std::any_of(
+        decision.rows.begin(), decision.rows.end(),
+        [&](const auto &row) { return row.id != incumbent && !row.exclusion; });
     decision.reason =
         eligible ? "no_priced_candidate" : "no_eligible_candidate";
     return;
@@ -111,12 +123,127 @@ void compare(GraphDecision &decision, const SavingsPolicy &policy) {
     decision.reason = "insufficient_gain";
     return;
   }
-  decision.action = GraphAction::Choose;
   decision.reason = "profitable";
   decision.selectedId = best->id;
 }
 
 } // namespace
+
+// Serialize the semantic binding, never addresses, live views or timing advice.
+// Length prefixes distinguish dimensions, postfix streams and parameter names.
+CostContext CostContext::forTyped(const TypedBoundPlan &plan,
+                                  TransferDirection direction, bool cuda,
+                                  int threads, std::string target,
+                                  std::string state) {
+  if (threads < 1)
+    throw std::invalid_argument("threads must be positive");
+  std::string key = "typed.v" + std::to_string(kTypedWireFormatVersion);
+  auto add = [&](auto x) {
+    key += "/" + std::to_string(static_cast<uint64_t>(x));
+  };
+  auto array = [&](const auto &xs) {
+    add(xs.size());
+    for (auto x : xs)
+      add(x);
+  };
+  auto type = [&](ElementType t) {
+    add(t.kind);
+    add(t.bitwidth);
+  };
+  auto parameters = std::make_shared<std::vector<uint8_t>>();
+  auto parameter = [&](const BoundParameter &p) {
+    add(p.present);
+    if (!p.present)
+      return;
+    type(p.elementType);
+    add(p.length);
+    add(p.bindingName.size());
+    key += ":" + p.bindingName;
+    add(p.bytes.size());
+    parameters->insert(parameters->end(), p.bytes.begin(), p.bytes.end());
+  };
+
+  add(direction);
+  add(cuda);
+  add(threads);
+  array(plan.symbols);
+  array(plan.sourceExtents);
+  array(plan.resultExtents);
+  type(plan.sourceType);
+  type(plan.resultType);
+  const auto &layout = plan.layout;
+  array(layout.extents);
+  array(layout.srcStrides);
+  array(layout.dstStrides);
+  array(layout.perm);
+  add(layout.strategy);
+  add(layout.requiredAlignments.size());
+  for (const auto &alignment : layout.requiredAlignments) {
+    add(alignment.axis);
+    add(alignment.bytes);
+  }
+  add(layout.padRegions.size());
+  for (const auto &pad : layout.padRegions) {
+    add(pad.axis);
+    add(pad.lo);
+    add(pad.hi);
+    add(pad.fillBits);
+  }
+  add(plan.fills.size());
+  for (const auto &fill : plan.fills) {
+    add(fill.dstAxis);
+    add(fill.stage);
+    type(fill.type);
+    add(fill.bits);
+  }
+  add(plan.stages.size());
+  for (const auto &stage : plan.stages) {
+    add(stage.transform);
+    add(stage.policy);
+    type(stage.input.type);
+    add(stage.input.signedness);
+    type(stage.output.type);
+    add(stage.output.signedness);
+    array(stage.shape);
+    add(stage.axis);
+    add(stage.hasChannel);
+    add(stage.channel.size());
+    for (const auto &token : stage.channel) {
+      add(token.op);
+      add(token.value);
+    }
+    parameter(stage.scale);
+    parameter(stage.zeroPoint);
+  }
+  return {std::move(key),   "typed.v1", "completed_dispatch", std::move(target),
+          std::move(state), true,       std::move(parameters)};
+}
+
+ImplementationDecision selectTyped(const TypedBoundPlan &plan,
+                                   TransferDirection direction, bool cuda,
+                                   int threads,
+                                   const dispatch::Capability &capability,
+                                   const TypedCosts &costs) {
+  validate(costs.margins);
+  auto context = CostContext::forTyped(plan, direction, cuda, threads,
+                                       costs.target, costs.state);
+  auto incumbent = dispatch::typedId(direction, dispatch::kCpuReference);
+  ImplementationDecision result;
+  result.baseline = estimate(context, incumbent, costs.evidence);
+  for (const auto &row : capability.eligible) {
+    auto id = dispatch::typedId(direction, row.label());
+    result.rows.push_back({id, static_cast<uint64_t>(row.deviceTempBytes), 0,
+                           std::nullopt,
+                           estimate(context, id, costs.evidence)});
+  }
+  for (const auto &row : capability.excluded)
+    result.rows.push_back(
+        {dispatch::typedId(direction, row.id), 0, 0, row.reason, std::nullopt});
+  compare(result, costs.margins, incumbent);
+  if (!result.selectedId)
+    result.selectedId = incumbent;
+  return result;
+}
 
 CostContext CostContext::forD2H(const D2HPlan &plan, std::string graph,
                                 std::string endpoint, std::string target,
@@ -153,9 +280,7 @@ GraphDecision select(const D2HPlan &plan, const CostContext &context,
                      const std::vector<CompletedCost> &evidence,
                      const D2HCapabilities &target, const D2HPolicy &limits,
                      const SavingsPolicy &policy) {
-  if (!nonnegative(policy.minSavingUs) || !nonnegative(policy.relativeMargin))
-    throw std::invalid_argument(
-        "savings margins must be finite and nonnegative");
+  validate(policy);
   if (limits.forceCut && *limits.forceCut >= plan.cuts.size())
     throw std::invalid_argument("force_cut must be a boundary from 0 to 5");
 
@@ -186,7 +311,9 @@ GraphDecision select(const D2HPlan &plan, const CostContext &context,
   else {
     if (limits.pinning == PinningPolicy::Auto)
       checkPinning(candidates, decision.rows, policy);
-    compare(decision, policy);
+    compare(decision, policy, kIntactFX);
+    if (decision.selectedId)
+      decision.action = GraphAction::Choose;
   }
   return decision;
 }
