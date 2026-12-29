@@ -23,5 +23,10 @@ std::vector<IndexedSchedule>
 indexedSchedules(const BoundPlan &wire, const TransferOptions &options,
                  unsigned threads, int streams, ScratchLimits limits,
                  const std::vector<ScratchBlock> &blocks);
+
+/// Rank one admitted request's controls and apply the choice to a
+/// call-local copy of the options. Entry zero is the configured schedule.
+IndexedDecision selectIndexedSchedule(const std::vector<IndexedSchedule> &plans,
+                                      TransferOptions &execution);
 } // namespace reloc::dispatch
 #endif

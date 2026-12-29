@@ -16,6 +16,85 @@ BoundPlan wire(int64_t rows, int64_t columns = 100) {
   return w;
 }
 
+TEST(IndexedSelection, CostsAccountForOverlapAndTailOnce) {
+  auto parsed = costmodel::CostModel::parse(
+      "# costmodel calibration v0\nindexed.pinned.t4.producer_gbps 10\n"
+      "indexed.pinned.h2d_gbps 5\nindexed.pinned.submit_us 10\n"
+      "indexed.pinned.t4.dispatch_us 0\n");
+  TransferOptions opts;
+  opts.indexedCalibration = &std::get<costmodel::CostModel>(parsed);
+  opts.chunkSizeOverride = 1000000;
+  auto estimate = [&](int buffers, int rows) {
+    opts.nBuffers = buffers;
+    auto plans = indexedSchedules(wire(rows, 1000), opts, 4, 1, {0, 0}, {});
+    return selectIndexedSchedule(plans, opts);
+  };
+  const auto d = estimate(2, 1500);
+  EXPECT_EQ(d.evidence, "calibrated");
+  EXPECT_EQ(d.reason, "explicit_chunk");
+  EXPECT_DOUBLE_EQ(d.producerUs, 300);
+  EXPECT_DOUBLE_EQ(d.submitUs, 30);
+  EXPECT_DOUBLE_EQ(d.copyUs, 600);
+  EXPECT_DOUBLE_EQ(d.estimateUs, 710);
+  EXPECT_DOUBLE_EQ(estimate(1, 1500).estimateUs, 930);
+  EXPECT_DOUBLE_EQ(estimate(2, 1250).estimateUs, 610);
+}
+
+TEST(IndexedSelection, SelectsOnceAndLeavesOverridesAlone) {
+  auto choose = [](TransferOptions options, size_t cap, unsigned threads) {
+    auto plans =
+        indexedSchedules(wire(1024, 1024), options, threads, 1, {cap, cap}, {});
+    auto decision = selectIndexedSchedule(plans, options);
+    return std::make_pair(decision, options);
+  };
+  TransferOptions opts;
+  auto [stream, streamOptions] = choose(opts, 4 * MiB, 8);
+  EXPECT_EQ(stream.selected.mode, "streamed");
+  EXPECT_EQ(streamOptions.chunkSizeOverride, 0u);
+  // One worker still permits overlap with DMA through a two-slot ring.
+  EXPECT_NE(choose(opts, 4 * MiB, 1).first.selected.mode, "streamed");
+  auto [bounded, ring] = choose(opts, MiB, 8);
+  EXPECT_EQ(bounded.reason, "incumbent_excluded");
+  EXPECT_EQ(ring.chunkSizeOverride, MiB);
+  EXPECT_EQ(ring.nBuffers, 1);
+  EXPECT_EQ(choose(opts, 1024, 8).first.reason, "no_feasible_schedule");
+  opts.chunkSizeOverride = 512 * 1024;
+  opts.nBuffers = 2;
+  auto [fixed, same] = choose(opts, 512 * 1024, 8);
+  EXPECT_EQ(fixed.reason, "explicit_chunk");
+  EXPECT_EQ(fixed.selected.exclusion, "live_limit");
+  EXPECT_EQ(same.chunkSizeOverride, opts.chunkSizeOverride);
+  EXPECT_EQ(same.nBuffers, 2);
+  opts.pipelineTypedH2D = false;
+  EXPECT_EQ(choose(opts, MiB, 8).first.reason, "explicit_whole");
+}
+
+TEST(IndexedSelection, MatchedCalibrationCanChangeTheChoice) {
+  auto parsed = costmodel::CostModel::parse(
+      "# costmodel calibration v0\nindexed.pinned.submit_us 10000\n");
+  TransferOptions opts;
+  auto plans =
+      indexedSchedules(wire(122177), opts, 8, 1, {32 * MiB, 32 * MiB}, {});
+  opts.indexedCalibration = &std::get<costmodel::CostModel>(parsed);
+  auto d = selectIndexedSchedule(plans, opts);
+  EXPECT_EQ(d.selected.mode, "whole");
+  EXPECT_EQ(d.evidence, "partial_calibration");
+  EXPECT_FALSE(opts.pipelineTypedH2D);
+}
+
+TEST(IndexedSelection, UnusableRatesCannotRejectFeasibleSchedules) {
+  auto parsed = costmodel::CostModel::parse(
+      "# costmodel calibration v0\nindexed.pinned.t8.producer_gbps 1e-310\n"
+      "indexed.pageable.h2d_gbps 2\n");
+  TransferOptions opts;
+  auto plans = indexedSchedules(wire(122177), opts, 8, 1, {MiB, MiB}, {});
+  opts.indexedCalibration = &std::get<costmodel::CostModel>(parsed);
+  const auto selected = selectIndexedSchedule(plans, opts);
+  EXPECT_EQ(selected.reason, "incumbent_excluded");
+  EXPECT_EQ(selected.evidence, "heuristic");
+  EXPECT_TRUE(selected.selected.exclusion.empty());
+}
+
 TEST(IndexedSchedule, PhysicalRowsTailAndWholeControls) {
   TransferOptions opts;
   opts.chunkSizeOverride = 1;

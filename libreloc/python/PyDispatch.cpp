@@ -75,6 +75,20 @@ py::dict rowDict(const reloc::dispatch::Implementation &row,
   return out;
 }
 
+py::dict scheduleDict(const reloc::dispatch::IndexedSchedule &p) {
+  return py::dict(
+      py::arg("mode") = p.mode, py::arg("exclusion") = p.exclusion,
+      py::arg("target_bytes") = p.targetBytes, py::arg("chunks") = p.chunks,
+      py::arg("chunk_bytes") = p.chunkBytes,
+      py::arg("tail_bytes") = p.tailBytes, py::arg("buffers") = p.buffers,
+      py::arg("streams") = p.streams, py::arg("threads") = p.threads,
+      py::arg("pinned_bytes") = p.pinnedBytes,
+      py::arg("pageable_bytes") = p.pageableBytes,
+      py::arg("reused_buffers") = p.reusedBuffers,
+      py::arg("peak_live_bytes") = p.peakLiveBytes,
+      py::arg("retained_bytes") = p.retainedBytes);
+}
+
 py::dict reportDict(const reloc::dispatch::Report &r) {
   py::dict out;
   out["implementation"] = r.implementation;
@@ -97,20 +111,32 @@ py::dict reportDict(const reloc::dispatch::Report &r) {
   out["host_chunks"] = r.hostChunks;
   out["host_chunk_bytes"] = r.hostChunkBytes;
   out["host_buffers"] = r.hostBuffers;
+  if (r.indexedDecision) {
+    const auto &d = *r.indexedDecision;
+    py::dict decision;
+    decision["selected"] = scheduleDict(d.selected);
+    decision["reason"] = d.reason;
+    decision["evidence"] = d.evidence;
+    decision["decision_ns"] = d.decisionNs;
+    decision["producer_us"] = d.producerUs;
+    decision["submit_us"] = d.submitUs;
+    decision["copy_us"] = d.copyUs;
+    decision["estimate_us"] = d.estimateUs;
+    decision["actual_copies"] = d.actualCopies;
+    decision["peak_live_bytes"] = d.peakLiveBytes;
+    decision["retained_bytes"] = d.retainedBytes;
+    decision["peak_live_pinned_bytes"] = d.peakPinnedBytes;
+    decision["retained_pinned_bytes"] = d.retainedPinnedBytes;
+    decision["host_pipeline"] = r.hostPipeline;
+    decision["host_chunks"] = r.hostChunks;
+    decision["host_chunk_bytes"] = r.hostChunkBytes;
+    decision["host_buffers"] = r.hostBuffers;
+    out["indexed_decision"] = std::move(decision);
+  }
   if (!r.indexedSchedules.empty()) {
     py::list plans;
     for (const auto &p : r.indexedSchedules)
-      plans.append(py::dict(
-          py::arg("mode") = p.mode, py::arg("exclusion") = p.exclusion,
-          py::arg("target_bytes") = p.targetBytes, py::arg("chunks") = p.chunks,
-          py::arg("chunk_bytes") = p.chunkBytes,
-          py::arg("tail_bytes") = p.tailBytes, py::arg("buffers") = p.buffers,
-          py::arg("streams") = p.streams, py::arg("threads") = p.threads,
-          py::arg("pinned_bytes") = p.pinnedBytes,
-          py::arg("pageable_bytes") = p.pageableBytes,
-          py::arg("reused_buffers") = p.reusedBuffers,
-          py::arg("peak_live_bytes") = p.peakLiveBytes,
-          py::arg("retained_bytes") = p.retainedBytes));
+      plans.append(scheduleDict(p));
     out["indexed_schedules"] = std::move(plans);
   }
   out["staging"] = stagingReport(r.staging);
@@ -193,7 +219,8 @@ py::dict executeDispatchPy(
     std::shared_ptr<reloc::GatherPool> pool, const std::string &pinning,
     std::optional<size_t> minPinnedBytes, bool directDenseUpload, bool pipeline,
     size_t chunkSize, std::shared_ptr<reloc::dispatch::Resources> resources,
-    const py::object &owners, bool reportIndexedSchedules) {
+    const py::object &owners, bool reportIndexedSchedules, bool autoIndexedH2D,
+    const reloc::costmodel::CostModel *indexedCalibration) {
   if (request.executing)
     raise({"already_executed", "typed request is executing"});
   request.executing = true;
@@ -225,6 +252,10 @@ py::dict executeDispatchPy(
   options.directDenseUpload = directDenseUpload;
   options.pipelineTypedH2D = pipeline;
   options.reportIndexedSchedules = reportIndexedSchedules;
+  if (indexedCalibration && !autoIndexedH2D)
+    throw py::value_error("indexed_calibration requires auto_indexed_h2d");
+  options.autoIndexedH2D = autoIndexedH2D;
+  options.indexedCalibration = indexedCalibration;
   options.chunkSizeOverride = chunkSize;
   options.gatherThreads = static_cast<unsigned>(gatherThreads);
   options.gather = pool.get();
@@ -238,11 +269,11 @@ py::dict executeDispatchPy(
   const int device = request.source.kind == reloc::MemoryKind::Cuda
                          ? request.source.device
                          : request.destination.device;
-  if (reportIndexedSchedules &&
+  if ((reportIndexedSchedules || autoIndexedH2D) &&
       (!cuda || !token || !directDenseUpload ||
        !request.program.indexedSourceRows ||
        request.direction != reloc::TransferDirection::HostToDevice))
-    throw py::value_error("schedule reporting needs an owned indexed CUDA "
+    throw py::value_error("scheduling needs an owned indexed CUDA "
                           "upload with direct_dense_upload");
   std::optional<reloc::TransferError> error;
   {
@@ -967,6 +998,8 @@ void registerDispatchBindings(py::module_ &m) {
         py::arg("chunk_size") = 0, py::arg("resources") = nullptr,
         py::arg("owners") = py::none(),
         py::arg("report_indexed_schedules") = false,
+        py::arg("auto_indexed_h2d") = false,
+        py::arg("indexed_calibration") = nullptr,
         "Run the selected row and block until this request's work completed; "
         "returns the report with payload_bytes_transferred filled in. "
         "caller_stream orders every private stream after the caller's "

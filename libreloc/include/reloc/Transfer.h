@@ -155,6 +155,10 @@ struct TransferOptions {
   // Blocking indexed dispatch through Resources with direct dense upload.
   // Inspect the leased scratch arena without allocating alternative buffers.
   bool reportIndexedSchedules = false;
+  // Opt in only for a blocking indexed H2D dispatch through Resources.
+  // The calibration is borrowed for this call. Explicit controls win.
+  bool autoIndexedH2D = false;
+  const costmodel::CostModel *indexedCalibration = nullptr;
 };
 
 inline StagingDecision selectStaging(const TransferOptions &options,

@@ -50,7 +50,7 @@ def checkpoint_revision(model, revision):
     return sha
 
 
-def measure(torch, device, arms, requests, check, args, *, sym_stats, per_response=None):
+def measure(torch, device, arms, requests, check, args, *, sym_stats, per_response=None, sym_response=None):
     """Validate every request, then rotate completed-request measurements."""
     names = tuple(arms)
     if not requests or names[0] == "sym" or "sym" not in arms:
@@ -82,6 +82,8 @@ def measure(torch, device, arms, requests, check, args, *, sym_stats, per_respon
                 times.append((perf_counter_ns() - start) / 1e6)
                 if per_response is not None:
                     details.append(per_response(output))
+                elif name == "sym" and sym_response is not None:
+                    details.append(sym_response())
                 del output
             row = {
                 "round": round_id, "arm": name, "completed_ms": times, "p50_ms": median(times),

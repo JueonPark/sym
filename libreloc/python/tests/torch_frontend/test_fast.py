@@ -85,6 +85,99 @@ def test_indexed_program_matches_eager_and_checks_indices(fast, cuda_device, row
         program.execute(source, index[:1].to(torch.int16))
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("budget", [4, 8, 9, 18, 32, 64])
+@pytest.mark.parametrize("pinning", ["pinned", "pageable"])
+def test_indexed_auto_is_online_and_bounded(compiler, cuda_device, budget, pinning):
+    source = torch.randn(311, 100)
+
+    def replay(suffix):
+        with FastTransfers(cuda_device, compiler=compiler, gather_threads=8, contexts=1,
+                           pinning=pinning, max_scratch_bytes=budget << 20) as owner:
+            program = owner.indexed(gather_recipe(100))
+            choices = []
+            for step, count in enumerate([7, 122177, 8192, 122177, suffix]):
+                ids = (torch.arange(count) + step) % 311
+                source.add_(1)
+                out = torch.empty(count, 100, dtype=torch.float16, device=cuda_device) if step == 3 else None
+                result = program.execute(source, ids, out=out, auto_schedule=True)
+                assert torch.equal(result.cpu(), source.index_select(0, ids).half())
+                d = program.last_schedule
+                p = d["selected"]
+                assert not p["exclusion"] and d["reason"] in ("minimum_cost", "incumbent_excluded")
+                assert d["evidence"] == "heuristic" and d["decision_ns"] > 0
+                assert p["chunks"] == d["actual_copies"] == d["host_chunks"]
+                assert p["buffers"] == d["host_buffers"]
+                assert p["chunk_bytes"] == d["host_chunk_bytes"]
+                assert p["peak_live_bytes"] == d["peak_live_bytes"] <= budget << 20
+                assert p["retained_bytes"] == d["retained_bytes"] <= budget << 20
+                for field in ("peak_live_bytes", "retained_bytes"):
+                    assert d[field.replace("_bytes", "_pinned_bytes")] == (d[field] if pinning == "pinned" else 0)
+                choices.append((p, d["estimate_us"]))
+            assert owner.stats()["logical_transfers"] == 5
+            assert choices[0][0]["mode"] == "whole"
+            # At 4 MiB two grown 2 MiB slots cannot coexist.
+            if budget >= 8:
+                assert choices[1][0]["chunks"] < 24
+            assert choices[1][0]["buffers"] == (2 if pinning == "pinned" else 1)
+            return choices[:-1]
+
+    assert replay(32) == replay(132936)
+
+
+@pytest.mark.gpu
+def test_indexed_auto_respects_overrides_and_live_failure(compiler, cuda_device):
+    source = torch.randn(12, 100)
+    ids = torch.arange(10000) % 12
+    with FastTransfers(cuda_device, compiler=compiler, contexts=1, chunk_size=701, n_buffers=1) as owner:
+        program = owner.indexed(gather_recipe(100))
+        program.execute(source, ids[:12])
+        assert program.last_schedule is None
+        program.execute(source, ids[:12], auto_schedule=True)
+        assert program.last_schedule["reason"] == "explicit_chunk"
+        assert program.last_schedule["host_chunks"] == 4
+        assert program.last_schedule["host_buffers"] == 1
+        program.execute(source, ids[:12], auto_schedule=True, pipeline=False)
+        assert program.last_schedule["reason"] == "explicit_whole"
+        assert program.last_schedule["actual_copies"] == 1
+    with FastTransfers(cuda_device, compiler=compiler, contexts=1, max_scratch_bytes=1 << 20) as owner:
+        program = owner.indexed(gather_recipe(100))
+        out = program.execute(source, ids, auto_schedule=True)
+        assert torch.equal(out.cpu(), source.index_select(0, ids).half())
+        assert program.last_schedule["reason"] == "incumbent_excluded"
+        assert program.last_schedule["host_buffers"] == 1
+        before = owner.stats()["resources"]["copy_calls"]
+        with pytest.raises(RuntimeError, match="live-byte limit"):
+            program.execute(source, ids, pipeline=False, auto_schedule=True)
+        assert owner.stats()["resources"]["copy_calls"] == before
+        assert program.last_schedule is None
+
+
+@pytest.mark.gpu
+def test_indexed_auto_calibration_and_no_feasible_row(compiler, cuda_device, tmp_path):
+    fixture = tmp_path / "cost.cal"
+    fixture.write_text("# costmodel calibration v0\nindexed.pinned.submit_us 10000\n")
+    calibration = pyreloc.load_calibration(str(fixture))
+    x = torch.randn(11, 100)
+    ids = torch.arange(60000) % 11
+    with FastTransfers(cuda_device, compiler=compiler, contexts=1) as owner:
+        program = owner.indexed(gather_recipe(100))
+        with pytest.raises(ValueError, match="auto_schedule"):
+            program.execute(x, ids, calibration=calibration)
+        program.execute(x, ids, auto_schedule=True, calibration=calibration)
+        assert program.last_schedule["evidence"] == "partial_calibration"
+        assert program.last_schedule["host_chunks"] == 1
+        program.execute(x, ids, auto_schedule=True)
+        assert program.last_schedule["evidence"] == "heuristic"
+        assert program.last_schedule["host_chunks"] > 1
+    with FastTransfers(cuda_device, compiler=compiler, contexts=1, max_scratch_bytes=199) as owner:
+        program = owner.indexed(gather_recipe(100))
+        with pytest.raises(RuntimeError, match="live-byte limit"):
+            program.execute(x, ids[:10], auto_schedule=True)
+        assert owner.stats()["resources"]["copy_calls"] == 0
+        assert not owner.stats()["resources"]["quarantined"]
+
+
 def test_bind_indexed_from_pointer_matches_bytes_binding(compiler):
     compiled = compiler.compile(gather_recipe(8))
     index = torch.tensor([3, 0, 7, 7, 1])

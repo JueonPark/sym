@@ -97,12 +97,22 @@ needs only Torch and Sym and loads the artifact with `weights_only=True`.
 Sampling and training are outside the inference timer. The benchmark uses
 FP16 features and weights, with FP32 neighborhood reductions in both arms.
 
-The benchmark selects one staging schedule for the frozen trace. When every
-FP16 fetch is at least 16 MiB and the pinned budget is at least 9 MiB, Sym
-uses two 4 MiB chunks with room for allocator headroom. Smaller or mixed
-traces keep the native schedule. Use `--staging-mib 8` to compare with the
-native chunk size on the default trace. The JSON records payloads, the chunk
-override (`null` means native), the budget, and actual resource counters.
+The default `--schedule trace304` reproduces #304 at 9 MiB. It checks the
+entire frozen trace and sets two 4 MiB slots only when every FP16 fetch is
+at least 16 MiB and the budget reaches 9 MiB. `--schedule legacy` keeps the
+native heuristic. `--schedule whole` requires space for the entire wire.
+
+With `--schedule auto`, the runtime chooses independently on each admitted
+request. Only the trace304 control reads future payload sizes. The three
+other modes default to 32 MiB. Use `--staging-mib` to change the live and
+retained budgets together. Run 4, 8, 9, 18, 32 and 64 MiB separately with
+`--pinning pinned` and `--pinning pageable`. An optional `--calibration`
+file supplies [indexed schedule rates](../../docs/typed-h2d-pipeline.md#automatic-indexed-uploads).
+
+The JSON records program preparation separately. Each measured auto call
+has a decision in the Sym row's `response_metrics`, in request order. These
+include the prediction, decision time in ns, actual copies and memory.
+Decision time is already included in completed latency.
 
 ```sh
 mkdir -p build/real-workload-assets build/real-workload-results
@@ -111,6 +121,7 @@ python -m bench.real_workloads.graphsage prepare \
 # Switch to the CUDA Sym environment for the benchmark.
 python -m bench.real_workloads.graphsage benchmark \
   --artifact build/real-workload-assets/graphsage-products.pt \
+  --schedule auto --staging-mib 32 --pinning pinned \
   --output build/real-workload-results/graphsage.json
 ```
 
