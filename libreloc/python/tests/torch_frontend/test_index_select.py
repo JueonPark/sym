@@ -44,12 +44,14 @@ def native_binding(compiler, x, index, dtype):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize('budget', [4, 8, 9])
-def test_indexed_schedule_exclusions_match_cuda_allocations(compiler, cuda_device, budget):
+@pytest.mark.parametrize('pinning', ['pinned', 'pageable'])
+@pytest.mark.parametrize('budget', [4, 8, 9, 18, 32, 64])
+def test_indexed_schedule_exclusions_match_cuda_allocations(compiler, cuda_device, budget, pinning):
     from reloc_torch import TransferResources
     # Two 4 MiB slots need 9 MiB after growth. At 4 MiB a single
     # unrounded slot fits. At 8 MiB the first allocation grows to 4.5 MiB.
     mib = 1 << 20
+    capacity = pinning + '_bytes'
     x = torch.randn(311, 100)
     ids = torch.arange(122177) % 311
     view = _storage_view(x, 'host', -1)
@@ -57,17 +59,20 @@ def test_indexed_schedule_exclusions_match_cuda_allocations(compiler, cuda_devic
     limit = budget * mib
     with TransferResources(max_typed_live_bytes=2 * limit, max_typed_retained_bytes=2 * limit,
                            max_typed_contexts=2, max_typed_contexts_per_device=2) as owner:
-        def run(target=0, buffers=2, *, fails=False):
+        def run(target=0, buffers=2, *, pipeline=True, fails=False):
             out = torch.empty((len(ids), 100), dtype=torch.float16, device=cuda_device)
             req = pyreloc.prepare_dispatch(program, view, _storage_view(out, 'cuda', out.device.index), 'h2d')
             kwargs = dict(resources=owner.native_typed, owners=(x, out), gather_threads=3, n_streams=2,
-                          caller_stream=compat.cuda_stream_handle(out.device), pinning='pinned',
-                          chunk_size=target, n_buffers=buffers, report_indexed_schedules=True)
+                          caller_stream=compat.cuda_stream_handle(out.device), pinning=pinning,
+                          chunk_size=target, n_buffers=buffers, pipeline=pipeline, report_indexed_schedules=True)
             if fails:
+                before = owner.stats()['typed']['copy_calls']
                 with pytest.raises(pyreloc.TransferError, match='live-byte limit'):
                     pyreloc.execute_dispatch(req, **kwargs)
                 assert req.report['indexed_schedules'][0]['exclusion'] == 'live_limit'
                 assert not req.report['executed']
+                assert owner.stats()['typed']['copy_calls'] == before
+                assert not owner.stats()['typed']['quarantined']
                 return
             report = pyreloc.execute_dispatch(req, **kwargs)
             assert torch.equal(out.cpu(), x.index_select(0, ids).half())
@@ -76,8 +81,9 @@ def test_indexed_schedule_exclusions_match_cuda_allocations(compiler, cuda_devic
             assert current['chunks'] == report['host_chunks']
             assert current['chunk_bytes'] == report['host_chunk_bytes']
             assert current['buffers'] == report['host_buffers']
-            assert current['pinned_bytes'] == sum(d['staging_capacity_bytes'] for d in report['staging'])
-            assert current['pageable_bytes'] == 0
+            assert all(d['memory_kind'] == pinning for d in report['staging'])
+            assert current[capacity] == sum(d['staging_capacity_bytes'] for d in report['staging'])
+            assert current['pinned_bytes'] + current['pageable_bytes'] == current[capacity]
             assert current['reused_buffers'] == sum(d['reused'] for d in report['staging'])
             assert current['retained_bytes'] == owner.stats()['typed']['retained_bytes']
             return report['indexed_schedules']
@@ -85,20 +91,35 @@ def test_indexed_schedule_exclusions_match_cuda_allocations(compiler, cuda_devic
         plans = run()
         assert plans[0]['chunks'] == 24
         ring = {p['buffers']: p for p in plans if p['target_bytes'] == 4 * mib and p['mode'] == 'chunked'}
-        assert ring[2]['exclusion'] == ('' if budget == 9 else 'live_limit')
+        assert ring[2]['exclusion'] == ('live_limit' if budget < 9 else '')
         assert not ring[1]['exclusion']
-        assert ring[1]['pinned_bytes'] == (4_194_200 if budget == 4 else 4_718_592)
-        assert run(4 * mib, 1)[0]['pinned_bytes'] == ring[1]['pinned_bytes']
+        assert ring[1][capacity] == (4_194_200 if budget == 4 else 4_718_592)
+        assert run(4 * mib, 1)[0][capacity] == ring[1][capacity]
         x.add_(1)
         assert run(4 * mib, 1)[0]['reused_buffers'] == 1
-        before = owner.stats()['typed']['copy_calls']
         result = run(4 * mib, fails=budget < 9)
-        if budget == 9:
-            assert result[0]['pinned_bytes'] == 9 * mib
+        if budget >= 9:
+            assert result[0][capacity] == 9 * mib
             assert result[0]['chunks'] == 6
-        else:
-            assert owner.stats()['typed']['copy_calls'] == before
-            assert not owner.stats()['typed']['quarantined']
+
+        # Start the larger ring cold, then switch to whole on the same
+        # context. Only the 64 MiB case can keep both sets of buffers.
+        owner.clear()
+        large, = (p for p in plans if p['mode'] == 'chunked' and p['target_bytes'] == 8 * mib
+                  and p['buffers'] == 2)
+        assert large['exclusion'] == ('live_limit' if budget < 17 else '')
+        result = run(8 * mib, fails=budget < 17)
+        if budget >= 18:
+            assert result[0] == large
+            assert large['chunks'] == 3
+            assert large[capacity] == 18 * mib
+
+        whole = run(pipeline=False, fails=limit < 24_435_400)
+        if budget >= 32:
+            assert whole[0]['chunks'] == 1
+            assert whole[0][capacity] == 26 * mib + mib // 4
+            kept = 18 * mib if budget == 64 else 0
+            assert whole[0]['retained_bytes'] == whole[0][capacity] + kept
 
 
 @pytest.mark.gpu

@@ -69,6 +69,37 @@ TEST(IndexedSchedule, FourMiBSlotsRespectGrowthAndRetainedCapacity) {
   EXPECT_EQ(ephemeral.retainedBytes, 0u);
 }
 
+TEST(IndexedSchedule, LargeRingAndWholeShareTheContextBudget) {
+  TransferOptions opts;
+  opts.nBuffers = 2;
+  opts.chunkSizeOverride = 8 * MiB;
+  // The largest of the four GraphSAGE batches has a 25.36 MiB FP16 wire.
+  const auto w = wire(132936);
+  const auto plans = indexedSchedules(w, opts, 8, 1, {18 * MiB, 18 * MiB}, {});
+  const auto &ring = plans.front();
+  ASSERT_TRUE(ring.exclusion.empty());
+  EXPECT_EQ(ring.chunks, 4u);
+  EXPECT_EQ(ring.pinnedBytes, 18 * MiB);
+  opts.pipelineTypedH2D = false;
+  const std::vector<ScratchBlock> idle = {{9 * MiB, false, true, false},
+                                          {9 * MiB, false, true, false}};
+  auto whole = [&](size_t budget) {
+    return indexedSchedules(w, opts, 8, 1, {budget, budget}, idle).front();
+  };
+  EXPECT_EQ(whole(18 * MiB).exclusion, "live_limit");
+  // At 32 MiB the whole upload evicts both idle slots. At 64 MiB
+  // the same upload also leaves the ring available for the next call.
+  const size_t capacity = 28 * MiB + 3 * MiB / 4;
+  const auto baseline = whole(32 * MiB);
+  const auto roomy = whole(64 * MiB);
+  EXPECT_TRUE(baseline.exclusion.empty());
+  EXPECT_TRUE(roomy.exclusion.empty());
+  EXPECT_EQ(baseline.pinnedBytes, capacity);
+  EXPECT_EQ(roomy.pinnedBytes, capacity);
+  EXPECT_EQ(baseline.retainedBytes, capacity);
+  EXPECT_EQ(roomy.retainedBytes, capacity + 18 * MiB);
+}
+
 TEST(IndexedSchedule, CannotPartitionAnInterleavedLayout) {
   auto w = wire(20, 30000);
   w.dstStrides = {1, 20};

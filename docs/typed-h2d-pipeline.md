@@ -101,15 +101,38 @@ It uses metadata copies and allocates no candidate staging buffers.
   `non_partitionable` explain other exclusions. External allocation and
   device failures remain possible.
 
-For 122,177 FP16 rows of 100 values, a 4 MiB target yields 4,194,200 bytes
-per full chunk. With equal live and retained limits of 8 MiB, the first
-slot grows to 4.5 MiB and the second cannot fit. At 9 MiB both grown slots
-fit. With retention disabled both ungrown slots fit in 8 MiB.
-
 Reporting leaves the requested execution unchanged. A rejected allocation
 still raises the original error. Inspect `request.report["indexed_schedules"]`
 after a scratch failure. The runtime never retries a different schedule
 after launch. Leave reporting off for timing runs.
+
+### GraphSAGE staging budgets
+
+Use **32 MiB per context** as the reference for comparing schedules. Sweep
+4, 8, 9, 18, 32 and 64 MiB separately for pinned and pageable staging.
+Set the live and retained limits to the same value for each run. The owner
+divides both limits among its contexts, so two contexts at 32 MiB each
+need 64 MiB for each owner limit. These are evaluation settings. The runtime
+continues to honor caller limits.
+
+| Per-context budget | What the four GraphSAGE batches exercise |
+| --- | --- |
+| 4 MiB | One row-aligned 4 MiB slot without growth |
+| 8 MiB | The first 4 MiB slot grows to 4.5 MiB, leaving too little for the second |
+| 9 MiB | Two grown 4 MiB slots fit |
+| 18 MiB | Two grown 8 MiB slots fit, whole staging exceeds the limit |
+| 32 MiB | All fixed ring controls and whole staging fit individually |
+| 64 MiB | A whole upload can retain the idle 8 MiB ring for reuse |
+
+For batch 0, 122,177 FP16 rows of 100 values produce 24,435,400 wire
+bytes. After growth, the whole buffer takes 26.25 MiB. Switching from
+the two-slot 8 MiB ring to whole staging retains 26.25 MiB at the 32 MiB
+limit and 44.25 MiB at the 64 MiB limit. The largest batch uses 28.75 MiB
+for the whole buffer. See the [CUDA allocation checks](../libreloc/python/tests/torch_frontend/test_index_select.py)
+and [native schedule tests](../libreloc/test/IndexedScheduleTest.cpp).
+
+Retention can change feasibility even at a fixed live limit. With retention
+disabled, two 4,194,200-byte slots fit in 8 MiB because neither grows.
 
 ## Semantics and fallback
 
