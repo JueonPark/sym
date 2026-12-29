@@ -266,7 +266,8 @@ def prepare_typed_transfer(
 
 def execute_typed_transfer(request, *, n_buffers=2, n_streams=2, gather_threads=None, gather_pool=None,
                            pinning="auto", min_pinned_bytes=None,
-                           direct_dense_upload=True, pipeline=True, chunk_size=None, resources=None):
+                           direct_dense_upload=True, pipeline=True, chunk_size=None, resources=None,
+                           auto_schedule=False, calibration=None):
     """Complete a typed transfer, retaining scratch in ``resources`` when given.
 
     CPU-producing H2D rows use a bounded transform/copy ring when physical rows
@@ -275,6 +276,8 @@ def execute_typed_transfer(request, *, n_buffers=2, n_streams=2, gather_threads=
     whole-buffer control. ``n_buffers=1`` preserves the chunk schedule but waits
     for every copy before the next transform. Pinning and worker budgets remain
     explicit; unconfigured ``pinning="auto"`` stays conservative/pageable.
+    ``auto_schedule`` opts indexed uploads into per-call schedule selection.
+    Its optional calibration is independent of the request's placement policy.
     """
     if not request._execution_lock.acquire(blocking=False):
         raise RuntimeError("typed transfer request is already executing")
@@ -283,14 +286,15 @@ def execute_typed_transfer(request, *, n_buffers=2, n_streams=2, gather_threads=
             gather_threads=gather_threads, gather_pool=gather_pool, pinning=pinning,
             min_pinned_bytes=min_pinned_bytes, direct_dense_upload=direct_dense_upload,
             pipeline=pipeline, chunk_size=chunk_size,
-            resources=resources)
+            resources=resources, auto_schedule=auto_schedule, calibration=calibration)
     finally:
         request._execution_lock.release()
 
 
 def _execute_typed_transfer(request, *, n_buffers, n_streams, gather_threads,
                             gather_pool, pinning, min_pinned_bytes,
-                            direct_dense_upload, pipeline, chunk_size, resources):
+                            direct_dense_upload, pipeline, chunk_size, resources,
+                            auto_schedule, calibration):
     """Allocate the destination, recheck, order after the caller stream, run
     exactly the prepared implementation and complete."""
     import torch
@@ -299,6 +303,14 @@ def _execute_typed_transfer(request, *, n_buffers, n_streams, gather_threads,
 
     if not isinstance(pipeline, bool):
         raise TypeError("pipeline must be a bool")
+    if type(auto_schedule) is not bool:
+        raise TypeError("auto_schedule must be a bool")
+    if calibration is not None and not auto_schedule:
+        raise ValueError("calibration requires auto_schedule")
+    if calibration is not None and type(calibration) is not pyreloc.Calibration:
+        raise TypeError("calibration must be pyreloc.Calibration or None")
+    if auto_schedule and (request.index is None or not direct_dense_upload):
+        raise ValueError("auto_schedule requires a direct indexed upload")
     if chunk_size is not None:
         if isinstance(chunk_size, bool):
             raise TypeError("chunk_size must be an integer byte count")
@@ -355,6 +367,7 @@ def _execute_typed_transfer(request, *, n_buffers, n_streams, gather_threads,
             pinning=pinning, min_pinned_bytes=min_pinned_bytes,
             direct_dense_upload=direct_dense_upload,
             pipeline=pipeline, chunk_size=0 if chunk_size is None else chunk_size,
+            auto_indexed_h2d=auto_schedule, indexed_calibration=calibration,
             resources=native_resources, owners=(request.source, out),
         )
     except pyreloc.TransferError as error:

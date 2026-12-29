@@ -190,6 +190,8 @@ class Diagnostics:
                     buffers=policy.buffers if policy else None,
                     host_pipeline=report["host_pipeline"], host_chunks=report["host_chunks"],
                     host_chunk_bytes=report["host_chunk_bytes"], host_buffers=report["host_buffers"])
+        if "indexed_decision" in report:
+            last["decision"] = report["indexed_decision"]
         with self._lock:
             self._indexed_h2d["executions"] += 1
             self._indexed_h2d["chunks"] += last["host_chunks"]
