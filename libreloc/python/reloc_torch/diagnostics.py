@@ -70,6 +70,7 @@ class Diagnostics:
         self._decision_cache = Counter()
         self._admission = False
         self._d2h = dict(selected=None, candidates=[], observed_bytes=0, executions=0)
+        self._indexed_h2d = dict(executions=0, chunks=0, last=None)
 
     def record_async_h2d(self, size):
         with self._lock:
@@ -182,6 +183,18 @@ class Diagnostics:
             key = "row_scale_scratch_peak_bytes"
             self._counters[key] = max(self._counters[key], report["scratch_peak_bytes"])
 
+    def record_indexed_h2d(self, policy, report):
+        """Keep one scalar schedule snapshot even when the input shape varies."""
+        last = dict(mode=policy.mode if policy else "legacy",
+                    chunk_size=policy.chunk_size if policy else None,
+                    buffers=policy.buffers if policy else None,
+                    host_pipeline=report["host_pipeline"], host_chunks=report["host_chunks"],
+                    host_chunk_bytes=report["host_chunk_bytes"], host_buffers=report["host_buffers"])
+        with self._lock:
+            self._indexed_h2d["executions"] += 1
+            self._indexed_h2d["chunks"] += last["host_chunks"]
+            self._indexed_h2d["last"] = last
+
     def record_dispatch(self, report):
         """Aggregate an R3 typed dispatch report: the implementation that ran
         and the bytes it moved (scalars only; the report holds no tensors)."""
@@ -208,6 +221,7 @@ class Diagnostics:
             result["dispatches"] = dict(self.dispatches)
             result["staging_decisions"] = dict(self.staging_decisions)
             result["staging_reuse"] = dict(self.staging_reuse)
+            result["indexed_h2d"] = deepcopy(self._indexed_h2d)
         return result
 
 

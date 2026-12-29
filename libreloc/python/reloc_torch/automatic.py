@@ -85,6 +85,7 @@ class _Invocation:
     index: object = None
     index_snapshot: object = None
     indexed_program: object = None
+    indexed_report: object = None
     source_view: object = None
     resource_stamp: tuple = None
     consumed: bool = False
@@ -369,7 +370,7 @@ class AutomaticPreparedExecution:
                 raise UnsupportedRecipe(_code(error), str(error)) from error
         return invocation
 
-    def execute(self, invocation):
+    def execute(self, invocation, *, indexed_options):
         import torch
         self._require_open()
         # Serialize close and per-manager execution; the existing resource
@@ -402,8 +403,9 @@ class AutomaticPreparedExecution:
             else:
                 d = invocation.destination
                 out = torch.empty_strided(d.shape, d.strides, dtype=getattr(torch, d.dtype), device=d.device)
-                out = invocation.entry.owner._execute_program(invocation.indexed_program, invocation.source_view,
-                    invocation.source, out, (invocation.index,), None)
+                invocation.indexed_report = invocation.entry.owner._execute_program(
+                    invocation.indexed_program, invocation.source_view, invocation.source,
+                    out, (invocation.index,), None, **indexed_options)
             self._counts['executions'] += 1
             return out
 

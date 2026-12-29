@@ -1,6 +1,7 @@
 """Transfer resource ownership and configuration; Torch-free import."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import Enum
 import operator
 import os
@@ -13,7 +14,45 @@ class _ResourcePolicy(Enum):
 AUTO = _ResourcePolicy.AUTO
 
 
-def _transfer_configuration(resources, options):
+@dataclass(frozen=True)
+class IndexedH2DPolicy:
+    """Override blocking indexed FX uploads only. Omit for native scheduling.
+
+    A fixed target is in wire bytes. The native planner keeps rows intact.
+    Whole mode stages the entire result before uploading it once.
+    """
+
+    mode: str
+    chunk_size: int | None = None
+    buffers: int | None = None
+
+    def __post_init__(self):
+        if type(self.mode) is not str:
+            raise TypeError("mode must be a string")
+        if self.mode == "whole":
+            if self.chunk_size is not None or self.buffers is not None:
+                raise ValueError("whole mode takes no chunk_size or buffers")
+            return
+        if self.mode != "fixed" or self.chunk_size is None:
+            raise ValueError("expected whole mode or fixed mode with a chunk_size")
+        for name, maximum in (("chunk_size", (1 << 64) - 1), ("buffers", (1 << 31) - 1)):
+            value = getattr(self, name)
+            if value is not None:
+                if type(value) is not int:
+                    raise TypeError(f"{name} must be an integer")
+                if not 1 <= value <= maximum:
+                    raise ValueError(f"{name} must be between 1 and {maximum}")
+
+    def _overrides(self):
+        if self.mode == "whole":
+            return {"pipeline": False}
+        options = {"chunk_size": self.chunk_size}
+        if self.buffers is not None:
+            options["n_buffers"] = self.buffers
+        return options
+
+
+def _transfer_configuration(resources, options, *, indexed_h2d=None):
     """Validate before execution, copying knobs while borrowing object owners."""
     if resources is not None and resources is not AUTO and not isinstance(resources, TransferResources):
         raise TypeError("transfer_resources must be AUTO, TransferResources or None")
@@ -45,6 +84,12 @@ def _transfer_configuration(resources, options):
             options[name] = value
         else:
             raise ValueError(f"unknown transfer option: {name}")
+    if indexed_h2d is not None:
+        if not isinstance(indexed_h2d, IndexedH2DPolicy):
+            raise TypeError("indexed_h2d must be an IndexedH2DPolicy or None")
+        if (indexed_h2d.buffers is not None and "n_buffers" in options
+                and indexed_h2d.buffers != options["n_buffers"]):
+            raise ValueError("indexed_h2d buffers conflict with transfer_options n_buffers")
     return options
 
 
