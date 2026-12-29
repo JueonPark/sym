@@ -1997,6 +1997,9 @@ group_detail::executeGroup(GroupRequest &group, CopyBackend &base,
 std::optional<TransferError> executeDispatch(DispatchRequest &request,
                                              CopyBackend &backend,
                                              const TransferOptions &options) {
+  if (options.autoIndexedH2D)
+    return fail("invalid_options",
+                "automatic scheduling requires a Resources lease");
   if (request.consumed)
     return fail("already_executed", "dispatch request was already executed");
   if (backend.failed())

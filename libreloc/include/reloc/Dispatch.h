@@ -128,6 +128,17 @@ struct IndexedSchedule {
   size_t peakLiveBytes = 0, retainedBytes = 0;
 };
 
+/// Costs cover the producer and upload after binding. Observations are
+/// collected once, on the execution lease that made the decision.
+struct IndexedDecision {
+  IndexedSchedule selected;
+  std::string reason, evidence;
+  double producerUs = 0, submitUs = 0, copyUs = 0, estimateUs = 0;
+  uint64_t decisionNs = 0, actualCopies = 0;
+  size_t peakLiveBytes = 0, retainedBytes = 0;
+  size_t peakPinnedBytes = 0, retainedPinnedBytes = 0;
+};
+
 /// The scalar-only execution report (no live references, no pointers).
 struct Report {
   std::string implementation; // Implementation::label()
@@ -153,6 +164,7 @@ struct Report {
   /// Opt-in only. The configured schedule comes first, followed by unranked
   /// alternatives. Reporting does not select a different schedule.
   std::vector<IndexedSchedule> indexedSchedules;
+  std::optional<IndexedDecision> indexedDecision;
 };
 
 struct Options {

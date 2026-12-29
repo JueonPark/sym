@@ -9,6 +9,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
@@ -52,6 +53,7 @@ class ScratchBackend : public CudaBackend {
   std::string scratchError_;
   TransferOptions options_;
   size_t requestPeak_ = 0;
+  size_t pinnedLive_ = 0, pinnedPeak_ = 0;
   std::shared_ptr<ScratchGauge> gauge_;
   void release(Block &b) {
     if (b.device)
@@ -61,6 +63,8 @@ class ScratchBackend : public CudaBackend {
     else
       std::free(b.pointer);
     live_ -= b.bytes;
+    if (b.pinned)
+      pinnedLive_ -= b.bytes;
     gauge_->remove(b.bytes);
     ++frees;
     b.pointer = nullptr;
@@ -98,6 +102,10 @@ class ScratchBackend : public CudaBackend {
     }
     blocks_.push_back({{capacity, device, pinned, true}, p});
     live_ += capacity;
+    if (pinned) {
+      pinnedLive_ += capacity;
+      pinnedPeak_ = std::max(pinnedPeak_, pinnedLive_);
+    }
     gauge_->add(capacity);
     requestPeak_ = std::max(requestPeak_, live_);
     peakLiveBytes = std::max(peakLiveBytes, live_);
@@ -125,6 +133,7 @@ public:
   }
   void begin(const TransferOptions &options) {
     options_ = options;
+    options_.indexedCalibration = nullptr;
     // A smaller per-group live budget also excludes old idle capacity.
     const auto limit = limits_.effectiveLive(options);
     if (limit)
@@ -132,17 +141,38 @@ public:
           blocks_, [&] { return live_ > limit; },
           [&](Block &b) { release(b); });
     requestPeak_ = live_;
+    pinnedPeak_ = pinnedLive_;
   }
-  void reportSchedules(DispatchRequest &request) const {
+  void planSchedules(DispatchRequest &request,
+                     TransferOptions &execution) const {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
     auto wire = request.program.plan.layout;
     wire.elementSize =
         typed::widthAt(request.program, request.selected.wireBoundary);
     wire.totalBytes = request.selected.wireBytes;
     const unsigned threads =
         options_.gather ? options_.gather->threadCount() : 1;
-    request.report.indexedSchedules =
-        indexedSchedules(wire, options_, threads, numQueues(), limits_,
-                         {blocks_.begin(), blocks_.end()});
+    auto plans = indexedSchedules(wire, execution, threads, numQueues(),
+                                  limits_, {blocks_.begin(), blocks_.end()});
+    if (execution.autoIndexedH2D) {
+      auto choice = selectIndexedSchedule(plans, execution);
+      execution.autoIndexedH2D = false;
+      choice.decisionNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              Clock::now() - start)
+                              .count();
+      request.report.indexedDecision = std::move(choice);
+    }
+    if (execution.reportIndexedSchedules)
+      request.report.indexedSchedules = std::move(plans);
+  }
+  void recordSchedule(IndexedDecision &decision,
+                      const ResourceStats &before) const {
+    decision.actualCopies = copyCalls.load() - before.copyCalls;
+    decision.peakLiveBytes = requestPeak_;
+    decision.retainedBytes = live_;
+    decision.peakPinnedBytes = pinnedPeak_;
+    decision.retainedPinnedBytes = pinnedLive_;
   }
   size_t requestPeak() const { return requestPeak_; }
   void copyAsync(int queue, void *dst, const void *src, size_t bytes,
@@ -511,6 +541,13 @@ Resources::executeImpl(DispatchRequest *request, GroupRequest *group,
                        int device, int streams, const TransferOptions &options,
                        std::shared_ptr<void> owners,
                        std::shared_ptr<Completion::State> pending) {
+  if (options.autoIndexedH2D &&
+      (!request || !request->program.indexedSourceRows ||
+       request->direction != TransferDirection::HostToDevice ||
+       !options.directDenseUpload))
+    return {
+        fail("invalid_options",
+             "automatic scheduling requires a direct blocking indexed upload")};
   if (pool_) {
     if (!owners)
       return {fail("invalid_options",
@@ -576,11 +613,11 @@ Resources::executeImpl(DispatchRequest *request, GroupRequest *group,
   if (pending)
     pending->before = before;
   try {
-    if (options.reportIndexedSchedules && request &&
+    if ((options.reportIndexedSchedules || options.autoIndexedH2D) && request &&
         request->program.indexedSourceRows &&
         request->direction == TransferDirection::HostToDevice &&
         options.directDenseUpload)
-      c.backend.reportSchedules(*request);
+      c.backend.planSchedules(*request, execution);
     out.error =
         request
             ? executeDispatch(*request, c.backend, execution)
@@ -636,6 +673,8 @@ Resources::executeImpl(DispatchRequest *request, GroupRequest *group,
     impl_->retire();
   else {
     c.backend.finish();
+    if (request && request->report.indexedDecision)
+      c.backend.recordSchedule(*request->report.indexedDecision, before);
     if (c.backend.failed()) {
       out.error = TransferError{"backend_failure", c.backend.error()};
       impl_->retire();

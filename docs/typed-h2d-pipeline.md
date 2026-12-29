@@ -134,6 +134,52 @@ and [native schedule tests](../libreloc/test/IndexedScheduleTest.cpp).
 Retention can change feasibility even at a fixed live limit. With retention
 disabled, two 4,194,200-byte slots fit in 8 MiB because neither grows.
 
+## Automatic indexed uploads
+
+For blocking indexed uploads, call `program.execute(features, ids, auto_schedule=True)`
+on a `FastTransfers.indexed` program or set `auto_indexed_h2d=True` on
+`pyreloc.execute_dispatch` with owners. C++ callers use
+`TransferOptions::autoIndexedH2D` on `dispatch::Resources`. The default
+remains the legacy schedule. Explicit whole staging or a fixed chunk target
+always wins. The buffer count bounds candidate rings. The selector uses
+only the current wire, admitted workers and streams, the leased arena and
+optional calibration. It never retries after launch.
+
+The selector ranks feasible plans in enumeration order, preserving the
+incumbent on ties. It charges one producer dispatch per ring chunk or one
+for a whole or streamed wire. One-slot rings and pageable staging receive
+no overlap credit. For pinned streaming or a multi-slot ring, fill the
+first chunk, advance each full period at the slower of producer plus
+submission and copy, overlap the last full copy with tail production and
+submission, then drain the tail copy. This treats copy streams as sharing
+one link. The estimates exclude index binding, allocation, decision and
+consumer costs. Compare measured end-to-end latency separately.
+
+`program.last_schedule` holds the most recent blocking auto result. The
+native report calls it `indexed_decision`. A reason of `incumbent_excluded`
+means a resource constraint ruled out the configured schedule. When no
+plan fits, the original dispatch retains its error and completion behavior.
+For failed native calls inspect `request.report`. The estimated `copy_us`
+is total copy work. Adding it to `estimate_us` would count copies twice.
+
+Use a machine-matched `pyreloc.load_calibration` object as `calibration`
+on the fast program or `indexed_calibration` on native dispatch. The optional
+v0 keys below use pinned staging and eight threads as examples. Substitute
+`pageable` and the actual thread count as appropriate.
+
+| Key | Meaning | Uncalibrated ranking assumption |
+| --- | --- | --- |
+| `indexed.pinned.t8.producer_gbps` | Fused host output in decimal GB/s | 1 per thread, capped at 8 |
+| `indexed.pinned.t8.dispatch_us` | Worker setup per producer dispatch | 35 for multiple threads, 0 for one |
+| `indexed.pinned.submit_us` | Per-copy host submission | 5 |
+| `indexed.pinned.h2d_gbps` | Effective H2D rate | 20 pinned, 10 pageable |
+
+Pinned transfers also accept `pcie.h2d_gbps` when their indexed rate is
+missing. Mixed rings use the conservative pageable model. Supply rates
+matched to the operation and machine. The runtime labels predictions
+`calibrated`, `partial_calibration` or `heuristic` according to coverage.
+These assumptions are provisional. They make no guarantee of a speedup.
+
 ## Semantics and fallback
 
 Chunks cover disjoint, contiguous physical destination row windows, including

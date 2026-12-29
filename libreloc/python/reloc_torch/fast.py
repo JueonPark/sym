@@ -297,7 +297,7 @@ class _OneShot:
 class IndexedProgram:
     """An IndexSelect (+ optional cast) H2D recipe; indices bind per call."""
 
-    __slots__ = ("owner", "compiled", "_specs", "handle", "_registration", "_op_args", "__weakref__")
+    __slots__ = ("owner", "compiled", "_specs", "handle", "_registration", "_op_args", "last_schedule", "__weakref__")
 
     def __init__(self, owner, compiled):
         import torch
@@ -306,6 +306,7 @@ class IndexedProgram:
             raise UnsupportedRecipe("unsupported_index_select", "expected an H2D index_select recipe")
         self.owner, self.compiled = owner, compiled
         self._specs = {}
+        self.last_schedule = None
         # The op needs the output metadata without binding: rows follow the
         # index length, the remaining extents are the recipe's constants.
         destination = compiled.recipe.destination
@@ -370,11 +371,19 @@ class IndexedProgram:
             raise RuntimeError(f"index_select dispatch rejected: {error}") from error
         return program, src_view, out
 
-    def execute(self, source, index, *, out=None, gather_threads=None, pipeline=True):
+    def execute(self, source, index, *, out=None, gather_threads=None, pipeline=True,
+                auto_schedule=False, calibration=None):
         """Blocking fused row gather/cast/H2D; the index tensor is read in place.
 
         ``pipeline=False`` gathers the whole wire first and copies it once
-        (no chunk overlap); it exists for attribution measurements."""
+        (no chunk overlap). With auto_schedule the runtime chooses under
+        the context lease and last_schedule describes the completed upload.
+        The owner's fixed chunk size and pipeline=False take precedence."""
+        self.last_schedule = None
+        if type(auto_schedule) is not bool:
+            raise TypeError("auto_schedule must be a bool")
+        if calibration is not None and not auto_schedule:
+            raise ValueError("calibration requires auto_schedule")
         owner = self.owner
         if _native_views is not None and out is None:
             # One native call binds the live indices, prepares the program over
@@ -398,9 +407,13 @@ class IndexedProgram:
                                         str(error)) from error
             except pyreloc.TransferError as error:
                 raise RuntimeError(f"index_select dispatch rejected: {error}") from error
-            return owner._execute_request(native, source, out, (index,), gather_threads, pipeline)
-        program, src_view, out = self._prepare(source, index, out)
-        self.owner._execute_program(program, src_view, source, out, (index,), gather_threads, pipeline)
+            report = owner._execute_request(native, source, out, (index,), gather_threads, pipeline,
+                                            auto_schedule=auto_schedule, calibration=calibration)
+        else:
+            program, src_view, out = self._prepare(source, index, out)
+            report = owner._execute_program(program, src_view, source, out, (index,), gather_threads, pipeline,
+                                            auto_schedule=auto_schedule, calibration=calibration)
+        self.last_schedule = report.get("indexed_decision")
         return out
 
     def submit(self, source, index, *, out=None, gather_threads=None):
@@ -886,36 +899,30 @@ class FastTransfers:
         return PooledProgram(self, tables, dtype=dtype)
 
     # -- one-shot producers (indexed / pooled programs) -------------------
-    def _execute_request(self, native, source, out, extra, gather_threads, pipeline=True):
-        try:
-            report = pyreloc.execute_dispatch(
-                native, caller_stream=compat.cuda_stream_handle(self.device),
-                n_buffers=self.n_buffers, n_streams=1,
-                gather_threads=self.gather_threads if gather_threads is None else gather_threads,
-                pinning=self.pinning, direct_dense_upload=True, pipeline=pipeline,
-                chunk_size=self.chunk_size, resources=self.native, owners=((source,) + tuple(extra), out))
-        except pyreloc.TransferError as error:
-            raise RuntimeError(f"producer dispatch failed: {error}") from error
-        self._record(report)
-        return out
-
-    def _execute_program(self, program, src_view, source, out, extra, gather_threads, pipeline=True,
-                         *, chunk_size=None, n_buffers=None):
+    def _execute_request(self, native, source, out, extra, gather_threads, pipeline=True,
+                         *, chunk_size=None, n_buffers=None, auto_schedule=False, calibration=None):
         """Fill out and return the native report. Overrides are local to this call."""
         try:
-            native = pyreloc.prepare_dispatch(program, src_view, _storage_view(out, "cuda", out.device.index),
-                                              "h2d", threads=self.gather_threads)
             report = pyreloc.execute_dispatch(
                 native, caller_stream=compat.cuda_stream_handle(self.device),
                 n_buffers=self.n_buffers if n_buffers is None else n_buffers, n_streams=1,
                 gather_threads=self.gather_threads if gather_threads is None else gather_threads,
                 pinning=self.pinning, direct_dense_upload=True, pipeline=pipeline,
                 chunk_size=self.chunk_size if chunk_size is None else chunk_size,
-                resources=self.native, owners=((source,) + tuple(extra), out))
+                resources=self.native, owners=((source,) + tuple(extra), out),
+                auto_indexed_h2d=auto_schedule, indexed_calibration=calibration)
         except pyreloc.TransferError as error:
             raise RuntimeError(f"producer dispatch failed: {error}") from error
         self._record(report)
         return report
+
+    def _execute_program(self, program, src_view, source, out, extra, gather_threads, pipeline=True, **options):
+        try:
+            native = pyreloc.prepare_dispatch(program, src_view, _storage_view(out, "cuda", out.device.index),
+                                              "h2d", threads=self.gather_threads)
+        except pyreloc.TransferError as error:
+            raise RuntimeError(f"producer dispatch failed: {error}") from error
+        return self._execute_request(native, source, out, extra, gather_threads, pipeline, **options)
 
     def _submit_program(self, program, src_view, source, out, extra, gather_threads, dtype):
         try:

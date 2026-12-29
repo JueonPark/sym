@@ -24,6 +24,7 @@ add_library(reloc_runtime SHARED
   src/Dispatch.cpp
   src/DispatchResources.cpp
   src/IndexedSchedule.cpp
+  src/IndexedSelection.cpp
   src/DispatchResourcePool.cpp
   src/Bind.cpp
   src/Execute.cpp

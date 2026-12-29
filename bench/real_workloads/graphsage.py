@@ -114,8 +114,14 @@ def staging_chunk(payloads, budget):
     return None
 
 
+def chunk_override(schedule, payloads, budget):
+    """Only the historical #304 control may inspect the frozen trace."""
+    return staging_chunk(payloads, budget) if schedule == "trace304" else None
+
+
 def benchmark(args):
     torch, device = cuda_environment(args)
+    import pyreloc
     from reloc_torch.fast import FastTransfers
     from reloc_torch.recipe import Cast, IndexSelect, Recipe, TensorSpec
     from reloc_torch.symbolic import Const, Symbol, dense_strides
@@ -135,13 +141,19 @@ def benchmark(args):
         TensorSpec(result, dense_strides(result), Const(0), "float16"),
         "h2d",
     )
-    sampled_rows = [len(batch["node_ids"]) for batch in requests]
-    payloads = [rows * features.shape[1] * 2 for rows in sampled_rows]
+    if args.staging_mib is None:
+        args.staging_mib = 9 if args.schedule == "trace304" else 32
+    if args.staging_mib <= 0:
+        raise ValueError("staging-mib must be positive")
+    auto = args.schedule == "auto"
+    if args.calibration and not auto:
+        raise ValueError("--calibration requires --schedule auto")
+    calibration = pyreloc.load_calibration(str(args.calibration)) if args.calibration else None
     budget = args.staging_mib << 20
-    chunk = staging_chunk(payloads, budget)
+    chunk = chunk_override(args.schedule, (len(b["node_ids"]) * features.shape[1] * 2 for b in requests), budget)
     with torch.inference_mode(), FastTransfers(
         device, gather_threads=args.threads, contexts=1, n_buffers=2,
-        chunk_size=chunk, max_scratch_bytes=budget,
+        chunk_size=chunk, max_scratch_bytes=budget, pinning=args.pinning,
     ) as owner:
         start = perf_counter_ns()
         program = owner.indexed(recipe)
@@ -150,13 +162,17 @@ def benchmark(args):
         def torch_fetch(indices):
             return features.index_select(0, indices).half().to(device)
 
+        def sym_fetch(indices):
+            return program.execute(features, indices, auto_schedule=auto, calibration=calibration,
+                                   pipeline=args.schedule != "whole")
+
         def run(batch, fetch):
             x = fetch(batch["node_ids"])
             return model(x, batch["edges"].to(device), batch["seeds"])
 
         for batch in requests:
             indices = batch["node_ids"]
-            torch.testing.assert_close(program.execute(features, indices), torch_fetch(indices), rtol=0, atol=0)
+            torch.testing.assert_close(sym_fetch(indices), torch_fetch(indices), rtol=0, atol=0)
 
         def check(lhs, rhs):
             torch.testing.assert_close(lhs, rhs, rtol=2e-3, atol=2e-3)
@@ -164,11 +180,15 @@ def benchmark(args):
 
         with torch.autocast("cuda", enabled=False):
             rows = measure(torch, device, {"torch": lambda b: run(b, torch_fetch),
-                                           "sym": lambda b: run(b, lambda ids: program.execute(features, ids))},
-                           requests, check, args, sym_stats=owner.stats)
+                                           "sym": lambda b: run(b, sym_fetch)},
+                           requests, check, args, sym_stats=owner.stats,
+                           sym_response=(lambda: program.last_schedule) if auto else None)
+        sampled_rows = [len(batch["node_ids"]) for batch in requests]
+        payloads = [rows * features.shape[1] * 2 for rows in sampled_rows]
         save_report(torch, device, args, model="3-layer mean GraphSAGE", dataset="ogbn-products",
                     training_steps=archive["training_steps"], test_accuracy_fp32=archive["test_accuracy_fp32"],
                     preparation_ms=prepare_ms, sym_stats=owner.stats(), measurements=rows,
+                    calibration_machine=calibration.machine if calibration else None,
                     sampled_rows=sampled_rows, feature_payload_bytes=payloads,
                     chunk_override_bytes=chunk, staging_budget_bytes=budget)
 
@@ -189,7 +209,10 @@ def main():
     train.add_argument("--seed", type=int, default=2026)
     run = sub.add_parser("benchmark", help="Compare Torch and Sym with the frozen model and trace")
     run.add_argument("--artifact", required=True, type=Path)
-    run.add_argument("--staging-mib", type=int, default=9, help="Pinned staging limit in MiB (minimum 4)")
+    run.add_argument("--schedule", choices=("trace304", "legacy", "whole", "auto"), default="trace304")
+    run.add_argument("--staging-mib", type=int, help="Live and retained MiB (9 for trace304, otherwise 32)")
+    run.add_argument("--pinning", choices=("pinned", "pageable"), default="pinned")
+    run.add_argument("--calibration", type=Path, help="Optional machine .cal for --schedule auto")
     add_options(run)
     args = parser.parse_args()
     (prepare if args.command == "prepare" else benchmark)(args)
