@@ -43,6 +43,121 @@ def native_binding(compiler, x, index, dtype):
         (compat.dtype_name(index.dtype), list(index.shape), index.numpy().tobytes()))
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize('pinning', ['pinned', 'pageable'])
+@pytest.mark.parametrize('budget', [4, 8, 9, 18, 32, 64])
+def test_indexed_schedule_exclusions_match_cuda_allocations(compiler, cuda_device, budget, pinning):
+    from reloc_torch import TransferResources
+    # Two 4 MiB slots need 9 MiB after growth. At 4 MiB a single
+    # unrounded slot fits. At 8 MiB the first allocation grows to 4.5 MiB.
+    mib = 1 << 20
+    capacity = pinning + '_bytes'
+    x = torch.randn(311, 100)
+    ids = torch.arange(122177) % 311
+    view = _storage_view(x, 'host', -1)
+    program = pyreloc.prepare_index_select_program(native_binding(compiler, x, ids, torch.float16), view)
+    limit = budget * mib
+    with TransferResources(max_typed_live_bytes=2 * limit, max_typed_retained_bytes=2 * limit,
+                           max_typed_contexts=2, max_typed_contexts_per_device=2) as owner:
+        def run(target=0, buffers=2, *, pipeline=True, fails=False):
+            out = torch.empty((len(ids), 100), dtype=torch.float16, device=cuda_device)
+            req = pyreloc.prepare_dispatch(program, view, _storage_view(out, 'cuda', out.device.index), 'h2d')
+            kwargs = dict(resources=owner.native_typed, owners=(x, out), gather_threads=3, n_streams=2,
+                          caller_stream=compat.cuda_stream_handle(out.device), pinning=pinning,
+                          chunk_size=target, n_buffers=buffers, pipeline=pipeline, report_indexed_schedules=True)
+            if fails:
+                before = owner.stats()['typed']['copy_calls']
+                with pytest.raises(pyreloc.TransferError, match='live-byte limit'):
+                    pyreloc.execute_dispatch(req, **kwargs)
+                assert req.report['indexed_schedules'][0]['exclusion'] == 'live_limit'
+                assert not req.report['executed']
+                assert owner.stats()['typed']['copy_calls'] == before
+                assert not owner.stats()['typed']['quarantined']
+                return
+            report = pyreloc.execute_dispatch(req, **kwargs)
+            assert torch.equal(out.cpu(), x.index_select(0, ids).half())
+            current = report['indexed_schedules'][0]
+            assert not current['exclusion']
+            assert current['chunks'] == report['host_chunks']
+            assert current['chunk_bytes'] == report['host_chunk_bytes']
+            assert current['buffers'] == report['host_buffers']
+            assert all(d['memory_kind'] == pinning for d in report['staging'])
+            assert current[capacity] == sum(d['staging_capacity_bytes'] for d in report['staging'])
+            assert current['pinned_bytes'] + current['pageable_bytes'] == current[capacity]
+            assert current['reused_buffers'] == sum(d['reused'] for d in report['staging'])
+            assert current['retained_bytes'] == owner.stats()['typed']['retained_bytes']
+            return report['indexed_schedules']
+
+        plans = run()
+        assert plans[0]['chunks'] == 24
+        ring = {p['buffers']: p for p in plans if p['target_bytes'] == 4 * mib and p['mode'] == 'chunked'}
+        assert ring[2]['exclusion'] == ('live_limit' if budget < 9 else '')
+        assert not ring[1]['exclusion']
+        assert ring[1][capacity] == (4_194_200 if budget == 4 else 4_718_592)
+        assert run(4 * mib, 1)[0][capacity] == ring[1][capacity]
+        x.add_(1)
+        assert run(4 * mib, 1)[0]['reused_buffers'] == 1
+        result = run(4 * mib, fails=budget < 9)
+        if budget >= 9:
+            assert result[0][capacity] == 9 * mib
+            assert result[0]['chunks'] == 6
+
+        # Start the larger ring cold, then switch to whole on the same
+        # context. Only the 64 MiB case can keep both sets of buffers.
+        owner.clear()
+        large, = (p for p in plans if p['mode'] == 'chunked' and p['target_bytes'] == 8 * mib
+                  and p['buffers'] == 2)
+        assert large['exclusion'] == ('live_limit' if budget < 17 else '')
+        result = run(8 * mib, fails=budget < 17)
+        if budget >= 18:
+            assert result[0] == large
+            assert large['chunks'] == 3
+            assert large[capacity] == 18 * mib
+
+        whole = run(pipeline=False, fails=limit < 24_435_400)
+        if budget >= 32:
+            assert whole[0]['chunks'] == 1
+            assert whole[0][capacity] == 26 * mib + mib // 4
+            kept = 18 * mib if budget == 64 else 0
+            assert whole[0]['retained_bytes'] == whole[0][capacity] + kept
+
+
+@pytest.mark.gpu
+def test_indexed_schedule_rechecks_pinning_for_alternating_payloads(compiler, cuda_device):
+    from reloc_torch import TransferResources
+    x = torch.randn(71, 1024)
+    view = _storage_view(x, 'host', -1)
+    with TransferResources(max_typed_live_bytes=4 << 20, max_typed_retained_bytes=3 << 20) as owner:
+        # The streamed control needs storage for the full wire. Auto pinning
+        # applies to each requested slot, independently of the last request.
+        for rows, pipeline, kind, reuse in [
+            (1024, True, 'pinned', False),
+            (512, False, 'pinned', True),
+            (2048, True, 'pageable', False),
+            (512, True, 'pinned', False),
+            (32, True, 'pageable', False),
+        ]:
+            ids = torch.arange(rows) % 71
+            bound = native_binding(compiler, x, ids, torch.float16)
+            program = pyreloc.prepare_index_select_program(bound, view)
+            out = torch.empty((rows, 1024), dtype=torch.float16, device=cuda_device)
+            req = pyreloc.prepare_dispatch(program, view, _storage_view(out, 'cuda', out.device.index), 'h2d')
+            report = pyreloc.execute_dispatch(
+                req, resources=owner.native_typed, owners=(x, out), gather_threads=3, n_streams=2,
+                caller_stream=compat.cuda_stream_handle(out.device), pinning='auto', min_pinned_bytes=1 << 20,
+                pipeline=pipeline, report_indexed_schedules=True)
+            p = report['indexed_schedules'][0]
+            assert p['mode'] == ('streamed' if pipeline and rows > 32 else 'whole')
+            assert p['threads'] == 3 and p['streams'] == p['buffers'] == 1
+            assert not p['exclusion'] and p['chunks'] == report['host_chunks']
+            staging, = report['staging']
+            assert staging['memory_kind'] == kind
+            assert p[kind + '_bytes'] == staging['staging_capacity_bytes'] >= out.numel() * 2
+            assert p['reused_buffers'] == int(reuse)
+            assert p['retained_bytes'] == owner.stats()['typed']['retained_bytes']
+            assert torch.equal(out.cpu(), x.index_select(0, ids).half())
+
+
 @pytest.mark.parametrize('select', SPELLINGS)
 def test_import_spellings(select, compiler):
     x, index = torch.randn(8, 5), torch.tensor([7, 2, 7])
@@ -84,6 +199,7 @@ def test_native_row_order_repeats_casts_and_more_output_rows(compiler, source_dt
     assert [row['implementation'] for row in capability['eligible']] == ['cpu_reference']
     request = pyreloc.prepare_dispatch(program, source_view, _storage_view(output, 'host', -1), 'h2d')
     report = pyreloc.execute_dispatch(request, gather_threads=3)
+    assert 'indexed_schedules' not in report
     assert torch.equal(output, expected)
     assert report['source_bytes'] == x.numel() * x.element_size()
     assert report['payload_bytes_transferred'] == output.numel() * output.element_size()

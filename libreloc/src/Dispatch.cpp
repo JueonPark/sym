@@ -2,6 +2,7 @@
 
 #include "reloc/Dispatch.h"
 #include "DispatchGroupInternal.h"
+#include "IndexedSchedule.h"
 #include "Trace.h"
 #include "TransferInternal.h"
 #include "reloc/Ablation.h"
@@ -360,42 +361,23 @@ std::optional<TransferError> hostProgram(const Program &program, uint32_t from,
   return std::nullopt;
 }
 
-constexpr size_t kStreamingWireBytes = size_t(4) << 20;
 constexpr int64_t kStreamingRowFloorBytes = 64 * 1024;
 
-/// One dispatch over all rows of a small wire; see transformToDevice. Returns
-/// nullopt when the schedule is not partitionable (the caller falls back).
-std::optional<std::optional<TransferError>>
+/// The worker completing the last row of a chunk submits its copy directly
+/// from the whole-wire staging buffer. No slot is reused during the upload.
+std::optional<TransferError>
 streamToDevice(const Program &program, uint32_t boundary, const void *src,
-               void *dst, CopyBackend &backend, const TransferOptions &options,
-               Report &report, bool drain, GroupReport *group,
-               GatherPool &workers, const BoundPlan &wire, size_t bytes) {
-  // About eight chunks per wire, at least 128 KiB each, so the first copy
-  // starts early and the drain waits for a short tail.
-  const size_t target =
-      std::clamp<size_t>(bytes / 8, size_t(128) << 10, size_t(1) << 20);
-  const auto schedule = planChunks(wire, 1, target);
-  if (schedule.serialized || schedule.outerLo != 0 ||
-      schedule.chunks.size() < 2 ||
-      size_t(schedule.chunks.back().byteOffset) +
-              schedule.chunks.back().bytes !=
-          bytes)
-    return std::nullopt;
-  for (const auto &chunk : schedule.chunks)
-    if (chunk.paddedBegin != chunk.validBegin ||
-        chunk.paddedEnd != chunk.validEnd)
-      return std::nullopt;
+               void *dst, CopyBackend &backend, Report &report, bool drain,
+               GroupReport *group, GatherPool &workers,
+               const ChunkSchedule &schedule, size_t bytes) {
   if (backend.numQueues() < 1)
-    return std::optional<TransferError>(
-        backendFailure(backend, "backend has no copy queue"));
-  report.hostPipeline = "streamed";
+    return backendFailure(backend, "backend has no copy queue");
   report.hostChunks = schedule.chunks.size();
   report.hostChunkBytes = schedule.maxChunkBytes;
   report.hostBuffers = 1;
   StagingGuard staging{backend, backend.allocStaging(bytes)};
   if (!staging.buffer)
-    return std::optional<TransferError>(
-        backendFailure(backend, "host scratch allocation failed"));
+    return backendFailure(backend, "host scratch allocation failed");
   auto *base = static_cast<uint8_t *>(staging.buffer);
   auto *device = static_cast<uint8_t *>(dst);
   const auto &chunks = schedule.chunks;
@@ -450,16 +432,14 @@ streamToDevice(const Program &program, uint32_t boundary, const void *src,
     backend.waitEvent(backend.recordEvent(0));
     if (error)
       return error;
-    return std::optional<TransferError>(
-        backendFailure(backend, "streamed chunk copy failed"));
+    return backendFailure(backend, "streamed chunk copy failed");
   }
   if (!drain)
-    return std::optional<TransferError>(); // the group's event covers it
+    return std::nullopt; // the group's event covers it
   backend.waitEvent(backend.recordEvent(0));
   if (backend.failed())
-    return std::optional<TransferError>(
-        backendFailure(backend, "streamed completion failed"));
-  return std::optional<TransferError>();
+    return backendFailure(backend, "streamed completion failed");
+  return std::nullopt;
 }
 
 // Transform directly into ring slots. Completion of a slot's previous copy
@@ -489,55 +469,24 @@ transformToDevice(const Program &program, uint32_t boundary, const void *src,
     return pipelineToDevice(result.buffer, dst, program.resultElements,
                             wire.elementSize, backend, options, group);
   };
-  if (!options.pipelineTypedH2D) {
-    report.hostPipeline = "whole_disabled";
-    return whole();
-  }
   // Raw callers without an owned/borrowed pool still create workers once per
   // transfer, never once per chunk. Resources normally supplies its pool.
   std::unique_ptr<GatherPool> owned;
   GatherPool *workers = options.gather;
-  if (!workers && options.gatherThreads != 1) {
+  if (options.pipelineTypedH2D && !workers && options.gatherThreads != 1) {
     owned = std::make_unique<GatherPool>(options.gatherThreads);
     workers = owned.get();
   }
-  // Small pad-free wires stream through one worker dispatch: the whole wire
-  // is staged at once (the footprint whole-buffer staging has anyway), rows
-  // are partitioned once, and the worker that completes a chunk's last rows
-  // enqueues its copy, so there is neither a per-chunk barrier nor a slot
-  // wait. Larger wires keep the bounded ring below.
-  const bool streaming =
-      workers != nullptr && workers->threadCount() > 1 &&
-      !options.chunkSizeOverride && bytes <= kStreamingWireBytes &&
-      (!options.maxScratchBytes || bytes <= options.maxScratchBytes) &&
-      program.plan.layout.padRegions.empty();
-  if (streaming)
-    if (auto outcome =
-            streamToDevice(program, boundary, src, dst, backend, options,
-                           report, drain, group, *workers, wire, bytes))
-      return *outcome;
-  // Keep small transfers whole. Larger typed transfers target 32 chunks with
-  // a 1 MiB floor: measured conversion/DMA schedules favor smaller slots than
-  // the layout gather default (see docs/typed-h2d-pipeline.md). Physical rows
-  // remain indivisible, and callers can override this hardware-sensitive knob.
-  // The schedule is independent of ring size, including the one-slot control.
-  size_t target = options.chunkSizeOverride;
-  if (!target)
-    target = bytes <= kMinChunkBytes
-                 ? bytes
-                 : std::clamp<size_t>(bytes / 32, 1ull << 20, kMaxChunkBytes);
-  const auto schedule = planChunks(wire, 2, target);
-  const bool partitionable =
-      !schedule.serialized && size_t(schedule.chunks.back().byteOffset) +
-                                      schedule.chunks.back().bytes ==
-                                  bytes;
-  report.hostPipeline = !partitionable ? "whole_non_partitionable"
-                        : schedule.chunks.size() == 1 ? "whole_single_chunk"
-                                                      : "chunked";
-  if (report.hostPipeline != "chunked")
+  const auto upload =
+      planHostUpload(wire, options, workers ? workers->threadCount() : 1);
+  report.hostPipeline = upload.pipeline;
+  if (upload.pipeline != "streamed" && upload.pipeline != "chunked")
     return whole();
-  const int slots = static_cast<int>(
-      std::min<size_t>(std::max(1, options.nBuffers), schedule.chunks.size()));
+  const auto schedule = upload.geometry.expand();
+  if (upload.pipeline == "streamed")
+    return streamToDevice(program, boundary, src, dst, backend, report, drain,
+                          group, *workers, schedule, bytes);
+  const int slots = upload.buffers;
   if (backend.numQueues() < 1)
     return backendFailure(backend, "backend has no copy queue");
   report.hostChunks = schedule.chunks.size();

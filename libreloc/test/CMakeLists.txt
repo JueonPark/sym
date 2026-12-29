@@ -11,6 +11,7 @@ add_executable(libreloc-test
   TypedExecuteTest.cpp
   DispatchTest.cpp
   DispatchResourcePoolTest.cpp
+  IndexedScheduleTest.cpp
   ExecuteTest.cpp
   TransposeTest.cpp
   BackendTest.cpp

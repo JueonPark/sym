@@ -117,6 +117,17 @@ struct Capability {
 Capability queryCapability(const typed::Program &program,
                            TransferDirection direction, bool cuda);
 
+/// One indexed upload alternative evaluated against the leased context.
+/// An empty exclusion means it fits. Capacity counters describe staging
+/// slots including reuse and growth. Peak and retained cover the context.
+struct IndexedSchedule {
+  std::string mode, exclusion;
+  size_t targetBytes = 0, chunks = 0, chunkBytes = 0, tailBytes = 0;
+  size_t buffers = 0, streams = 0, threads = 0;
+  size_t pinnedBytes = 0, pageableBytes = 0, reusedBuffers = 0;
+  size_t peakLiveBytes = 0, retainedBytes = 0;
+};
+
 /// The scalar-only execution report (no live references, no pointers).
 struct Report {
   std::string implementation; // Implementation::label()
@@ -139,6 +150,9 @@ struct Report {
   size_t hostChunks = 0, hostChunkBytes = 0, hostBuffers = 0;
   std::vector<StagingDecision> staging;
   std::string implementationId = {}; // direction-scoped typed ID
+  /// Opt-in only. The configured schedule comes first, followed by unranked
+  /// alternatives. Reporting does not select a different schedule.
+  std::vector<IndexedSchedule> indexedSchedules;
 };
 
 struct Options {

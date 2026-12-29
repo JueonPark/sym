@@ -32,7 +32,9 @@ Outputs are separately owned Torch allocations and never alias staging.
 
 - `pipeline=True` is the default for individual typed transfers.
   `pipeline=False` retains the previous whole-host-buffer path for comparisons.
-- `chunk_size=None` keeps wire payloads up to 4 MiB whole. Larger payloads
+- `chunk_size=None` stages wire payloads up to 4 MiB in one buffer.
+  For pad-free layouts with multiple workers, eligible chunks can stream
+  from this buffer as their rows become ready. Larger payloads
   target 32 chunks, clamped to 1–64 MiB per chunk. An explicit positive byte
   target overrides this heuristic, including for small transfers. Whole
   physical outer rows are indivisible; an individual row can exceed the target.
@@ -52,12 +54,85 @@ Outputs are separately owned Torch allocations and never alias staging.
   pinned memory. Pageable copies need not overlap CPU work with DMA; smaller
   host working sets can still change their completed latency.
 
-The new `pipeline` and `chunk_size` keywords belong to the direct typed API.
-`TransportAdapter` uses the typed defaults; its shared layout/typed option set
-continues to expose the existing buffer, worker, stream and pinning controls.
-Row selection and its cost model are unchanged. These measurements do not
-establish that the automatic policy picks the best implementation for every
-workload.
+The direct typed API accepts `pipeline` and `chunk_size`. Compiled FX callers
+can use [IndexedH2DPolicy](torch-support.md#scheduling-blocking-indexed-h2d-transfers)
+to control blocking indexed uploads separately.
+
+## Inspecting indexed schedules
+
+For a single prepared indexed CUDA upload, set
+`TransferOptions::reportIndexedSchedules` on a blocking `dispatch::Resources`
+call or pass `report_indexed_schedules=True` to the native Python binding.
+Keep `direct_dense_upload=True` so whole staging uses one copy. For example,
+given a fresh native request, its tensor owners and a `TransferResources`
+instance, inspect the alternatives during the same call that executes it.
+
+```python
+report = pyreloc.execute_dispatch(
+    request, resources=resources.native_typed, owners=((features, ids), out),
+    caller_stream=torch.cuda.current_stream(out.device).cuda_stream,
+    gather_threads=8, n_streams=1, n_buffers=2, pinning="pinned",
+    report_indexed_schedules=True,
+)
+current, *alternatives = report["indexed_schedules"]
+for option in alternatives:
+    if not option["exclusion"]:
+        print(option["mode"], option["target_bytes"], option["buffers"])
+```
+
+The first entry describes the configured schedule. The remaining entries
+are unranked controls. They include whole staging, streaming and one- or
+two-slot rings with 1, 2, 4 and 8 MiB targets, subject to the buffer count.
+A live limit below 1 MiB adds a smaller target. Candidates use the same
+physical rows as `planChunks`. Only execution expands the individual windows.
+The probe runs after worker and stream admission under the context lease.
+It uses metadata copies and allocates no candidate staging buffers.
+
+- `chunk_bytes` and `tail_bytes` count wire bytes. `streams` counts queues
+  used by that schedule. A streamed upload uses one queue and stages the
+  full wire, even when the copy chunks are small.
+- `pinned_bytes` and `pageable_bytes` count slot capacity including growth
+  and reuse. `peak_live_bytes` and `retained_bytes` include other scratch in
+  this context during and after a successful call. A zero retained limit
+  allows ephemeral buffers. A zero live limit leaves the live budget uncapped.
+- An empty `exclusion` means the schedule fits the admitted resources.
+  `live_limit` and `overflow` stop the simulation at the first rejected slot.
+  `workers`, `streams`, `padding`, `stream_limit`, `single_chunk` and
+  `non_partitionable` explain other exclusions. External allocation and
+  device failures remain possible.
+
+Reporting leaves the requested execution unchanged. A rejected allocation
+still raises the original error. Inspect `request.report["indexed_schedules"]`
+after a scratch failure. The runtime never retries a different schedule
+after launch. Leave reporting off for timing runs.
+
+### GraphSAGE staging budgets
+
+Use **32 MiB per context** as the reference for comparing schedules. Sweep
+4, 8, 9, 18, 32 and 64 MiB separately for pinned and pageable staging.
+Set the live and retained limits to the same value for each run. The owner
+divides both limits among its contexts, so two contexts at 32 MiB each
+need 64 MiB for each owner limit. These are evaluation settings. The runtime
+continues to honor caller limits.
+
+| Per-context budget | What the four GraphSAGE batches exercise |
+| --- | --- |
+| 4 MiB | One row-aligned 4 MiB slot without growth |
+| 8 MiB | The first 4 MiB slot grows to 4.5 MiB, leaving too little for the second |
+| 9 MiB | Two grown 4 MiB slots fit |
+| 18 MiB | Two grown 8 MiB slots fit, whole staging exceeds the limit |
+| 32 MiB | All fixed ring controls and whole staging fit individually |
+| 64 MiB | A whole upload can retain the idle 8 MiB ring for reuse |
+
+For batch 0, 122,177 FP16 rows of 100 values produce 24,435,400 wire
+bytes. After growth, the whole buffer takes 26.25 MiB. Switching from
+the two-slot 8 MiB ring to whole staging retains 26.25 MiB at the 32 MiB
+limit and 44.25 MiB at the 64 MiB limit. The largest batch uses 28.75 MiB
+for the whole buffer. See the [CUDA allocation checks](../libreloc/python/tests/torch_frontend/test_index_select.py)
+and [native schedule tests](../libreloc/test/IndexedScheduleTest.cpp).
+
+Retention can change feasibility even at a fixed live limit. With retention
+disabled, two 4,194,200-byte slots fit in 8 MiB because neither grows.
 
 ## Semantics and fallback
 

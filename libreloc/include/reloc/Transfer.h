@@ -152,6 +152,9 @@ struct TransferOptions {
   // staging. Slot reuse waits for an earlier chunk's copy, so only groups
   // whose copies are not ordered behind foreign GPU work should enable it.
   bool chunkedGroupMembers = false;
+  // Blocking indexed dispatch through Resources with direct dense upload.
+  // Inspect the leased scratch arena without allocating alternative buffers.
+  bool reportIndexedSchedules = false;
 };
 
 inline StagingDecision selectStaging(const TransferOptions &options,

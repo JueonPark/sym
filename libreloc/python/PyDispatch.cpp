@@ -97,6 +97,22 @@ py::dict reportDict(const reloc::dispatch::Report &r) {
   out["host_chunks"] = r.hostChunks;
   out["host_chunk_bytes"] = r.hostChunkBytes;
   out["host_buffers"] = r.hostBuffers;
+  if (!r.indexedSchedules.empty()) {
+    py::list plans;
+    for (const auto &p : r.indexedSchedules)
+      plans.append(py::dict(
+          py::arg("mode") = p.mode, py::arg("exclusion") = p.exclusion,
+          py::arg("target_bytes") = p.targetBytes, py::arg("chunks") = p.chunks,
+          py::arg("chunk_bytes") = p.chunkBytes,
+          py::arg("tail_bytes") = p.tailBytes, py::arg("buffers") = p.buffers,
+          py::arg("streams") = p.streams, py::arg("threads") = p.threads,
+          py::arg("pinned_bytes") = p.pinnedBytes,
+          py::arg("pageable_bytes") = p.pageableBytes,
+          py::arg("reused_buffers") = p.reusedBuffers,
+          py::arg("peak_live_bytes") = p.peakLiveBytes,
+          py::arg("retained_bytes") = p.retainedBytes));
+    out["indexed_schedules"] = std::move(plans);
+  }
   out["staging"] = stagingReport(r.staging);
   return out;
 }
@@ -177,7 +193,7 @@ py::dict executeDispatchPy(
     std::shared_ptr<reloc::GatherPool> pool, const std::string &pinning,
     std::optional<size_t> minPinnedBytes, bool directDenseUpload, bool pipeline,
     size_t chunkSize, std::shared_ptr<reloc::dispatch::Resources> resources,
-    const py::object &owners) {
+    const py::object &owners, bool reportIndexedSchedules) {
   if (request.executing)
     raise({"already_executed", "typed request is executing"});
   request.executing = true;
@@ -208,6 +224,7 @@ py::dict executeDispatchPy(
   options.staging = &request.report.staging;
   options.directDenseUpload = directDenseUpload;
   options.pipelineTypedH2D = pipeline;
+  options.reportIndexedSchedules = reportIndexedSchedules;
   options.chunkSizeOverride = chunkSize;
   options.gatherThreads = static_cast<unsigned>(gatherThreads);
   options.gather = pool.get();
@@ -221,6 +238,12 @@ py::dict executeDispatchPy(
   const int device = request.source.kind == reloc::MemoryKind::Cuda
                          ? request.source.device
                          : request.destination.device;
+  if (reportIndexedSchedules &&
+      (!cuda || !token || !directDenseUpload ||
+       !request.program.indexedSourceRows ||
+       request.direction != reloc::TransferDirection::HostToDevice))
+    throw py::value_error("schedule reporting needs an owned indexed CUDA "
+                          "upload with direct_dense_upload");
   std::optional<reloc::TransferError> error;
   {
     // The Python caller retains every owner (tensors, parameters, request)
@@ -943,6 +966,7 @@ void registerDispatchBindings(py::module_ &m) {
         py::arg("direct_dense_upload") = true, py::arg("pipeline") = true,
         py::arg("chunk_size") = 0, py::arg("resources") = nullptr,
         py::arg("owners") = py::none(),
+        py::arg("report_indexed_schedules") = false,
         "Run the selected row and block until this request's work completed; "
         "returns the report with payload_bytes_transferred filled in. "
         "caller_stream orders every private stream after the caller's "
