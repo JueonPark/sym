@@ -399,11 +399,15 @@ class TransportAdapter:
 
     MODULE = f"{__package__}.transport"
 
-    def __init__(self, *, transfer_resources=None, transfer_options=None, placement=None, prepared_execution=False):
+    def __init__(self, *, transfer_resources=None, transfer_options=None, placement=None, prepared_execution=False,
+                 indexed_h2d=None):
         from .automatic import AutomaticPreparedExecution, normalize_policy
         policy = normalize_policy(prepared_execution)
         self._prepared = AutomaticPreparedExecution(policy) if policy is not None else None
-        self._transfer_options = _transfer_configuration(transfer_resources, transfer_options)
+        self._transfer_options = _transfer_configuration(transfer_resources, transfer_options, indexed_h2d=indexed_h2d)
+        self._indexed_h2d = indexed_h2d
+        self._indexed_options = indexed_h2d._overrides() if indexed_h2d is not None else {}
+        self._indexed_transfer_options = self._transfer_options | self._indexed_options
         self._owns_resources = transfer_resources is AUTO
         self.placement = placement
         # Stable through AUTO materialization, unique even after an adapter dies.
@@ -570,15 +574,17 @@ class TransportAdapter:
             if isinstance(call.request, _Invocation):
                 self._require_open()
                 call.recheck()
-                return self._prepared.execute(call.request)
-        typed = getattr(call.compiled, "typed", False) or getattr(call.request, 'index', None) is not None
+                return self._prepared.execute(call.request, indexed_options=self._indexed_options)
+        indexed = getattr(call.request, "index", None) is not None
+        typed = getattr(call.compiled, "typed", False) or indexed
         with self._lock:
             self._require_open()
             if self._owns_resources and self._resources is None:
                 self._resources = TransferResources()
             resources = self._resources
         if typed:
-            result = self._dispatch().execute_typed_transfer(call.request, resources=resources, **self._transfer_options)
+            options = self._indexed_transfer_options if indexed else self._transfer_options
+            result = self._dispatch().execute_typed_transfer(call.request, resources=resources, **options)
             call.report = result.report
             call.staging = getattr(call.request, "staging", ())
             return result.tensor
@@ -754,6 +760,10 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
             ) from error
         if getattr(call, "report", None) is not None:
             entry.diagnostics.record_dispatch(call.report)
+        if entry.indexed:
+            # Prepared executions already contribute to the owner's typed totals.
+            report = call.report if call.report is not None else call.request.indexed_report
+            entry.diagnostics.record_indexed_h2d(entry.runtime._indexed_h2d, report)
         entry.diagnostics.record_staging(getattr(call, "staging", ()))
         result = verify_result(result, src, promised)
         if decision is not None:

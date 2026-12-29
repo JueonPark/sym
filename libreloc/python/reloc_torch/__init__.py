@@ -44,6 +44,7 @@ __all__ = (
     "PreparedTransfers",
     "PreparedWireWeights",
     "TransferResources",
+    "IndexedH2DPolicy",
     "AUTO",
     "prepare_transfer_group",
     "execute_transfer_group",
@@ -128,10 +129,10 @@ def __getattr__(name):
         globals().update(prepare_transfer_group=prepare_transfer_group,
                          execute_transfer_group=execute_transfer_group)
         return globals()[name]
-    if name in {"AUTO", "TransferResources"}:
-        from .resources import AUTO, TransferResources
+    if name in {"AUTO", "TransferResources", "IndexedH2DPolicy"}:
+        from .resources import AUTO, IndexedH2DPolicy, TransferResources
 
-        globals().update(AUTO=AUTO, TransferResources=TransferResources)
+        globals().update(AUTO=AUTO, TransferResources=TransferResources, IndexedH2DPolicy=IndexedH2DPolicy)
         return globals()[name]
     if name in {"CompilerClient", "CompiledRecipe", "UnsupportedRecipe"}:
         from .compiler import CompilerClient, CompiledRecipe, UnsupportedRecipe

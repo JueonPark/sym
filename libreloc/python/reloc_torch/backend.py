@@ -118,6 +118,7 @@ class RelocBackend:
     sharing a lazy cache across compiled/eager layout calls. Explicit ``None``
     uses per-call resources. Resource owners and injected runtimes are borrowed;
     ``transfer_options`` copies the buffer/stream/gather execution settings.
+    ``indexed_h2d`` optionally overrides blocking indexed uploads only.
     ``compute_backend="inductor"`` passes the rewritten graph through Inductor
     and requires no_grad/inference_mode at capture and execution. Compilation
     errors propagate; CUDA graph capture and training are not supported in this
@@ -131,6 +132,7 @@ class RelocBackend:
         runtime=None,
         transfer_resources=_UNSPECIFIED_RESOURCES,
         transfer_options=None,
+        indexed_h2d=None,
         cache_capacity=DEFAULT_CAPACITY,
         importer=None,
         registry=REGISTRY,
@@ -190,9 +192,11 @@ class RelocBackend:
             )
         if transfer_resources is _UNSPECIFIED_RESOURCES:
             transfer_resources = AUTO if runtime is None else None
-        if runtime is not None and (transfer_resources is not None or transfer_options is not None):
+        if runtime is not None and (transfer_resources is not None or transfer_options is not None
+                                    or indexed_h2d is not None):
             raise ValueError("custom runtime owns its policy; configure transfer resources/options on it")
-        self._transfer_options = _transfer_configuration(transfer_resources, transfer_options)
+        self._transfer_options = _transfer_configuration(transfer_resources, transfer_options, indexed_h2d=indexed_h2d)
+        self._indexed_h2d = indexed_h2d
         self._d2h_policy = d2h_policy or D2HPolicy(
             max_pinned_bytes=(256 << 20) if self._transfer_options.get('pinning') == 'pinned' else 0)
         self._transfer_resources = transfer_resources
@@ -231,6 +235,7 @@ class RelocBackend:
                 self._runtime = TransportAdapter(
                     transfer_resources=self._transfer_resources,
                     transfer_options=self._transfer_options,
+                    indexed_h2d=self._indexed_h2d,
                     placement=self._placement,
                     prepared_execution=self._prepared_execution or False,
                 )
