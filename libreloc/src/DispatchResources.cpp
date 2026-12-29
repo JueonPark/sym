@@ -1,6 +1,7 @@
 #include "reloc/DispatchResources.h"
 #include "DispatchGroupInternal.h"
 #include "DispatchResourcePool.h"
+#include "IndexedSchedule.h"
 #include "TransferResourcePolicy.h"
 #include "reloc/GatherPool.h"
 #ifdef RELOC_ENABLE_CUDA
@@ -42,23 +43,16 @@ unsigned resourceThreads(const DispatchRequest *request,
 // A freed scratch block is NOT made available within the same dispatch: a
 // launch on another queue may still be reading it. Only finish() recycles it.
 class ScratchBackend : public CudaBackend {
-  struct Block {
-    void *pointer = nullptr;
-    size_t bytes = 0;
-    bool device = false, pinned = false, busy = false;
+  struct Block : ScratchBlock {
+    void *pointer;
   };
   std::vector<Block> blocks_;
-  size_t live_ = 0, retainedLimit_, liveLimit_;
+  size_t live_ = 0;
+  ScratchLimits limits_;
   std::string scratchError_;
   TransferOptions options_;
   size_t requestPeak_ = 0;
   std::shared_ptr<ScratchGauge> gauge_;
-  size_t liveLimit() const {
-    if (!options_.maxScratchBytes)
-      return liveLimit_;
-    return liveLimit_ ? std::min(liveLimit_, options_.maxScratchBytes)
-                      : options_.maxScratchBytes;
-  }
   void release(Block &b) {
     if (b.device)
       CudaBackend::freeDevice(b.pointer);
@@ -74,68 +68,26 @@ class ScratchBackend : public CudaBackend {
   void *allocate(size_t bytes, bool device) {
     if (failed())
       return nullptr;
-    const size_t limit = liveLimit();
-    size_t busyBytes = 0;
-    for (const auto &b : blocks_)
-      if (b.busy)
-        busyBytes += b.bytes;
-    auto fitsRetention = [&](size_t capacity) {
-      return capacity <= retainedLimit_ &&
-             busyBytes <= retainedLimit_ - capacity;
-    };
-    auto decision = selectStaging(options_, bytes, fitsRetention(bytes));
-    const bool pinned = !device && decision.pinned;
-    auto record = [&](size_t capacity, bool reused) {
-      if (!device && options_.staging) {
-        decision.capacityBytes = capacity;
-        decision.buffers = 1;
-        decision.reused = reused;
-        decision.retentionEligible = fitsRetention(capacity);
-        options_.staging->push_back(decision);
-      }
-    };
-    Block *best = nullptr;
-    for (auto &b : blocks_)
-      if (!b.busy && b.device == device && b.pinned == pinned &&
-          b.bytes >= bytes &&
-          (!pinned || options_.pinning != PinningPolicy::Auto ||
-           fitsRetention(b.bytes)) &&
-          (!best || b.bytes < best->bytes))
-        best = &b;
-    if (best) {
-      best->busy = true;
-      record(best->bytes, true);
-      return best->pointer;
-    }
-    // Small shape changes should not pay another CUDA/pinned allocation.
-    // Add 12.5% headroom, rounded to 256 KiB, only when both budgets allow it.
-    // Pinning above used requested wire bytes, not this spare capacity.
-    size_t capacity = bytes;
-    constexpr size_t quantum = size_t(256) << 10;
-    if (bytes >= (size_t(1) << 20) &&
-        bytes <= std::numeric_limits<size_t>::max() - bytes / 8 - quantum) {
-      size_t grown = ((bytes + bytes / 8 + quantum - 1) / quantum) * quantum;
-      if (fitsRetention(grown) && (!limit || grown <= limit))
-        capacity = grown;
-    }
-    // Drop idle capacity before growing. Busy blocks stay owned until the
-    // entire dispatch completes, including allocations freed by its helpers.
-    for (auto &b : blocks_)
-      if (!b.busy &&
-          (capacity > retainedLimit_ || live_ > retainedLimit_ - capacity ||
-           (limit && (capacity > limit || live_ > limit - capacity))))
-        release(b);
-    blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(),
-                                 [](const Block &b) { return !b.pointer; }),
-                  blocks_.end());
-    if (limit && (capacity > limit || live_ > limit - capacity))
-      capacity = bytes; // rounding must not reject an otherwise fitting request
-    if (limit && (bytes > limit || live_ > limit - bytes)) {
-      scratchError_ = "typed scratch live-byte limit exceeded";
+    const auto slot = reserveScratch(blocks_, live_, limits_, options_, bytes,
+                                     device, [&](Block &b) { release(b); });
+    if (!slot.exclusion.empty()) {
+      scratchError_ = slot.exclusion == "overflow"
+                          ? "typed scratch size overflow"
+                          : "typed scratch live-byte limit exceeded";
       return nullptr;
     }
     if (failed())
       return nullptr;
+    auto record = [&] {
+      if (!device && options_.staging)
+        options_.staging->push_back(slot.staging);
+    };
+    if (slot.staging.reused) {
+      record();
+      return blocks_[slot.index].pointer;
+    }
+    const auto capacity = slot.staging.capacityBytes;
+    const auto pinned = slot.staging.pinned;
     blocks_.reserve(blocks_.size() + 1); // no throwing bookkeeping after alloc
     void *p = device   ? CudaBackend::allocDevice(capacity)
               : pinned ? CudaBackend::allocStaging(capacity)
@@ -144,7 +96,7 @@ class ScratchBackend : public CudaBackend {
       scratchError_ = "typed scratch allocation failed";
       return nullptr;
     }
-    blocks_.push_back({p, capacity, device, pinned, true});
+    blocks_.push_back({{capacity, device, pinned, true}, p});
     live_ += capacity;
     gauge_->add(capacity);
     requestPeak_ = std::max(requestPeak_, live_);
@@ -153,7 +105,7 @@ class ScratchBackend : public CudaBackend {
       ++deviceAllocations;
     else
       ++hostAllocations;
-    record(capacity, false);
+    record();
     return p;
   }
 
@@ -165,8 +117,8 @@ public:
   size_t peakLiveBytes = 0;
   ScratchBackend(int streams, int device, size_t retained, size_t live,
                  std::shared_ptr<ScratchGauge> gauge)
-      : CudaBackend(streams, device), retainedLimit_(retained),
-        liveLimit_(live), gauge_(std::move(gauge)) {}
+      : CudaBackend(streams, device), limits_{retained, live},
+        gauge_(std::move(gauge)) {}
   ~ScratchBackend() override {
     for (auto &b : blocks_)
       release(b);
@@ -174,14 +126,23 @@ public:
   void begin(const TransferOptions &options) {
     options_ = options;
     // A smaller per-group live budget also excludes old idle capacity.
-    const auto limit = liveLimit();
-    for (auto &b : blocks_)
-      if (limit && live_ > limit && !b.busy)
-        release(b);
-    blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(),
-                                 [](const Block &b) { return !b.pointer; }),
-                  blocks_.end());
+    const auto limit = limits_.effectiveLive(options);
+    if (limit)
+      trimScratch(
+          blocks_, [&] { return live_ > limit; },
+          [&](Block &b) { release(b); });
     requestPeak_ = live_;
+  }
+  void reportSchedules(DispatchRequest &request) const {
+    auto wire = request.program.plan.layout;
+    wire.elementSize =
+        typed::widthAt(request.program, request.selected.wireBoundary);
+    wire.totalBytes = request.selected.wireBytes;
+    const unsigned threads =
+        options_.gather ? options_.gather->threadCount() : 1;
+    request.report.indexedSchedules =
+        indexedSchedules(wire, options_, threads, numQueues(), limits_,
+                         {blocks_.begin(), blocks_.end()});
   }
   size_t requestPeak() const { return requestPeak_; }
   void copyAsync(int queue, void *dst, const void *src, size_t bytes,
@@ -220,14 +181,11 @@ public:
     return scratchError_.empty() ? CudaBackend::error() : scratchError_;
   }
   void finish() {
-    for (auto &b : blocks_) {
+    for (auto &b : blocks_)
       b.busy = false;
-      if (live_ > retainedLimit_)
-        release(b);
-    }
-    blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(),
-                                 [](const Block &b) { return !b.pointer; }),
-                  blocks_.end());
+    trimScratch(
+        blocks_, [&] { return live_ > limits_.retained; },
+        [&](Block &b) { release(b); });
     // No request's caller stream or borrowed pool remains in an idle owner.
     options_ = {};
   }
@@ -618,6 +576,11 @@ Resources::executeImpl(DispatchRequest *request, GroupRequest *group,
   if (pending)
     pending->before = before;
   try {
+    if (options.reportIndexedSchedules && request &&
+        request->program.indexedSourceRows &&
+        request->direction == TransferDirection::HostToDevice &&
+        options.directDenseUpload)
+      c.backend.reportSchedules(*request);
     out.error =
         request
             ? executeDispatch(*request, c.backend, execution)

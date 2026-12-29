@@ -1,6 +1,7 @@
 //===- ChunkSchedule.cpp - outer-axis chunk planning ----------------------===//
 
 #include "reloc/ChunkSchedule.h"
+#include "ChunkGeometry.h"
 
 #include <algorithm>
 
@@ -8,9 +9,15 @@ namespace reloc {
 
 ChunkSchedule planChunks(const BoundPlan &bound, int nBuffers,
                          size_t chunkSizeOverride) {
+  return detail::chunkGeometry(bound, nBuffers, chunkSizeOverride).expand();
+}
+
+detail::ChunkGeometry detail::chunkGeometry(const BoundPlan &bound,
+                                            int nBuffers,
+                                            size_t chunkSizeOverride) {
   if (nBuffers < 1)
     nBuffers = 1;
-  ChunkSchedule s;
+  ChunkGeometry s;
   const int64_t es = static_cast<int64_t>(bound.elementSize);
   const size_t r = bound.extents.size();
 
@@ -28,6 +35,8 @@ ChunkSchedule planChunks(const BoundPlan &bound, int nBuffers,
 
   const int64_t validOuter = bound.extents[0];
   const int64_t paddedOuter = validOuter + outerLo + outerHi;
+  s.validOuter = validOuter;
+  s.paddedOuter = paddedOuter;
 
   // Disjointness: distinct outer rows write non-overlapping dst byte ranges
   // iff dstStrides[0] spans the whole physical inner block. Same conservative
@@ -42,14 +51,6 @@ ChunkSchedule planChunks(const BoundPlan &bound, int nBuffers,
     // Fallback: one whole-tensor chunk == executeH2D.
     s.serialized = true;
     s.maxChunkBytes = static_cast<size_t>(bound.totalBytes);
-    Chunk c;
-    c.paddedBegin = 0;
-    c.paddedEnd = paddedOuter;
-    c.validBegin = 0;
-    c.validEnd = validOuter;
-    c.byteOffset = 0;
-    c.bytes = static_cast<size_t>(bound.totalBytes);
-    s.chunks.push_back(c);
     return s;
   }
 
@@ -63,12 +64,27 @@ ChunkSchedule planChunks(const BoundPlan &bound, int nBuffers,
                 kMinChunkBytes, kMaxChunkBytes);
   // Clamp in the unsigned domain before narrowing (an override can be
   // SIZE_MAX).
-  int64_t rowsPerChunk =
+  s.rowsPerChunk =
       s.rowBytes > 0
           ? static_cast<int64_t>(std::min<size_t>(
                 paddedOuter, std::max<size_t>(1, target / size_t(s.rowBytes))))
           : paddedOuter;
 
+  s.maxChunkBytes = static_cast<size_t>(s.rowsPerChunk * s.rowBytes);
+  return s;
+}
+
+ChunkSchedule detail::ChunkGeometry::expand() const {
+  ChunkSchedule s;
+  s.serialized = serialized;
+  s.rowBytes = rowBytes;
+  s.outerLo = outerLo;
+  s.maxChunkBytes = maxChunkBytes;
+  if (serialized) {
+    s.chunks.push_back({0, paddedOuter, 0, validOuter, 0, maxChunkBytes});
+    return s;
+  }
+  s.chunks.reserve(count());
   for (int64_t pb = 0; pb < paddedOuter;) {
     int64_t pe = pb + std::min(rowsPerChunk, paddedOuter - pb);
     int64_t vb = std::min(std::max<int64_t>(pb - outerLo, 0), validOuter);
@@ -85,7 +101,6 @@ ChunkSchedule planChunks(const BoundPlan &bound, int nBuffers,
     s.chunks.push_back(c);
     pb = pe;
   }
-  s.maxChunkBytes = static_cast<size_t>(rowsPerChunk * s.rowBytes);
   return s;
 }
 
