@@ -248,16 +248,22 @@ to inherit the backend setting. An explicit count must be positive and
 agree with any explicit `transfer_options["n_buffers"]`.
 
 `IndexedH2DPolicy(mode="whole")` stages the entire result for a single
-upload and takes neither argument. Both policies respect resource limits
+upload. `IndexedH2DPolicy(mode="auto", calibration=None)` lets the
+[native selector](typed-h2d-pipeline.md#automatic-indexed-uploads) choose
+for each request. Supply a `pyreloc.Calibration` to override schedule rates.
+Set the buffer cap in `transfer_options`. Neither mode takes a fixed target
+or buffer count. All policies respect resource limits
 and apply only to blocking indexed transfers in ordinary and prepared FX
 execution. They leave admission, per-call index validation and other transfers
 unchanged. A custom runtime owns its own settings.
 
 The counters `executions` and `chunks` accumulate across native indexed
 uploads. Until the first one completes, `last` is `None`. It then records
-the requested `mode` (`legacy`, `fixed` or `whole`), `chunk_size` and
+the requested `mode` (`legacy`, `fixed`, `whole` or `auto`), `chunk_size` and
 `buffers` alongside the observed `host_pipeline`, `host_chunks`,
-`host_chunk_bytes` (largest chunk) and `host_buffers`. A small fixed-mode
+`host_chunk_bytes` (largest chunk) and `host_buffers`. In auto mode,
+`last["decision"]` includes the selected schedule, evidence, decision time,
+actual copies and staging bytes. A small fixed-mode
 request can fit in one chunk. The [schedule tests](../libreloc/python/tests/torch_frontend/test_indexed_h2d_policy.py)
 check both execution paths and show how to distinguish a fallback.
 

@@ -20,21 +20,31 @@ class IndexedH2DPolicy:
 
     A fixed target is in wire bytes. The native planner keeps rows intact.
     Whole mode stages the entire result before uploading it once.
+    Auto selects per invocation under the transfer resource limits.
+    Its optional calibration supplies schedule rates, independent of placement.
     """
 
     mode: str
     chunk_size: int | None = None
     buffers: int | None = None
+    calibration: object = None
 
     def __post_init__(self):
         if type(self.mode) is not str:
             raise TypeError("mode must be a string")
-        if self.mode == "whole":
+        if self.calibration is not None:
+            if self.mode != "auto":
+                raise ValueError("indexed calibration requires auto mode")
+            import pyreloc
+
+            if type(self.calibration) is not pyreloc.Calibration:
+                raise TypeError("calibration must be pyreloc.Calibration or None")
+        if self.mode in ("whole", "auto"):
             if self.chunk_size is not None or self.buffers is not None:
-                raise ValueError("whole mode takes no chunk_size or buffers")
+                raise ValueError(f"{self.mode} mode takes no chunk_size or buffers")
             return
         if self.mode != "fixed" or self.chunk_size is None:
-            raise ValueError("expected whole mode or fixed mode with a chunk_size")
+            raise ValueError("expected auto, whole or fixed mode with a chunk_size")
         for name, maximum in (("chunk_size", (1 << 64) - 1), ("buffers", (1 << 31) - 1)):
             value = getattr(self, name)
             if value is not None:
@@ -44,6 +54,8 @@ class IndexedH2DPolicy:
                     raise ValueError(f"{name} must be between 1 and {maximum}")
 
     def _overrides(self):
+        if self.mode == "auto":
+            return {"auto_schedule": True, "calibration": self.calibration}
         if self.mode == "whole":
             return {"pipeline": False}
         options = {"chunk_size": self.chunk_size}

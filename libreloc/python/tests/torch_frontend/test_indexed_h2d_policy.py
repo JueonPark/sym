@@ -13,7 +13,11 @@ def lookup(x, ids):
 
 @pytest.mark.parametrize("options,error", [
     (dict(mode=False), TypeError),
-    (dict(mode="auto"), ValueError),
+    (dict(mode="unknown"), ValueError),
+    (dict(mode="auto", buffers=1), ValueError),
+    (dict(mode="auto", chunk_size=8), ValueError),
+    (dict(mode="auto", calibration=object()), TypeError),
+    (dict(mode="whole", calibration=object()), ValueError),
     (dict(mode="fixed"), ValueError),
     (dict(mode="fixed", chunk_size=True), TypeError),
     (dict(mode="fixed", chunk_size=1.5), TypeError),
@@ -40,7 +44,7 @@ def test_conflicting_owners_and_buffers(counting_runtime):
         reloc.RelocBackend(transfer_options={"n_buffers": 2}, indexed_h2d=policy)
 
 
-@pytest.mark.parametrize("mode", ["fixed", "whole"])
+@pytest.mark.parametrize("mode", ["fixed", "whole", "auto"])
 def test_options_only_reach_indexed_dispatch(monkeypatch, mode):
     policy = (reloc.IndexedH2DPolicy(mode, chunk_size=777) if mode == "fixed"
               else reloc.IndexedH2DPolicy(mode))
@@ -59,7 +63,8 @@ def test_options_only_reach_indexed_dispatch(monkeypatch, mode):
         for typed, indexed in [(True, True), (True, False), (False, False)]:
             request = SimpleNamespace(index=object() if indexed else None)
             adapter.execute(SimpleNamespace(compiled=SimpleNamespace(typed=typed), request=request))
-        override = dict(chunk_size=777) if mode == "fixed" else dict(pipeline=False)
+        override = {"fixed": dict(chunk_size=777), "whole": dict(pipeline=False),
+                    "auto": dict(auto_schedule=True, calibration=None)}[mode]
         assert seen == [shared | override, shared, shared]
         assert backend.stats()["indexed_h2d"]["executions"] == 0
     finally:
@@ -68,14 +73,14 @@ def test_options_only_reach_indexed_dispatch(monkeypatch, mode):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("prepared", [False, True])
-@pytest.mark.parametrize("mode", ["legacy", "fixed", "whole"])
+@pytest.mark.parametrize("mode", ["legacy", "fixed", "whole", "auto"])
 @torch.inference_mode()
 def test_compiled_indexed_schedule(cuda_device, mode, prepared):
     # 200 wire bytes per row. The 701-byte target allows three whole rows.
     policy = None
     if mode == "fixed":
         policy = reloc.IndexedH2DPolicy(mode, chunk_size=701, buffers=1)
-    if mode == "whole":
+    if mode in ("whole", "auto"):
         policy = reloc.IndexedH2DPolicy(mode)
     preparation = reloc.PreparedExecutionPolicy(min_bytes=0, min_reuses=0) if prepared else False
     backend = reloc.RelocBackend(compute_backend="inductor", indexed_h2d=policy,
@@ -106,6 +111,15 @@ def test_compiled_indexed_schedule(cuda_device, mode, prepared):
                     assert last["host_chunks"] == chunks
                     assert last["host_buffers"] == 1
                     assert last["host_chunk_bytes"] == 200 * (3 if chunks > 1 else rows)
+                    if mode == "auto":
+                        decision = last["decision"]
+                        assert decision["actual_copies"] == chunks
+                        assert decision["selected"]["mode"] == "whole"
+                        assert decision["selected"]["chunk_bytes"] == rows * 200
+                        decision.clear()
+                        assert backend.stats()["indexed_h2d"]["last"]["decision"]
+                    else:
+                        assert "decision" not in last
                     last.clear()  # snapshots must not mutate the next read
                     assert backend.stats()["indexed_h2d"]["last"]["mode"] == mode
             for out, expected in held:
@@ -145,6 +159,46 @@ def test_graphsage_batch_zero_geometry(cuda_device, mode, chunks):
         assert backend.stats()["fallbacks"] == {"index_out_of_range": 1}
     finally:
         backend.close()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("prepared", [False, True])
+@torch.inference_mode()
+def test_compiled_auto_changes_with_resources_and_inputs(cuda_device, prepared, tmp_path):
+    import pyreloc
+
+    fixture = tmp_path / "cost.cal"
+    fixture.write_text("# costmodel calibration v0\nindexed.pinned.submit_us 10000\n")
+    policy = reloc.IndexedH2DPolicy("auto", calibration=pyreloc.load_calibration(str(fixture)))
+    prep = reloc.PreparedExecutionPolicy(min_bytes=0, min_reuses=0) if prepared else False
+    limit = 9 << 20
+    with reloc.TransferResources(max_typed_live_bytes=limit, max_typed_retained_bytes=limit) as owner:
+        backend = reloc.RelocBackend(indexed_h2d=policy, transfer_resources=owner,
+                                     transfer_options=dict(pinning="pinned"), prepared_execution=prep)
+        try:
+            x = torch.randn(311, 100)
+            ids = torch.arange(122177) % 311
+            run = torch.compile(lookup, backend=backend, dynamic=True, fullgraph=True)
+            held = []
+            for rows in (122177, 24000, 122177):
+                x.add_(1)
+                ids.add_(3).remainder_(311)
+                held.append((run(x, ids[:rows]), lookup(x, ids[:rows])))
+                last = backend.stats()["indexed_h2d"]["last"]
+                decision = last["decision"]
+                assert decision["evidence"] == "partial_calibration"
+                assert decision["selected"]["chunks"] == last["host_chunks"] == decision["actual_copies"]
+                assert (last["host_chunks"] == 1) == (rows == 24000)
+                assert decision["retained_bytes"] == owner.stats()["typed"]["retained_bytes"] <= limit
+            for out, expected in held:
+                assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+            stats = backend.stats()
+            assert stats["native_executions"] == stats["indexed_h2d"]["executions"] == 3
+            assert not stats["fallbacks"]
+            if prepared:
+                assert stats["prepared_execution"]["index_bindings"] == 3
+        finally:
+            backend.close()
 
 
 @pytest.mark.gpu
