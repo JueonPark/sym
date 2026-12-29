@@ -1,4 +1,5 @@
 """Indexed FX scheduling controls and the native schedule that actually ran."""
+from threading import Lock
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +33,22 @@ def lookup(x, ids):
 def test_invalid_schedule(options, error):
     with pytest.raises(error):
         reloc.IndexedH2DPolicy(**options)
+
+
+@pytest.mark.parametrize("settings,error", [
+    (dict(auto_schedule=1), TypeError),
+    (dict(calibration=object()), ValueError),
+    (dict(auto_schedule=True, calibration=object()), TypeError),
+    (dict(auto_schedule=True), ValueError),
+])
+def test_invalid_auto_options_preserve_request(settings, error):
+    from reloc_torch.dispatch import execute_typed_transfer
+
+    request = SimpleNamespace(_execution_lock=Lock(), index=None, consumed=False)
+    with pytest.raises(error):
+        execute_typed_transfer(request, **settings)
+    assert not request.consumed
+    assert not request._execution_lock.locked()
 
 
 def test_conflicting_owners_and_buffers(counting_runtime):
@@ -138,11 +155,11 @@ def test_compiled_indexed_schedule(cuda_device, mode, prepared):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("mode,chunks", [("legacy", 24), ("fixed", 3), ("whole", 1)])
+@pytest.mark.parametrize("mode,chunks", [("legacy", 24), ("fixed", 3), ("whole", 1), ("auto", 1)])
 def test_graphsage_batch_zero_geometry(cuda_device, mode, chunks):
     # Match the feature wire shape in #425 without requiring the dataset.
     policy = {"legacy": None, "fixed": reloc.IndexedH2DPolicy("fixed", 8 << 20, buffers=2),
-              "whole": reloc.IndexedH2DPolicy("whole")}[mode]
+              "whole": reloc.IndexedH2DPolicy("whole"), "auto": reloc.IndexedH2DPolicy("auto")}[mode]
     backend = reloc.RelocBackend(indexed_h2d=policy)
     try:
         x, ids = torch.randn(311, 100), torch.arange(122177) % 311

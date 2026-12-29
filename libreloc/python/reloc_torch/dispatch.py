@@ -307,6 +307,10 @@ def _execute_typed_transfer(request, *, n_buffers, n_streams, gather_threads,
         raise TypeError("auto_schedule must be a bool")
     if calibration is not None and not auto_schedule:
         raise ValueError("calibration requires auto_schedule")
+    if calibration is not None and type(calibration) is not pyreloc.Calibration:
+        raise TypeError("calibration must be pyreloc.Calibration or None")
+    if auto_schedule and (request.index is None or not direct_dense_upload):
+        raise ValueError("auto_schedule requires a direct indexed upload")
     if chunk_size is not None:
         if isinstance(chunk_size, bool):
             raise TypeError("chunk_size must be an integer byte count")

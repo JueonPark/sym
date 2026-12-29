@@ -266,6 +266,8 @@ the requested `mode` (`legacy`, `fixed`, `whole` or `auto`), `chunk_size` and
 actual copies and staging bytes. A small fixed-mode
 request can fit in one chunk. The [schedule tests](../libreloc/python/tests/torch_frontend/test_indexed_h2d_policy.py)
 check both execution paths and show how to distinguish a fallback.
+See the [compiled GraphSAGE measurements](../bench/issue428/README.md)
+for the cost of selection and comparisons against intact Inductor.
 
 ## Integer and boolean layout transfers
 
