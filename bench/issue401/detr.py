@@ -15,6 +15,7 @@ PAIRS = {0: ((42102, 298251), (1333, 512), (331, 1333)),
 
 
 class DETR(Study):
+    staging_limit = None
     samples = 20
     execution = dict(backend="inductor", dynamic=False, fullgraph=True, mode="inference",
                      consumer="eager_detr", stream="nondefault", pinning="pageable",
@@ -44,8 +45,12 @@ class DETR(Study):
             raise ValueError(f"unexpected DETR stack execution in {name}: {stats}")
 
     def backend(self, path):
-        from reloc_torch import RelocBackend
+        from reloc_torch import RelocBackend, TransferResources
         from reloc_torch.fx_import import import_graph
+
+        limit = self.staging_limit
+        resources = (TransferResources(max_retained_bytes=limit, max_live_staging_bytes=limit)
+                     if limit is not None else None)
 
         class Observed(RelocBackend):
             staging_bytes = 0
@@ -53,7 +58,16 @@ class DETR(Study):
             def stats(self):
                 return dict(super().stats(), staging_bytes=self.staging_bytes)
 
-        backend = Observed(compute_backend="inductor", importer=partial(import_graph, fold_stacks=path == STACK))
+            def close(self):
+                try:
+                    super().close()
+                finally:
+                    if resources is not None:
+                        resources.close()
+
+        options = {"transfer_resources": resources} if resources is not None else {}
+        backend = Observed(compute_backend="inductor", importer=partial(import_graph, fold_stacks=path == STACK),
+                           **options)
         record = backend.diagnostics.record_staging
 
         def observe(rows):
@@ -109,6 +123,8 @@ class DETR(Study):
         def check(arm, result):
             actual = result[0] if reference is not None else result
             torch.testing.assert_close(actual, expected, check_stride=True, rtol=0, atol=0)
+            if not torch.equal(actual.view(torch.int32), expected.view(torch.int32)):
+                raise ValueError(f"pixel bits changed in {arm}")
             if reference is not None:
                 torch.testing.assert_close(result[1:], reference[1:], rtol=1e-4, atol=1e-4)
                 if not torch.equal(mask, batch.mask):
