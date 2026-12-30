@@ -49,3 +49,45 @@ def test_invalid_copy_timestamps_rejected(intervals):
     row = dict(wall_ns=100, copies=[[1, 0, 5, *t] for t in intervals], kernels=[])
     with pytest.raises(ValueError, match="interval"):
         activity(row, 10)
+
+
+def test_extended_trace_correlates_fill_and_caller_stream():
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE NVTX_EVENTS(start, end, text);
+            INSERT INTO NVTX_EVENTS VALUES (100, 200, '430:direct');
+            CREATE TABLE StringIds(id, value);
+            INSERT INTO StringIds VALUES (1, 'cudaMemsetAsync_v3020'), (2, 'cudaMemcpy2DAsync_v3020');
+            CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(start, end, correlationId, nameId);
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (101, 103, 9, 1), (103, 105, 10, 2);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMSET(start, end, correlationId, value, bytes, streamId);
+            INSERT INTO CUPTI_ACTIVITY_KIND_MEMSET VALUES (105, 115, 9, 0, 20, 4), (50, 80, 8, 0, 80, 3);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(start, end, correlationId, copyKind, srcKind, bytes, streamId);
+            INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (116, 125, 10, 1, 1, 10, 4);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start, end, correlationId, shortName);
+        """)
+        row = extract(db, prefix="430", details=True)["430:direct"]
+    assert row["fills"] == [[0, 20, 4, 5, 15]]
+    assert row["copy_streams"] == [4]
+    assert row["runtime"] == [["cudaMemsetAsync", 1, 3], ["cudaMemcpy2DAsync", 3, 5]]
+
+
+def test_direct_trace_rejects_missing_work_or_extra_sync():
+    from bench.issue430.activity import direct_activity
+
+    row = dict(wall_ns=110, fills=[[0, 240, 4, 1, 9]], copy_streams=[4]*6,
+               copies=[[1, 0, 12, 10*i, 10*i+5] for i in range(1, 7)], kernels=[],
+               runtime=[["cudaDeviceSynchronize", 0, 1], ["cudaMemsetAsync", 1, 2]]
+               + [["cudaMemcpy2DAsync", 3*i, 3*i+1] for i in range(1, 7)]
+               + [["cudaStreamSynchronize", 20, 89], ["cudaDeviceSynchronize", 90, 95]])
+    shapes = ((1, 3), (3, 1))
+    assert direct_activity(row, 240, shapes)["fill_ns"] == 8
+    with pytest.raises(ValueError, match="plane"):
+        direct_activity(row, 240, ((1, 4), (2, 1)))
+    for field, value in [("fills", []), ("fills", [[1, 240, 4, 1, 9]]),
+                         ("fills", [[0, 240, 4, 1, 11]]), ("copy_streams", [4]*5 + [3]),
+                         ("kernels", [[2, 70, 80]]), ("runtime", row["runtime"][:-1]),
+                         ("runtime", row["runtime"] + [["cudaDeviceSynchronize", 95, 100]]),
+                         ("runtime", row["runtime"] + [["cudaStreamSynchronize", 90, 91]])]:
+        with pytest.raises(ValueError):
+            direct_activity(dict(row, **{field: value}), 240, shapes)

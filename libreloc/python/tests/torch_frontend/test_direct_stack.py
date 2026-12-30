@@ -28,8 +28,11 @@ def corners(a, b):
 
 
 def images(fn):
-    shapes = ((5, 4), (3, 7)) if fn in (pair, reverse) else (
-        ((3, 4), (5, 7)) if fn is corners else ((5, 7), (5, 7)))
+    shapes = ((5, 4), (3, 7))
+    if fn is corners:
+        shapes = ((3, 4), (5, 7))
+    elif fn is equal:
+        shapes = ((5, 7), (5, 7))
     a, b = [torch.arange(3*h*w, dtype=torch.float32).reshape(3, h, w) for h, w in shapes]
     a[0, 0, 0] = -0.
     return a, b + 1000
@@ -82,18 +85,35 @@ def test_direct_stack_is_opt_in_and_fails_closed(compiler):
         RelocBackend(stack_h2d="unknown")
     backend = RelocBackend(compiler=compiler, stack_h2d="direct")
     a, b = images(equal)
+    narrow = a[:, :, :-1].contiguous()
     try:
         assert backend.compile_recipe(recipe(pair, images(pair))).direct_stack is not None
         for fn, args in [
             (equal, (a.half(), b.half())),
             (equal, (a[0], b[0])),
-            (lambda x, y: torch.stack([pad(x.to("cuda:0"), (1, 0)), y.to("cuda:0")]), (a[:, :, :-1].contiguous(), b)),
-            (lambda x, y: torch.stack([pad(x.to("cuda:0"), (0, 1), value=1.), y.to("cuda:0")]),
-             (a[:, :, :-1].contiguous(), b)),
+            (lambda x, y, z: torch.stack([t.to("cuda:0") for t in (x, y, z)]), (a, b, b.clone())),
+            (lambda x, y: torch.stack([pad(x.to("cuda:0"), (1, 0)), y.to("cuda:0")]), (narrow, b)),
+            (lambda x, y: torch.stack([pad(x.to("cuda:0"), (0, 1), value=1.), y.to("cuda:0")]), (narrow, b)),
+            (lambda x, y: torch.stack([pad(x.to("cuda:0"), (0, 1), value=-0.), y.to("cuda:0")]), (narrow, b)),
             (lambda x, y: torch.stack([pad(x.to("cuda:0"), (0, 0, 0, 0, 0, 1)), y.to("cuda:0")]), (a[:2], b)),
         ]:
             with pytest.raises(UnsupportedRecipe, match="direct_stack_layout"):
                 backend.compile_recipe(recipe(fn, args))
+    finally:
+        backend.close()
+
+
+@pytest.mark.gpu
+def test_unsupported_stack_keeps_original_graph(cuda_device):
+    args = tuple(x.half() for x in images(pair))
+    backend = RelocBackend(stack_h2d="direct")
+    try:
+        gm = torch.fx.symbolic_trace(pair)
+        run = backend(gm, args)
+        assert run.rewritten is gm
+        torch.testing.assert_close(run(*args), pair(*args))
+        assert backend.stats()["fold_failures"] == {"direct_stack_layout": 1}
+        assert backend.stats()["runtime_executions"] == 0
     finally:
         backend.close()
 
