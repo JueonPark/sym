@@ -5,11 +5,14 @@ from pathlib import Path
 import random
 import sqlite3
 
-from bench.issue401.detr import PAIRS
+from bench.issue401.detr import PAIRS, SEPARATE
+from bench.issue401.graph_study import REPEAT
 from bench.issue428.extract import extract
 from .baseline import Baseline, FX, STACK
 from .direct import DIRECT, Direct
 from .geometry import BOTH, C2, Geometry, expected_plan
+from .keep_fx import KEEP, KeepFX
+from .search import Search, describe
 
 
 class Profile(Baseline):
@@ -17,6 +20,14 @@ class Profile(Baseline):
 
 
 class DirectProfile(Direct):
+    samples = 3
+
+
+class SearchProfile(Search):
+    samples = 3
+
+
+class KeepProfile(KeepFX):
     samples = 3
 
 
@@ -133,10 +144,36 @@ def pixel_cases(study):
     return [name for name in study.schedule("validation") if name.startswith("pixels/")]
 
 
-def collect(assets, *, direct=False, geometry=False):
+def search_activity(record, name, arm):
+    """Validate the actual H2D source and count synchronization inside the range."""
+    # Staged paths use pageable staging even for a pinned input tensor.
+    pinned = describe(name)["pinned"] and arm not in (STACK, SEPARATE)
+    uploads = [c for c in record["copies"] if c[0] == 1]
+    if any(c[1] != int(pinned) for c in uploads):
+        raise ValueError(f"unexpected H2D source pinning for {name} on {arm}")
+    sync = [api for api, *_ in record["runtime"] if api.endswith("Synchronize")]
+    if (sync.count("cudaDeviceSynchronize") != 2 or sync[0] != sync[-1]
+            or any(api not in ("cudaStreamSynchronize", "cudaEventSynchronize") for api in sync[1:-1])):
+        raise ValueError("unexpected synchronization boundaries")
+    return dict(pinned_bytes=sum(c[2] for c in uploads if c[1] == 1),
+                before_h2d_ns=uploads[0][-2], kernel_ns=sum(b-a for _, a, b in record["kernels"]),
+                stream_syncs=sync.count("cudaStreamSynchronize"), event_syncs=sync.count("cudaEventSynchronize"))
+
+
+def verify_delegation(arms):
+    keys = ("h2d_bytes", "copies", "pinned_bytes", "stream_syncs", "event_syncs", "kernel_names")
+    baseline = arms[FX][0]
+    for arm in (FX, REPEAT, KEEP):
+        for row in arms[arm]:
+            if any(row[k] != baseline[k] for k in keys):
+                raise ValueError("delegation changed CUDA activity")
+
+
+def collect(assets, *, direct=False, geometry=False, study=None):
     import torch
 
-    study = GeometryProfile() if geometry else DirectProfile() if direct else Profile()
+    if study is None:
+        study = GeometryProfile() if geometry else DirectProfile() if direct else Profile()
     torch.manual_seed(430)
     torch.set_num_threads(study.execution["threads"])
     rng = random.Random(430)
@@ -147,8 +184,10 @@ def collect(assets, *, direct=False, geometry=False):
             study.verify(name, case, None)
 
 
-def report(records, *, direct=False, geometry=False):
-    study = GeometryProfile() if geometry else DirectProfile() if direct else Profile()
+def report(records, *, direct=False, geometry=False, study=None):
+    if study is None:
+        study = GeometryProfile() if geometry else DirectProfile() if direct else Profile()
+    extended = isinstance(study, Geometry)
     ranges = records.copy()
     output = {}
     for name in pixel_cases(study):
@@ -162,10 +201,15 @@ def report(records, *, direct=False, geometry=False):
                 if tag not in ranges:
                     raise ValueError(f"missing CUDA range {tag}")
                 record = ranges.pop(tag)
-                row = activity(record, expected, eager_shapes=shapes if geometry and arm == "eager" else None)
+                row = activity(record, expected, eager_shapes=shapes if extended and arm == "eager" else None)
                 if isinstance(study, Direct) and arm in study.modes:
-                    row.update(direct_activity(record, wires[STACK], shapes, path=arm if geometry else None))
+                    row.update(direct_activity(record, wires[STACK], shapes, path=arm if extended else None))
+                if isinstance(study, Search):
+                    row.update(search_activity(record, name, arm))
+                    row["kernel_names"] = [k for k, *_ in record["kernels"]]
                 rows.append(row)
+        if isinstance(study, KeepFX):
+            verify_delegation(arms)
     if ranges:
         raise ValueError("unmatched CUDA ranges")
     return output
@@ -175,15 +219,28 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("collect", "extract", "report"))
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--geometry", action="store_true", help="compare C1, C2, C3 and both")
-    modes.add_argument("--direct", action="store_true", help="include C1 and check zero fill and submissions")
+    parser.set_defaults(profile=Profile)
+    for flag, cls, help_text in (
+        ("--keep-fx", KeepProfile, "trace intact Inductor through Sym"),
+        ("--search", SearchProfile, "trace the pinned and pageable COCO search"),
+        ("--geometry", GeometryProfile, "compare C1, C2, C3 and both"),
+        ("--direct", DirectProfile, "include C1 and check zero fill and submissions"),
+    ):
+        modes.add_argument(flag, action="store_const", dest="profile", const=cls, help=help_text)
     parser.add_argument("path", type=Path, help="COCO root, Nsight SQLite export or extracted JSON ranges")
     args = parser.parse_args()
+    study = args.profile()
     if args.command == "collect":
-        collect(args.path, direct=args.direct, geometry=args.geometry)
+        collect(args.path, study=study)
     elif args.command == "extract":
         with sqlite3.connect(args.path.resolve().as_uri() + "?mode=ro", uri=True) as db:
-            print(json.dumps(extract(db, prefix="430", details=args.direct or args.geometry), sort_keys=True))
+            records = extract(db, prefix="430", details=isinstance(study, Direct))
+            if isinstance(study, Search):
+                names = dict(db.execute("SELECT id, value FROM StringIds"))
+                for record in records.values():
+                    for kernel in record["kernels"]:
+                        kernel[0] = names[kernel[0]]
+            print(json.dumps(records, sort_keys=True))
     else:
-        result = report(json.loads(args.path.read_text()), direct=args.direct, geometry=args.geometry)
+        result = report(json.loads(args.path.read_text()), study=study)
         print(json.dumps(result, indent=2, sort_keys=True))
