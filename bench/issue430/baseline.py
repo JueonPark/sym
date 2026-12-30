@@ -59,17 +59,20 @@ class Baseline(DETR):
     def summarize(self, name, cases):
         wires = self.wires(name)
         rows = {}
-        for arm in (FX, REPEAT, SEPARATE, STACK, "eager"):
+        for arm in (*wires, "eager"):
             stats = [distribution([block[arm] for block in case["samples"]]) for case in cases]
             row = dict(first_us=[c["first_us"][arm] for c in cases],
                        p50_us=[s["median"] for s in stats], p95_us=[s["p95"] for s in stats],
                        peak_cuda_bytes=[c["peak_cuda_bytes"][arm] for c in cases])
             if arm != FX:
                 row["gain"] = paired_gains(rows[FX]["p50_us"], row["p50_us"])
-            if arm in (SEPARATE, STACK):
+            if arm not in (FX, REPEAT, "eager"):
                 native = [c["graphs"][arm]["stats"] for c in cases]
-                row.update(payload_bytes=native[0]["staging_bytes"] // (1 + WARMUPS + self.samples),
-                           payload_source="native_staging", native_executions=[n["native_executions"] for n in native],
+                staged = arm in (SEPARATE, STACK)
+                field = "staging_bytes" if staged else "direct_stack_payload_bytes"
+                row.update(payload_bytes=native[0][field] // (1 + WARMUPS + self.samples),
+                           payload_source="native_staging" if staged else "direct_stack",
+                           native_executions=[n["native_executions"] for n in native],
                            fallbacks=[n["fallbacks"] for n in native])
                 for key in ("requests", "retained_allocated_bytes", "retained_reserved_bytes",
                             "peak_live_staging_bytes"):

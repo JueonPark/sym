@@ -32,7 +32,7 @@ class DETR(Study):
         batch = 2*max(h1, h2)*max(w1, w2)*3*4
         return {FX: source, SEPARATE: batch, STACK: batch}
 
-    def verify_rewrite(self, name, path, after, stats):
+    def verify_graph(self, name, path, after, stats):
         calls = 1 + WARMUPS + self.samples
         regions = 1 if path == STACK else 2
         if (after.count("reloc_torch.stack_transfer.default") != int(path == STACK)
@@ -40,11 +40,17 @@ class DETR(Study):
                 or after.count("torch.stack(") != int(path == SEPARATE)
                 or stats["replaced_regions"] != regions or stats["plan_compiles"] != regions
                 or stats["native_executions"] != calls*regions or stats["folded_executions"] != calls*regions
-                or stats["fallbacks"] or stats["staging_bytes"] != calls*self.wires(name)[path]
+                or stats["fallbacks"]):
+            raise ValueError(f"unexpected DETR stack execution in {name}: {stats}")
+
+    def verify_rewrite(self, name, path, after, stats):
+        self.verify_graph(name, path, after, stats)
+        calls = 1 + WARMUPS + self.samples
+        if (stats["staging_bytes"] != calls*self.wires(name)[path]
                 or stats["staging_decisions"] != {"pageable:unconfigured_threshold": 2*calls}):
             raise ValueError(f"unexpected DETR stack execution in {name}: {stats}")
 
-    def backend(self, path):
+    def backend(self, path, *, stack_h2d="staged"):
         from reloc_torch import RelocBackend, TransferResources
         from reloc_torch.fx_import import import_graph
 
@@ -67,7 +73,7 @@ class DETR(Study):
 
         options = {"transfer_resources": resources} if resources is not None else {}
         backend = Observed(compute_backend="inductor", importer=partial(import_graph, fold_stacks=path == STACK),
-                           **options)
+                           stack_h2d=stack_h2d, **options)
         record = backend.diagnostics.record_staging
 
         def observe(rows):
