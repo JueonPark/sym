@@ -1,5 +1,5 @@
 """Admission for wire-v3 windows and wire-v0 packed backing transfers."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 
@@ -63,6 +63,18 @@ class PlacementArtifact:
     offsets: tuple
     concat: object = None
     copies: object = None
+    direct_stack: object = None
+
+    def with_direct_stack(self):
+        """Bind only after the stack plan, offsets and pad maps are admitted."""
+        import pyreloc
+        from .artifact import UnsupportedRecipe
+
+        try:
+            layout = self.window._program.bind_padded_stack(self.offsets)
+        except pyreloc.BindError as error:
+            raise UnsupportedRecipe("direct_stack_layout", str(error)) from error
+        return replace(self, direct_stack=layout)
 
 
 def _check_slot(slot, bound):

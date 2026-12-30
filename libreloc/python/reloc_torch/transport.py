@@ -306,7 +306,7 @@ def execute_placement(entry, sources, out_shape, device):
     kind = recipe.kind if isinstance(recipe, RepeatedReadRecipe) else "unbind"
     spec = recipe.source if packed else recipe.destination
     inputs = (spec,) if packed else tuple(slot.source for slot in recipe.slots)
-    direct = artifact.layout if packed else artifact.concat
+    direct = artifact.layout if packed else artifact.direct_stack or artifact.concat
     shape = tuple(d.value for d in spec.shape)
     if (len(sources) != len(inputs) or tuple(out_shape) != shape or
             device.type != "cuda"):
@@ -319,15 +319,15 @@ def execute_placement(entry, sources, out_shape, device):
                     or tuple(source.shape) != tuple(d.value for d in desc.shape)
                     or source.is_neg() or source.is_conj()):
                 mismatch = (kind + "_source" if packed else
-                            "concat_source" if direct is not None else "stack_source")
+                            "concat_source" if artifact.concat is not None else "stack_source")
                 return _fallback(entry, sources[0], (), reason or mismatch, promised, sources[1:])
 
         runtime = entry.runtime
         runtime._require_open()
         out = torch.empty(shape, dtype=sources[0].dtype, device=device)
         if direct is not None:
-            # The native binder proves a full row partition. One pitched
-            # H2D per source, directly on the caller stream, needs no staging.
+            # The binder proves full coverage by copies or by a leading
+            # zero fill. Once submitted, errors propagate without replay.
             views = [_storage_view(src, "host", -1) for src in sources]
             destination = _storage_view(out, "cuda", out.device.index)
             entry.diagnostics.increment("runtime_executions")
@@ -335,6 +335,9 @@ def execute_placement(entry, sources, out_shape, device):
             if packed:
                 entry.diagnostics.increment(kind + "_transfers")
                 entry.diagnostics.increment(kind + "_payload_bytes", out.nbytes)
+            elif artifact.direct_stack is not None:
+                entry.diagnostics.increment("direct_stack_payload_bytes", sum(src.nbytes for src in sources))
+                entry.diagnostics.increment("direct_stack_zero_bytes", out.nbytes)
             entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
             return out
 

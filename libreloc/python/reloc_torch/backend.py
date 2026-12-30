@@ -20,7 +20,9 @@ from . import compat
 from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
-from .recipe import AsyncH2DRecipe, D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe, ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe, TensorSpec, UnbindRecipe
+from .recipe import (AsyncH2DRecipe, D2HByteRecipe, MaskedFillRecipe, RepeatedReadRecipe,
+                     ConcatRecipe, CopyRecipe, PlacementRecipe, Recipe, SplitRecipe,
+                     StackRecipe, TensorSpec, UnbindRecipe)
 from .resources import AUTO, _transfer_configuration
 from .runtime import ExecutionEntry, TransportAdapter
 from .symbolic import Add, Const, FloorDiv, Mod, Mul, Symbol, dense_strides, expression
@@ -119,6 +121,9 @@ class RelocBackend:
     uses per-call resources. Resource owners and injected runtimes are borrowed;
     ``transfer_options`` copies the buffer/stream/gather execution settings.
     ``indexed_h2d`` optionally overrides blocking indexed uploads only.
+    ``stack_h2d="direct"`` selects blocking pitched copies into a zeroed
+    CUDA batch for two FP32 CHW images with right/bottom zero padding.
+    Other stack layouts keep the original FX graph in this mode.
     ``compute_backend="inductor"`` passes the rewritten graph through Inductor
     and requires no_grad/inference_mode at capture and execution. Compilation
     errors propagate; CUDA graph capture and training are not supported in this
@@ -133,6 +138,7 @@ class RelocBackend:
         transfer_resources=_UNSPECIFIED_RESOURCES,
         transfer_options=None,
         indexed_h2d=None,
+        stack_h2d="staged",
         cache_capacity=DEFAULT_CAPACITY,
         importer=None,
         registry=REGISTRY,
@@ -145,6 +151,9 @@ class RelocBackend:
         prepared_execution=False,
         consumer_layout=False,
     ):
+        if stack_h2d not in ("staged", "direct"):
+            raise ValueError("stack_h2d must be 'staged' or 'direct'")
+        self._stack_h2d = stack_h2d
         if compute_backend not in ("eager", "inductor"):
             raise ValueError("compute_backend must be 'eager' or 'inductor'")
         if inductor_options is not None and compute_backend != "inductor":
@@ -381,13 +390,12 @@ class RelocBackend:
                     raise UnsupportedRecipe("missing_artifact", "empty placement plan")
                 if compiled.recipe != recipe:
                     raise UnsupportedRecipe("invalid_artifact", "input or placement mismatch")
-                if type(self.compiler) is CompilerClient:
-                    return compiled
-                if isinstance(recipe, MaskedFillRecipe):
-                    return admit_masked_fill(recipe, emit_mlir(recipe).encode(), artifact.plan,
-                                             artifact.manifest)
-                return admit_placement(recipe, emit_mlir(recipe).encode(), artifact.plan,
-                                       artifact.manifest)
+                if type(self.compiler) is not CompilerClient:
+                    admit = admit_masked_fill if isinstance(recipe, MaskedFillRecipe) else admit_placement
+                    compiled = admit(recipe, emit_mlir(recipe).encode(), artifact.plan, artifact.manifest)
+                if isinstance(recipe, StackRecipe) and self._stack_h2d == "direct":
+                    return compiled.with_direct_stack()
+                return compiled
 
             key = (recipe, self.compiler.identity, self.runtime.capability_identity)
             return self._cache.get_or_compile(key, compile_placement, self.diagnostics)

@@ -1,0 +1,153 @@
+"""Opt-in compact H2D into a zeroed final batch."""
+import pytest
+import torch
+from torch.nn.functional import pad
+
+import pyreloc
+from reloc_torch import RelocBackend, UnsupportedRecipe
+from reloc_torch.fx_import import import_graph
+from reloc_torch.transport import _storage_view
+
+
+def pair(a, b):
+    return torch.stack([pad(a.to("cuda:0"), (0, 3, 0, 0)),
+                        pad(b.to("cuda:0"), (0, 0, 0, 2))])
+
+
+def reverse(a, b):
+    return torch.stack([pad(b.to("cuda:0"), (0, 0, 0, 2)),
+                        pad(a.to("cuda:0"), (0, 3, 0, 0))])
+
+
+def equal(a, b):
+    return torch.stack([a.to("cuda:0"), b.to("cuda:0")])
+
+
+def corners(a, b):
+    return torch.stack([pad(a.to("cuda:0"), (0, 3, 0, 2)), b.to("cuda:0")])
+
+
+def images(fn):
+    shapes = ((5, 4), (3, 7)) if fn in (pair, reverse) else (
+        ((3, 4), (5, 7)) if fn is corners else ((5, 7), (5, 7)))
+    a, b = [torch.arange(3*h*w, dtype=torch.float32).reshape(3, h, w) for h, w in shapes]
+    a[0, 0, 0] = -0.
+    return a, b + 1000
+
+
+def recipe(fn, args):
+    candidate, = import_graph(torch.fx.symbolic_trace(fn), args).candidates
+    return candidate.recipe
+
+
+def host(tensor):
+    return _storage_view(tensor, "host", -1)
+
+
+@pytest.mark.parametrize("fn", [pair, reverse, corners, equal])
+def test_native_rectangles_and_zero_fill(compiler, fn):
+    args = images(fn)
+    artifact = compiler.compile(recipe(fn, args))
+    assert artifact.direct_stack is None
+    program = artifact.window._program
+    layout = program.bind_padded_stack(artifact.offsets)
+    assert (layout.rows, layout.pitch, layout.offsets) == (5, 28, [0, 420])
+    ordered = args[::-1] if fn is reverse else args
+    out = torch.full((2, 3, 5, 7), float("nan"))
+    expected = torch.zeros_like(out)
+    for slot, src in zip(expected, ordered):
+        slot[:, :src.size(1), :src.size(2)] = src
+    layout.execute(list(map(host, ordered)), host(out), 0, (*ordered, out))
+    assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+    for offsets in ([0, 0], [0, 416], [420, 0]):
+        with pytest.raises(pyreloc.BindError):
+            program.bind_padded_stack(offsets)
+
+
+def test_preflight_all_sources_before_zero(compiler):
+    a, b = images(pair)
+    artifact = compiler.compile(recipe(pair, (a, b)))
+    layout = artifact.window._program.bind_padded_stack(artifact.offsets)
+    out = torch.full((2, 3, 5, 7), 42.)
+    short = pyreloc.BufferView(base=b.data_ptr(), capacity_bytes=b.nbytes-4, offset_bytes=0,
+                               extents=b.shape, strides=b.stride(), element_size=4, kind="host", device=-1)
+    for invalid in (short, host(b.transpose(1, 2)), host(out.flatten()[:b.numel()].view_as(b))):
+        with pytest.raises(pyreloc.BindError):
+            layout.execute([host(a), invalid], host(out), 0, (a, b, out))
+        assert (out == 42).all()
+
+
+def test_direct_stack_is_opt_in_and_fails_closed(compiler):
+    with pytest.raises(ValueError, match="stack_h2d"):
+        RelocBackend(stack_h2d="unknown")
+    backend = RelocBackend(compiler=compiler, stack_h2d="direct")
+    a, b = images(equal)
+    try:
+        assert backend.compile_recipe(recipe(pair, images(pair))).direct_stack is not None
+        for fn, args in [
+            (equal, (a.half(), b.half())),
+            (equal, (a[0], b[0])),
+            (lambda x, y: torch.stack([pad(x.to("cuda:0"), (1, 0)), y.to("cuda:0")]), (a[:, :, :-1].contiguous(), b)),
+            (lambda x, y: torch.stack([pad(x.to("cuda:0"), (0, 1), value=1.), y.to("cuda:0")]),
+             (a[:, :, :-1].contiguous(), b)),
+            (lambda x, y: torch.stack([pad(x.to("cuda:0"), (0, 0, 0, 0, 0, 1)), y.to("cuda:0")]), (a[:2], b)),
+        ]:
+            with pytest.raises(UnsupportedRecipe, match="direct_stack_layout"):
+                backend.compile_recipe(recipe(fn, args))
+    finally:
+        backend.close()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("fn", [pair, reverse, corners, equal])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_direct_fullgraph_caller_stream_and_fresh_output(cuda_device, fn, pinned):
+    backend = RelocBackend(compute_backend="inductor", stack_h2d="direct")
+    try:
+        with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+            a, b = images(fn)
+            if pinned:
+                a, b = a.pin_memory(), b.pin_memory()
+            run = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
+            first = run(a, b)
+            expected = fn(a, b)
+            a.add_(4)
+            b.sub_(3)
+            second = run(a, b)
+            assert torch.cuda.current_stream().query()
+            assert first.data_ptr() != second.data_ptr()
+            for actual, ref in ((first, expected), (second, fn(a, b))):
+                assert actual.stride() == ref.stride() and actual.device == ref.device
+                assert torch.equal(actual.view(torch.int32), ref.view(torch.int32))
+        stats = backend.stats()
+        assert stats["direct_stack_payload_bytes"] == 2*(a.nbytes + b.nbytes)
+        assert stats["direct_stack_zero_bytes"] == 2*first.nbytes
+        assert stats["folded_executions"] == 2 and not stats["fallbacks"]
+        assert not stats["staging_decisions"] and not stats["transfer_resources"]
+    finally:
+        backend.close()
+
+
+@pytest.mark.gpu
+def test_invalid_second_source_and_no_retry_after_dispatch(cuda_device, monkeypatch):
+    backend = RelocBackend(stack_h2d="direct")
+    a, b = images(pair)
+    try:
+        run = backend(torch.fx.symbolic_trace(pair), (a, b))
+        bad = b.transpose(1, 2).contiguous().transpose(1, 2)
+        torch.testing.assert_close(run(a, bad), pair(a, bad))
+        assert backend.stats()["runtime_executions"] == 0
+        assert backend.stats()["fallbacks"] == {"unsupported_layout": 1}
+        execute = pyreloc.PlacementLayout.execute
+
+        def failed(*args):
+            execute(*args)
+            raise RuntimeError("late placement failure")
+
+        monkeypatch.setattr(pyreloc.PlacementLayout, "execute", failed)
+        with pytest.raises(RuntimeError, match="late placement failure"):
+            run(a, b)
+        assert backend.stats()["fallbacks"] == {"unsupported_layout": 1}
+        assert backend.stats()["runtime_executions"] == 1
+    finally:
+        backend.close()

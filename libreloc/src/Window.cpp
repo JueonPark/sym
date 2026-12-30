@@ -79,6 +79,39 @@ bool overlaps(WindowProgram::Output a, const void *data, size_t size) {
   auto other = reinterpret_cast<uintptr_t>(data);
   return start < other + size && other < start + a.bytes;
 }
+
+// Match the actual bound map, including the coalescing of adjacent
+// unpadded axes. Shape agreement alone cannot prove the placement.
+bool topLeftImage(const BoundPlan &plan, const WindowTensor &src,
+                  const WindowTensor &slot) {
+  if (src.shape.size() != 3 || src.shape[0] != slot.shape[0])
+    return false;
+  int64_t read = src.bytes / src.width, write = slot.bytes / slot.width;
+  int64_t extent = 1;
+  size_t axis = 0, pad = 0;
+  for (size_t i = 0; i < 3; ++i) {
+    read /= src.shape[i];
+    write /= slot.shape[i];
+    extent *= src.shape[i]; // footprint() checked both dense products.
+    int64_t extra = slot.shape[i] - src.shape[i];
+    if (extra) {
+      if (extra < 0 || pad >= plan.padRegions.size())
+        return false;
+      const auto &region = plan.padRegions[pad++];
+      if (region.axis != axis || region.lo || region.hi != extra ||
+          region.fillBits)
+        return false;
+    } else if (i + 1 < 3 && src.shape[i + 1] == slot.shape[i + 1]) {
+      continue;
+    }
+    if (axis >= plan.extents.size() || plan.extents[axis] != extent ||
+        plan.srcStrides[axis] != read || plan.dstStrides[axis] != write)
+      return false;
+    ++axis;
+    extent = 1;
+  }
+  return axis == plan.extents.size() && pad == plan.padRegions.size();
+}
 } // namespace
 
 std::optional<std::string>
@@ -272,6 +305,8 @@ PlacementLayout::execute(const std::vector<BufferView> &inputs,
     return "placement requires a CUDA build";
 #endif
   }
+  if (zeroInitialize)
+    std::memset(out.data, 0, out.bytes);
   for (size_t i = 0; i < inputs.size(); ++i) {
     auto [planes, rows, width] = regions[i];
     for (int64_t plane = 0; plane < planes; ++plane)
@@ -306,6 +341,37 @@ WindowProgram::stackLayouts(const std::vector<int64_t> &offsets) const {
     layouts.push_back(*layout);
   }
   return layouts;
+}
+
+std::variant<PlacementLayout, BindError>
+WindowProgram::bindPaddedStack(const std::vector<int64_t> &offsets) const {
+  // stackLayouts proves input order and two disjoint, gap-free slots.
+  auto bound = stackLayouts(offsets);
+  if (auto *error = std::get_if<BindError>(&bound))
+    return *error;
+  const auto &slot = destinations.front().tensor;
+  if (sources.size() != 2 || slot.shape.size() != 3 || slot.width != 4)
+    return BindError{"expected two FP32 CHW stack slots"};
+  PlacementLayout result;
+  result.destination = slot;
+  auto &shape = result.destination.shape;
+  shape.insert(shape.begin(), 2);
+  if (!footprint(result.destination))
+    return BindError{"stack byte footprint overflow"};
+  result.zeroInitialize = true;
+  result.rowCount = slot.shape[1];
+  result.rowPitch = slot.shape[2] * slot.width;
+  result.prefixes = offsets;
+  result.sources = sources;
+  const auto &plans = std::get<std::vector<BoundPlan>>(bound);
+  for (size_t i = 0; i < sources.size(); ++i) {
+    const auto &src = sources[i];
+    if (!topLeftImage(plans[i], src, slot))
+      return BindError{"expected dense CHW with zero right/bottom padding"};
+    result.regions.push_back(
+        {src.shape[0], src.shape[1], src.shape[2] * src.width});
+  }
+  return result;
 }
 
 const BoundPlan *WindowProgram::transferLayout() const {

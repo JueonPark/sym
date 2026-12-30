@@ -37,6 +37,8 @@ COUNTERS = (
     "split_transfers",
     "split_payload_bytes",
     "split_copy_calls",
+    "direct_stack_payload_bytes",
+    "direct_stack_zero_bytes",
     "interleave_transfers",
     "interleave_payload_bytes",
     "repeat_transfers",
