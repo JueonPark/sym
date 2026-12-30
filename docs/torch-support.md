@@ -278,6 +278,13 @@ storage offset zero, with matching channel counts. Both pinned and pageable
 inputs work. Stack on the leading axis after optionally padding only the
 right and bottom edges with positive zero on the same CUDA device.
 
+| `stack_h2d` option | Initialization | H2D calls |
+|---|---|---|
+| `direct` (C1) | Full output | One per channel |
+| `direct_padding` (C2) | Padding only | One per channel |
+| `direct_geometry` (C3) | Full output | One per image |
+| `direct_geometry_padding` (C2 + C3) | Padding only | One per image |
+
 ```python
 import torch
 from torch.nn.functional import pad
@@ -287,7 +294,7 @@ def batch(a, b):
     return torch.stack([pad(a.to("cuda:0"), (0, 3, 0, 0)),
                         pad(b.to("cuda:0"), (0, 0, 0, 2))])
 
-backend = RelocBackend(compute_backend="inductor", stack_h2d="direct")
+backend = RelocBackend(compute_backend="inductor", stack_h2d="direct_geometry_padding")
 try:
     with torch.inference_mode():
         run = torch.compile(batch, backend=backend, fullgraph=True, dynamic=False)
@@ -299,18 +306,26 @@ finally:
 
 The compiler checks both stack slots against the original pad maps.
 An unsupported stack recipe keeps the FX region. Live input guards run
-before submission. The native path validates the allocation spans and
-pitch, zeroes the entire destination, then copies each channel rectangle
-on the caller stream. The call blocks until completion and retains all
+before submission. The native path validates allocation spans, row and
+plane strides and device pitch limits before the first write. Initialization
+and copies use the caller stream. The call blocks until completion and retains all
 buffers. Errors after submission propagate without retry. CUDA graph
 capture is unsupported.
 
+Padding-only initialization clears the right strip of the valid rows and
+the entire bottom strip. Only the bottom strip includes the corner. An
+image that fills its slot needs no initialization. Shape-specific copies
+use a contiguous transfer for a full slot, a 2D transfer when channels
+can be combined into rows or adjacent planes, and a 3D transfer when
+both row and plane strides are needed. These paths use no Sym staging
+or intermediate CUDA tensor.
+
 `backend.stats()` reports `direct_stack_payload_bytes` and
 `direct_stack_zero_bytes` over successful calls. The first counts valid
-pixels in bytes. The second includes the full output, even for equal
-shapes. The direct path uses no Sym staging or intermediate CUDA tensor.
-See the [DETR comparison](../bench/issue430/DIRECT.md) for the cost of
-pitched copies on pageable inputs.
+pixels in bytes. The second counts initialized bytes. `direct_stack_last`
+reports the most recent copy modes in operand order, number of copy
+calls, ordered fill modes and initialized bytes. See the
+[DETR comparison](../bench/issue430/GEOMETRY.md) for measured trade-offs.
 
 ## Integer and boolean layout transfers
 
