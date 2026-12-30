@@ -98,6 +98,57 @@ def test_preflight_all_sources_before_zero(compiler):
         assert (out == 42).all()
 
 
+@pytest.mark.parametrize("height, mode", [(32767, "2d"), (32768, "3d")])
+def test_plane_pitch_boundary_without_allocating_images(compiler, height, mode):
+    from reloc_torch.recipe import Fill, Pad, Recipe, StackRecipe, TensorSpec
+    from reloc_torch.symbolic import Const, dense_strides
+
+    def spec(*dims):
+        shape = tuple(map(Const, dims))
+        return TensorSpec(shape, dense_strides(shape), Const(0), "float32")
+
+    # A 2 GiB plane cannot be represented by the device pitch attribute.
+    # A 3D descriptor can use the original 64 KiB row pitch instead.
+    source, slot = spec(3, height - 1, 16384), spec(3, height, 16384)
+    pad_bottom = Pad(1, Const(0), Const(1), Fill("float32", 0))
+    slots = (Recipe(source, (pad_bottom,), slot, "h2d"), Recipe(slot, (), slot, "h2d"))
+    artifact = compiler.compile(StackRecipe(slots, spec(2, 3, height, 16384)))
+    plan = artifact.with_direct_stack(padding_only=True, specialize=True).direct_stack.stack_plan
+    assert plan == dict(copy_modes=[mode, "contiguous"], copy_calls=2, fill_modes=[mode],
+                        zero_bytes=3*65536)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("channels", [1, 3])
+def test_two_corners_and_trailing_storage(compiler, device, channels):
+    if device != "cpu" and not (pyreloc.cuda_enabled and torch.cuda.is_available()):
+        pytest.skip("CUDA placement is unavailable")
+    # Neither slot reaches the right or bottom edge. A one-row input also
+    # exercises the contiguous specialization of an otherwise pitched copy.
+    def padded(a, b):
+        return torch.stack([pad(a.to("cuda:0"), (0, 5, 0, 4)),
+                            pad(b.to("cuda:0"), (0, 4, 0, 3))])
+
+    a = torch.full((channels, 1, 2), 2.)
+    b = torch.full((channels, 2, 3), 3.)
+    artifact = compiler.compile(recipe(padded, (a, b)))
+    layout = artifact.window._program.bind_padded_stack(
+        artifact.offsets, padding_only=True, specialize=True)
+    storage = torch.full((2*channels*5*7 + 128,), 42., device=device)
+    out = storage[:-128].view(2, channels, 5, 7)
+    expected = torch.zeros_like(out)
+    expected[0, :, :1, :2] = a
+    expected[1, :, :2, :3] = b
+    # Every padding byte starts dirty. Correct output and the exact
+    # complement byte count leave no bytes for duplicate or live fills.
+    assert layout.stack_plan["zero_bytes"] == out.nbytes - a.nbytes - b.nbytes
+    view = host(out) if device == "cpu" else _storage_view(out, "cuda", 0)
+    stream = 0 if device == "cpu" else torch.cuda.current_stream(0).cuda_stream
+    layout.execute([host(a), host(b)], view, stream, (a, b, out))
+    assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+    assert (storage[-128:] == 42).all()
+
+
 def test_direct_stack_is_opt_in_and_fails_closed(compiler):
     with pytest.raises(ValueError, match="stack_h2d"):
         RelocBackend(stack_h2d="unknown")
