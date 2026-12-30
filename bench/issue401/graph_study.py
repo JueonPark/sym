@@ -1,6 +1,6 @@
 """Collect and replay paired compiled graphs with an intact Inductor incumbent."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 import math
 from pathlib import Path
@@ -19,7 +19,16 @@ from .protocol import ROUNDS, round_seed
 from .shadow_report import distribution
 
 FX = "intact_fx"
+REPEAT = "intact_fx_repeat"
 WARMUPS = 3
+
+
+def arm_paths(paths, decision):
+    # Give the A/A control its own torch.compile call and capture callback.
+    arms = {k: FX if k == REPEAT else k for k in paths}
+    if decision is not None:
+        arms["auto"] = decision["selected_id"]
+    return arms
 
 
 def check_blocks(blocks, test, paths, samples=SAMPLES):
@@ -57,15 +66,13 @@ def compare(cases, selected, paths, samples=SAMPLES):
 
 
 def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backend, counters,
-            check, consumer=None, blocks=SAMPLES):
+            check, consumer=None, blocks=SAMPLES, trace_prefix=None):
     import torch
     from bench.issue333.padded_stack import timed
     from reloc_torch import compat
 
     torch._dynamo.reset()
-    paths = {p: p for p in paths}
-    if decision is not None:
-        paths["auto"] = decision["selected_id"]
+    paths = arm_paths(paths, decision)
 
     graphs, owners, runs = {}, {}, {"eager": fn}
     first, peaks, samples = {}, {}, []
@@ -97,10 +104,13 @@ def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backe
                 if arm in owners:
                     owners[arm].stats()  # Retire the previous completed group.
                 run = runs[arm]
-                if consumer is None:
-                    out, ms, peak = timed(lambda: run(*args))
-                else:
-                    out, ms, peak = timed(lambda: consumer(run(*args)))
+                marker = (torch.cuda.nvtx.range(f"{trace_prefix}:{arm}:{i-WARMUPS-1}")
+                          if trace_prefix and i > WARMUPS else nullcontext())
+                with marker:
+                    if consumer is None:
+                        out, ms, peak = timed(lambda: run(*args))
+                    else:
+                        out, ms, peak = timed(lambda: consumer(run(*args)))
                 check(arm, out)
                 del out
                 if i == 0:
@@ -121,6 +131,7 @@ def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backe
 class Study:
     """Inputs, legal arms and execution checks are specific to each workload."""
 
+    splits = ("fit", "test")
     samples = SAMPLES
     counters = ("dispatches", "typed_payload_bytes", "native_executions", "folded_executions",
                 "fallbacks", "replaced_regions", "plan_compiles")
@@ -140,10 +151,8 @@ class Study:
         return self.binding(name, identity).select(FX, rows, evidence)
 
     def verify(self, name, case, decision):
-        paths = {k: k for k in self.wires(name)}
+        paths = arm_paths(self.wires(name), decision)
         check_blocks(case["samples"], decision is not None, paths, self.samples)
-        if decision is not None:
-            paths["auto"] = decision["selected_id"]
         if (case["decision"] != decision or case["graphs"].keys() != paths.keys()
                 or (decision is None and case["selection_us"] != 0)):
             raise ValueError("wrong decision or compiled arms")
@@ -238,7 +247,7 @@ class Study:
         parser.add_argument("command", choices=("collect", "replay"))
         parser.add_argument("directory", type=Path)
         parser.add_argument("--assets", type=Path)
-        parser.add_argument("--worker", choices=("fit", "test"), help=argparse.SUPPRESS)
+        parser.add_argument("--worker", choices=self.splits, help=argparse.SUPPRESS)
         parser.add_argument("--index", type=int, choices=range(ROUNDS), help=argparse.SUPPRESS)
         args = parser.parse_args()
         if args.command == "replay":
@@ -249,7 +258,7 @@ class Study:
             self.worker(args.directory, args.assets, args.worker, args.index)
         else:
             args.directory.mkdir(parents=True, exist_ok=True)
-            for split in ("fit", "test"):
+            for split in self.splits:
                 for i in range(ROUNDS):
                     print(split, i, flush=True)
                     subprocess.run([sys.executable, "-m", module, "collect", str(args.directory),

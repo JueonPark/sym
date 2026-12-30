@@ -6,15 +6,15 @@ from pathlib import Path
 import sqlite3
 
 
-def extract(db):
+def extract(db, *, prefix="435"):
     ranges = list(db.execute(
-        "SELECT start, end, text FROM NVTX_EVENTS WHERE text LIKE '435:%' ORDER BY start"))
+        "SELECT start, end, text FROM NVTX_EVENTS WHERE text LIKE ? ORDER BY start", (prefix + ":%",)))
     starts = [s for s, _, _ in ranges]
     if not starts or any(end > start for (_, end, _), start in zip(ranges, starts[1:])):
         raise ValueError("expected sequential measured ranges")
     result = {tag: dict(wall_ns=e - s, copies=[], kernels=[]) for s, e, tag in ranges}
     if len(result) != len(ranges):
-        raise ValueError("use one budget, pinning mode and execution mode per profiler run")
+        raise ValueError("expected a unique label for each measured range")
     refs = {}
     for s, e, cid in db.execute("SELECT start, end, correlationId FROM CUPTI_ACTIVITY_KIND_RUNTIME"):
         i = bisect_right(starts, s) - 1
