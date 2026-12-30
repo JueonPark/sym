@@ -1,6 +1,6 @@
 """Collect and replay paired compiled graphs with an intact Inductor incumbent."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 import math
 from pathlib import Path
@@ -66,7 +66,7 @@ def compare(cases, selected, paths, samples=SAMPLES):
 
 
 def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backend, counters,
-            check, consumer=None, blocks=SAMPLES):
+            check, consumer=None, blocks=SAMPLES, trace_prefix=None):
     import torch
     from bench.issue333.padded_stack import timed
     from reloc_torch import compat
@@ -104,10 +104,13 @@ def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backe
                 if arm in owners:
                     owners[arm].stats()  # Retire the previous completed group.
                 run = runs[arm]
-                if consumer is None:
-                    out, ms, peak = timed(lambda: run(*args))
-                else:
-                    out, ms, peak = timed(lambda: consumer(run(*args)))
+                marker = (torch.cuda.nvtx.range(f"{trace_prefix}:{arm}:{i-WARMUPS-1}")
+                          if trace_prefix and i > WARMUPS else nullcontext())
+                with marker:
+                    if consumer is None:
+                        out, ms, peak = timed(lambda: run(*args))
+                    else:
+                        out, ms, peak = timed(lambda: consumer(run(*args)))
                 check(arm, out)
                 del out
                 if i == 0:

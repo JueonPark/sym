@@ -104,7 +104,7 @@ class DETR(Study):
                                                    transformers=transformers.__version__,
                                                    torchvision=torchvision.__version__)
 
-    def run(self, name, workload, decision, selection_us, rng):
+    def run(self, name, workload, decision, selection_us, rng, *, trace=False):
         import torch
         from bench.issue333.padded_stack import pixels
 
@@ -132,7 +132,8 @@ class DETR(Study):
 
         return measure(pixels, batch.images, self.wires(name), decision, selection_us, rng,
                        dynamic=False, make_backend=self.backend, counters=self.counters, check=check,
-                       consumer=detect if reference is not None else None, blocks=self.samples)
+                       consumer=detect if reference is not None else None, blocks=self.samples,
+                       trace_prefix=f"430:{name}" if trace else None)
 
 
 STUDY = DETR()

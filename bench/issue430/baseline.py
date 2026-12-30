@@ -35,8 +35,12 @@ class Baseline(DETR):
     def verify_rewrite(self, name, path, after, stats):
         super().verify_rewrite(name, path, after, stats)
         resources = stats["transfer_resources"]
-        if (resources["failures"] or not 0 < resources["retained_allocated_bytes"]
-                <= resources["peak_live_staging_bytes"] <= self.staging_limit):
+        # Both Sym controls issue one transfer per image, even when a
+        # single FX region owns both writes to the final batch.
+        calls = 1 + WARMUPS + self.samples
+        retained = resources["retained_allocated_bytes"] + resources["retained_reserved_bytes"]
+        if (resources["failures"] or resources["requests"] != 2 * calls
+                or not 0 < retained <= resources["peak_live_staging_bytes"] <= self.staging_limit):
             raise ValueError(f"unexpected staging usage in {name} for {path}")
 
     def replay(self, directory):
@@ -67,7 +71,8 @@ class Baseline(DETR):
                 row.update(payload_bytes=native[0]["staging_bytes"] // (1 + WARMUPS + self.samples),
                            payload_source="native_staging", native_executions=[n["native_executions"] for n in native],
                            fallbacks=[n["fallbacks"] for n in native])
-                for key in ("retained_allocated_bytes", "peak_live_staging_bytes"):
+                for key in ("requests", "retained_allocated_bytes", "retained_reserved_bytes",
+                            "peak_live_staging_bytes"):
                     row[key] = [n["transfer_resources"][key] for n in native]
             else:
                 row.update(payload_bytes=wires[FX], payload_source="input_geometry")

@@ -38,8 +38,9 @@ def case():
             stats = dict(replaced_regions=n, plan_compiles=n, native_executions=n*calls,
                          folded_executions=n*calls, fallbacks={}, staging_bytes=42645336*calls,
                          staging_decisions={"pageable:unconfigured_threshold": 2*calls},
-                         transfer_resources=dict(peak_live_staging_bytes=16000000,
-                                                 retained_allocated_bytes=8000000, failures=0))
+                         transfer_resources=dict(requests=48, peak_live_staging_bytes=16000000,
+                                                 retained_allocated_bytes=8000000,
+                                                 retained_reserved_bytes=0, failures=0))
         graphs[arm] = dict(path=FX if arm == REPEAT else arm, before="original", after=after, stats=stats)
     block = dict(zip(arms, [100, 100, 450, 400, 160]))
     return dict(graphs=graphs, decision=None, selection_us=0, first_us=block,
@@ -56,7 +57,8 @@ def test_independent_intact_controls_and_staging():
         data["graphs"][REPEAT][key] = value
         with pytest.raises(ValueError):
             STUDY.verify(name, data, None)
-    for key, value in [("peak_live_staging_bytes", (32 << 20) + 1),
+    for key, value in [("requests", 47), ("retained_reserved_bytes", 9000000),
+                       ("peak_live_staging_bytes", (32 << 20) + 1),
                        ("retained_allocated_bytes", 16000001), ("failures", 1)]:
         data = case()
         data["graphs"][STACK]["stats"]["transfer_resources"][key] = value
@@ -87,3 +89,14 @@ def test_baseline_replay_checks_processes_and_tails(tmp_path):
     file.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="duplicate process"):
         STUDY.replay(tmp_path)
+
+
+def test_no_selection_or_substituted_duplicate():
+    data = case()
+    data["decision"] = {"selected_id": FX}
+    with pytest.raises(ValueError, match="wrong decision"):
+        STUDY.verify("pixels/1", data, None)
+    data = case()
+    del data["graphs"][REPEAT]
+    with pytest.raises(ValueError, match="compiled arms"):
+        STUDY.verify("pixels/1", data, None)
