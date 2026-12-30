@@ -53,6 +53,7 @@ private:
   std::vector<Region> regions;
   std::vector<int64_t> prefixes;
   int64_t rowCount = 1, rowPitch = 0;
+  bool zeroInitialize = false;
 };
 
 using ConcatLayout = PlacementLayout;
@@ -76,6 +77,11 @@ public:
   /// Return only ordered, undisplaced layouts covering one dense batch.
   std::variant<std::vector<BoundPlan>, BindError>
   stackLayouts(const std::vector<int64_t> &offsets) const;
+
+  /// Zero a fresh NCHW batch and place two dense FP32 images at the
+  /// top left of their slots. Only positive-zero right/bottom pads qualify.
+  std::variant<PlacementLayout, BindError>
+  bindPaddedStack(const std::vector<int64_t> &offsets) const;
 
   /// A blocking transfer consumes a single untyped, unpadded result.
   /// Always pair its layout with the displaced view returned by bindSource.

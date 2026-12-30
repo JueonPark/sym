@@ -269,6 +269,49 @@ check both execution paths and show how to distinguish a fallback.
 See the [compiled GraphSAGE measurements](../bench/issue428/README.md)
 for the cost of selection and comparisons against intact Inductor.
 
+## Direct H2D for a padded image pair
+
+`RelocBackend(stack_h2d="direct")` opts into placing two dense FP32 CPU
+images directly into one fresh CUDA batch. The default is
+`stack_h2d="staged"`. Use static, nonempty, contiguous CHW inputs at
+storage offset zero, with matching channel counts. Both pinned and pageable
+inputs work. Stack on the leading axis after optionally padding only the
+right and bottom edges with positive zero on the same CUDA device.
+
+```python
+import torch
+from torch.nn.functional import pad
+from reloc_torch import RelocBackend
+
+def batch(a, b):
+    return torch.stack([pad(a.to("cuda:0"), (0, 3, 0, 0)),
+                        pad(b.to("cuda:0"), (0, 0, 0, 2))])
+
+backend = RelocBackend(compute_backend="inductor", stack_h2d="direct")
+try:
+    with torch.inference_mode():
+        run = torch.compile(batch, backend=backend, fullgraph=True, dynamic=False)
+        result = run(torch.randn(3, 5, 4), torch.randn(3, 3, 7))
+        assert result.shape == (2, 3, 5, 7)
+finally:
+    backend.close()
+```
+
+The compiler checks both stack slots against the original pad maps.
+An unsupported stack recipe keeps the FX region. Live input guards run
+before submission. The native path validates the allocation spans and
+pitch, zeroes the entire destination, then copies each channel rectangle
+on the caller stream. The call blocks until completion and retains all
+buffers. Errors after submission propagate without retry. CUDA graph
+capture is unsupported.
+
+`backend.stats()` reports `direct_stack_payload_bytes` and
+`direct_stack_zero_bytes` over successful calls. The first counts valid
+pixels in bytes. The second includes the full output, even for equal
+shapes. The direct path uses no Sym staging or intermediate CUDA tensor.
+See the [DETR comparison](../bench/issue430/DIRECT.md) for the cost of
+pitched copies on pageable inputs.
+
 ## Integer and boolean layout transfers
 
 ```python

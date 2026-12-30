@@ -384,6 +384,20 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
     return error;
   if (ordinal != output.device || !owners)
     return "placement requires the destination device and strong owners";
+  if (zeroInitialize) {
+    // All source pitches are at most the destination pitch. Reject
+    // unsupported geometry and graph capture before touching the output.
+    int limit = 0;
+    auto status = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxPitch, ordinal);
+    if (status != cudaSuccess)
+      return cudaGetErrorString(status);
+    if (rowPitch > limit)
+      return "padded stack exceeds the device pitch limit";
+    cudaStreamCaptureStatus capture;
+    status = cudaStreamIsCapturing(asStream(stream), &capture);
+    if (status != cudaSuccess || capture != cudaStreamCaptureStatusNone)
+      return "padded stack needs an uncaptured caller stream";
+  }
 
   // Allocate retirement state before the first submission. Never release
   // host storage when the runtime cannot establish stream completion.
@@ -393,7 +407,10 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
   auto retained = std::make_unique<Retained>();
   retained->token = std::move(owners);
   cudaError_t status = cudaSuccess;
-  for (size_t i = 0; i < inputs.size(); ++i) {
+  if (zeroInitialize)
+    status = cudaMemsetAsync(reinterpret_cast<void *>(output.base), 0,
+                             destination.bytes, asStream(stream));
+  for (size_t i = 0; i < inputs.size() && status == cudaSuccess; ++i) {
     auto [planes, rows, width] = regions[i];
     for (int64_t plane = 0; plane < planes; ++plane) {
       auto *dst = reinterpret_cast<void *>(output.base + prefixes[i] +
@@ -402,7 +419,7 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
           reinterpret_cast<const void *>(inputs[i].base + plane * rows * width);
       // One dense backing needs no pitch and can exceed the device's pitch
       // limit.
-      if (rows == 1 && width == rowPitch)
+      if (!zeroInitialize && rows == 1 && width == rowPitch)
         status = cudaMemcpyAsync(dst, src, width, cudaMemcpyHostToDevice,
                                  asStream(stream));
       else
@@ -411,8 +428,6 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
       if (status != cudaSuccess)
         break;
     }
-    if (status != cudaSuccess)
-      break;
   }
   auto completion = cudaStreamSynchronize(asStream(stream));
   if (completion != cudaSuccess) {

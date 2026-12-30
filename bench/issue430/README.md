@@ -4,8 +4,8 @@
 keeps the original Inductor graph as the primary reference (A).
 On the three [#426 COCO pairs](../issue401/DETR.md), both existing Sym
 paths took longer than A in every process at both endpoints. A second
-compilation of A shows how much the same code can vary. Direct H2D into
-a zeroed final batch (C1) comes next in [#442](https://github.com/JueonPark/sym/issues/442).
+compilation of A shows how much the same code can vary. The
+[C1 comparison](DIRECT.md) adds direct H2D into a zeroed final batch.
 This study makes no placement decisions and changes no runtime defaults.
 
 ## Local results on 2026-12-30
