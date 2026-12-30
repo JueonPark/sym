@@ -38,6 +38,13 @@ def check(name, arm, limit, row):
         raise ValueError("unexpected budget probe execution")
 
 
+def refused(error):
+    # Separate transfers wrap native errors in transport and execution errors.
+    while error.__cause__ is not None:
+        error = error.__cause__
+    return isinstance(error, pyreloc.TransferError) and str(error).startswith("resource_limit:")
+
+
 def probe(study, arm, images, expected):
     import torch
     from bench.issue333.padded_stack import pixels
@@ -49,9 +56,7 @@ def probe(study, arm, images, expected):
         try:
             batch = run(*images)
         except (pyreloc.TransferError, RuntimeError) as error:
-            # The separate path wraps native errors with an H2D description.
-            cause = error if isinstance(error, pyreloc.TransferError) else error.__cause__
-            if not isinstance(cause, pyreloc.TransferError) or not str(cause).startswith("resource_limit"):
+            if not refused(error):
                 raise
             status, size = "resource_limit", 0
         else:

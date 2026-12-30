@@ -93,6 +93,19 @@ def test_budget_probe_checks_limits_and_only_accepts_explicit_staging_rejections
             check("pixels/0", arm, limit, record)
 
 
+def test_only_native_resource_refusals_count_as_budget_exclusions():
+    import pyreloc
+    from bench.issue430.budgets import refused
+
+    error = RuntimeError("execution")
+    error.__cause__ = RuntimeError("transport")
+    error.__cause__.__cause__ = pyreloc.TransferError("resource_limit: staging")
+    assert refused(error)
+    assert refused(error.__cause__.__cause__)
+    assert not refused(RuntimeError("resource_limit: staging"))
+    assert not refused(pyreloc.TransferError("resource_timeout: staging"))
+
+
 def test_keep_fx_requires_inductor_execution_and_no_sym_transfer():
     from bench.issue430.keep_fx import KEEP, PROBE
 
