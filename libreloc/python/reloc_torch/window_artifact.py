@@ -65,13 +65,14 @@ class PlacementArtifact:
     copies: object = None
     direct_stack: object = None
 
-    def with_direct_stack(self):
+    def with_direct_stack(self, *, padding_only=False, specialize=False):
         """Bind only after the stack plan, offsets and pad maps are admitted."""
         import pyreloc
         from .artifact import UnsupportedRecipe
 
         try:
-            layout = self.window._program.bind_padded_stack(self.offsets)
+            layout = self.window._program.bind_padded_stack(
+                self.offsets, padding_only=padding_only, specialize=specialize)
         except pyreloc.BindError as error:
             raise UnsupportedRecipe("direct_stack_layout", str(error)) from error
         return replace(self, direct_stack=layout)

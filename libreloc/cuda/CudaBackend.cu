@@ -371,6 +371,35 @@ void PendingUpload::wait() {
   }
 }
 
+// A null source denotes an initialization box. Device slice strides are
+// explicit for 3D uploads. The host source always packs its planes densely.
+static cudaError_t submitBox(const PlacementLayout::Box &box, uintptr_t base,
+                             const void *src, cudaStream_t stream) {
+  auto *dst = reinterpret_cast<void *>(base + box.offset);
+  if (box.planes > 1) {
+    auto target = make_cudaPitchedPtr(dst, box.pitch, box.pitch, box.planeRows);
+    auto extent = make_cudaExtent(box.width, box.rows, box.planes);
+    if (!src)
+      return cudaMemset3DAsync(target, 0, extent, stream);
+    cudaMemcpy3DParms copy{};
+    copy.srcPtr = make_cudaPitchedPtr(const_cast<void *>(src), box.width,
+                                      box.width, box.rows);
+    copy.dstPtr = target;
+    copy.extent = extent;
+    copy.kind = cudaMemcpyHostToDevice;
+    return cudaMemcpy3DAsync(&copy, stream);
+  }
+  if (box.rows > 1) {
+    if (!src)
+      return cudaMemset2DAsync(dst, box.pitch, 0, box.width, box.rows, stream);
+    return cudaMemcpy2DAsync(dst, box.pitch, src, box.width, box.width,
+                             box.rows, cudaMemcpyHostToDevice, stream);
+  }
+  if (!src)
+    return cudaMemsetAsync(dst, 0, box.width, stream);
+  return cudaMemcpyAsync(dst, src, box.width, cudaMemcpyHostToDevice, stream);
+}
+
 std::optional<std::string>
 PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
                              const BufferView &output, void *stream,
@@ -384,15 +413,19 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
     return error;
   if (ordinal != output.device || !owners)
     return "placement requires the destination device and strong owners";
-  if (zeroInitialize) {
+  if (stack) {
     // All source pitches are at most the destination pitch. Reject
     // unsupported geometry and graph capture before touching the output.
     int limit = 0;
     auto status = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxPitch, ordinal);
     if (status != cudaSuccess)
       return cudaGetErrorString(status);
-    if (rowPitch > limit)
+    if (stack->uploads.empty() && rowPitch > limit)
       return "padded stack exceeds the device pitch limit";
+    for (const auto *boxes : {&stack->fills, &stack->uploads})
+      for (const auto &box : *boxes)
+        if ((box.rows > 1 || box.planes > 1) && box.pitch > limit)
+          return "padded stack rectangle exceeds the device pitch limit";
     cudaStreamCaptureStatus capture;
     status = cudaStreamIsCapturing(asStream(stream), &capture);
     if (status != cudaSuccess || capture != cudaStreamCaptureStatusNone)
@@ -407,10 +440,20 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
   auto retained = std::make_unique<Retained>();
   retained->token = std::move(owners);
   cudaError_t status = cudaSuccess;
-  if (zeroInitialize)
-    status = cudaMemsetAsync(reinterpret_cast<void *>(output.base), 0,
-                             destination.bytes, asStream(stream));
+  if (stack) {
+    for (const auto &box : stack->fills) {
+      status = submitBox(box, output.base, nullptr, asStream(stream));
+      if (status != cudaSuccess)
+        break;
+    }
+  }
   for (size_t i = 0; i < inputs.size() && status == cudaSuccess; ++i) {
+    if (stack && !stack->uploads.empty()) {
+      status = submitBox(stack->uploads[i], output.base,
+                         reinterpret_cast<const void *>(inputs[i].base),
+                         asStream(stream));
+      continue;
+    }
     auto [planes, rows, width] = regions[i];
     for (int64_t plane = 0; plane < planes; ++plane) {
       auto *dst = reinterpret_cast<void *>(output.base + prefixes[i] +
@@ -419,7 +462,7 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
           reinterpret_cast<const void *>(inputs[i].base + plane * rows * width);
       // One dense backing needs no pitch and can exceed the device's pitch
       // limit.
-      if (!zeroInitialize && rows == 1 && width == rowPitch)
+      if (!stack && rows == 1 && width == rowPitch)
         status = cudaMemcpyAsync(dst, src, width, cudaMemcpyHostToDevice,
                                  asStream(stream));
       else

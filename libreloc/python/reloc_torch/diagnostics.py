@@ -73,6 +73,13 @@ class Diagnostics:
         self._admission = False
         self._d2h = dict(selected=None, candidates=[], observed_bytes=0, executions=0)
         self._indexed_h2d = dict(executions=0, chunks=0, last=None)
+        self._direct_stack_last = None
+
+    def record_direct_stack(self, payload, plan):
+        with self._lock:
+            self._counters["direct_stack_payload_bytes"] += payload
+            self._counters["direct_stack_zero_bytes"] += plan["zero_bytes"]
+            self._direct_stack_last = plan
 
     def record_async_h2d(self, size):
         with self._lock:
@@ -226,6 +233,7 @@ class Diagnostics:
             result["staging_decisions"] = dict(self.staging_decisions)
             result["staging_reuse"] = dict(self.staging_reuse)
             result["indexed_h2d"] = deepcopy(self._indexed_h2d)
+            result["direct_stack_last"] = deepcopy(self._direct_stack_last)
         return result
 
 

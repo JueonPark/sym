@@ -336,8 +336,7 @@ def execute_placement(entry, sources, out_shape, device):
                 entry.diagnostics.increment(kind + "_transfers")
                 entry.diagnostics.increment(kind + "_payload_bytes", out.nbytes)
             elif artifact.direct_stack is not None:
-                entry.diagnostics.increment("direct_stack_payload_bytes", sum(src.nbytes for src in sources))
-                entry.diagnostics.increment("direct_stack_zero_bytes", out.nbytes)
+                entry.diagnostics.record_direct_stack(sum(src.nbytes for src in sources), direct.stack_plan)
             entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
             return out
 

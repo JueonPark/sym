@@ -305,8 +305,15 @@ PlacementLayout::execute(const std::vector<BufferView> &inputs,
     return "placement requires a CUDA build";
 #endif
   }
-  if (zeroInitialize)
-    std::memset(out.data, 0, out.bytes);
+  if (stack) {
+    for (const auto &box : stack->fills)
+      for (int64_t p = 0; p < box.planes; ++p)
+        for (int64_t y = 0; y < box.rows; ++y)
+          std::memset(
+              reinterpret_cast<void *>(output.base + box.offset +
+                                       (p * box.planeRows + y) * box.pitch),
+              0, box.width);
+  }
   for (size_t i = 0; i < inputs.size(); ++i) {
     auto [planes, rows, width] = regions[i];
     for (int64_t plane = 0; plane < planes; ++plane)
@@ -343,8 +350,27 @@ WindowProgram::stackLayouts(const std::vector<int64_t> &offsets) const {
   return layouts;
 }
 
+// Normalize one nonempty rectangle per plane. Every product is bounded
+// by the already checked dense slot footprint. A full-height rectangle
+// joins successive planes vertically. A full-width rectangle can instead
+// use one plane per row, provided the plane pitch fits a CUDA pitch limit.
+static PlacementLayout::Box stackBox(int64_t offset, int64_t width,
+                                     int64_t rows, int64_t planes,
+                                     int64_t pitch, int64_t planeRows) {
+  if (planes == 1 || rows == planeRows) {
+    rows *= planes;
+    if (width == pitch)
+      return {offset, width * rows, 1, 1, width * rows, 1};
+    return {offset, width, rows, 1, pitch, rows};
+  }
+  if (width == pitch && pitch * planeRows <= INT32_MAX)
+    return {offset, width * rows, planes, 1, pitch * planeRows, planes};
+  return {offset, width, rows, planes, pitch, planeRows};
+}
+
 std::variant<PlacementLayout, BindError>
-WindowProgram::bindPaddedStack(const std::vector<int64_t> &offsets) const {
+WindowProgram::bindPaddedStack(const std::vector<int64_t> &offsets,
+                               bool paddingOnly, bool specialize) const {
   // stackLayouts proves input order and two disjoint, gap-free slots.
   auto bound = stackLayouts(offsets);
   if (auto *error = std::get_if<BindError>(&bound))
@@ -358,7 +384,10 @@ WindowProgram::bindPaddedStack(const std::vector<int64_t> &offsets) const {
   shape.insert(shape.begin(), 2);
   if (!footprint(result.destination))
     return BindError{"stack byte footprint overflow"};
-  result.zeroInitialize = true;
+  auto &stack = result.stack.emplace();
+  const auto batchBytes = result.destination.bytes;
+  if (!paddingOnly)
+    stack.fills.push_back({0, batchBytes, 1, 1, batchBytes, 1});
   result.rowCount = slot.shape[1];
   result.rowPitch = slot.shape[2] * slot.width;
   result.prefixes = offsets;
@@ -368,9 +397,27 @@ WindowProgram::bindPaddedStack(const std::vector<int64_t> &offsets) const {
     const auto &src = sources[i];
     if (!topLeftImage(plans[i], src, slot))
       return BindError{"expected dense CHW with zero right/bottom padding"};
-    result.regions.push_back(
-        {src.shape[0], src.shape[1], src.shape[2] * src.width});
+    const auto planes = src.shape[0], rows = src.shape[1];
+    const auto width = src.shape[2] * src.width;
+    const auto pitch = result.rowPitch, height = result.rowCount;
+    result.regions.push_back({planes, rows, width});
+    if (specialize)
+      stack.uploads.push_back(
+          stackBox(offsets[i], width, rows, planes, pitch, height));
+    stack.copyCalls += specialize ? 1 : planes;
+    if (paddingOnly) {
+      // Right covers only the live rows. Bottom owns all remaining
+      // rows, including the bottom-right corner, exactly once.
+      if (width < pitch)
+        stack.fills.push_back(stackBox(offsets[i] + width, pitch - width, rows,
+                                       planes, pitch, height));
+      if (rows < height)
+        stack.fills.push_back(stackBox(offsets[i] + rows * pitch, pitch,
+                                       height - rows, planes, pitch, height));
+    }
   }
+  for (const auto &box : stack.fills)
+    stack.zeroBytes += box.width * box.rows * box.planes;
   return result;
 }
 

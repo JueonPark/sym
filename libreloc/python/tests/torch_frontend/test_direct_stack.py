@@ -47,13 +47,31 @@ def host(tensor):
     return _storage_view(tensor, "host", -1)
 
 
+MODES = ("direct", "direct_padding", "direct_geometry", "direct_geometry_padding")
+
+
+def expected_plan(fn, mode):
+    pad = mode.endswith("_padding")
+    shapes = {pair: ["2d", "2d"], reverse: ["2d", "2d"],
+              corners: ["3d", "contiguous"], equal: ["contiguous"]*2}
+    copies = shapes[fn] if "geometry" in mode else ["per_plane"]*2
+    fills = {pair: ["2d", "2d"], reverse: ["2d", "2d"],
+             corners: ["3d", "2d"], equal: []}
+    return dict(copy_modes=copies, copy_calls=2 if "geometry" in mode else 6,
+                fill_modes=fills[fn] if pad else ["contiguous"],
+                zero_bytes=840 - sum(t.nbytes for t in images(fn)) if pad else 840)
+
+
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("fn", [pair, reverse, corners, equal])
-def test_native_rectangles_and_zero_fill(compiler, fn):
+def test_native_rectangles_and_zero_fill(compiler, fn, mode):
     args = images(fn)
     artifact = compiler.compile(recipe(fn, args))
     assert artifact.direct_stack is None
     program = artifact.window._program
-    layout = program.bind_padded_stack(artifact.offsets)
+    layout = program.bind_padded_stack(artifact.offsets, padding_only=mode.endswith("_padding"),
+                                       specialize="geometry" in mode)
+    assert layout.stack_plan == expected_plan(fn, mode)
     assert (layout.rows, layout.pitch, layout.offsets) == (5, 28, [0, 420])
     ordered = args[::-1] if fn is reverse else args
     out = torch.full((2, 3, 5, 7), float("nan"))
@@ -119,10 +137,11 @@ def test_unsupported_stack_keeps_original_graph(cuda_device):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("fn", [pair, reverse, corners, equal])
 @pytest.mark.parametrize("pinned", [False, True])
-def test_direct_fullgraph_caller_stream_and_fresh_output(cuda_device, fn, pinned):
-    backend = RelocBackend(compute_backend="inductor", stack_h2d="direct")
+def test_direct_fullgraph_caller_stream_and_fresh_output(cuda_device, fn, pinned, mode):
+    backend = RelocBackend(compute_backend="inductor", stack_h2d=mode)
     try:
         with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
             a, b = images(fn)
@@ -141,7 +160,8 @@ def test_direct_fullgraph_caller_stream_and_fresh_output(cuda_device, fn, pinned
                 assert torch.equal(actual.view(torch.int32), ref.view(torch.int32))
         stats = backend.stats()
         assert stats["direct_stack_payload_bytes"] == 2*(a.nbytes + b.nbytes)
-        assert stats["direct_stack_zero_bytes"] == 2*first.nbytes
+        assert stats["direct_stack_last"] == expected_plan(fn, mode)
+        assert stats["direct_stack_zero_bytes"] == 2*expected_plan(fn, mode)["zero_bytes"]
         assert stats["folded_executions"] == 2 and not stats["fallbacks"]
         assert not stats["staging_decisions"] and not stats["transfer_resources"]
     finally:
@@ -149,8 +169,9 @@ def test_direct_fullgraph_caller_stream_and_fresh_output(cuda_device, fn, pinned
 
 
 @pytest.mark.gpu
-def test_invalid_second_source_and_no_retry_after_dispatch(cuda_device, monkeypatch):
-    backend = RelocBackend(stack_h2d="direct")
+@pytest.mark.parametrize("mode", MODES)
+def test_invalid_second_source_and_no_retry_after_dispatch(cuda_device, monkeypatch, mode):
+    backend = RelocBackend(stack_h2d=mode)
     a, b = images(pair)
     try:
         run = backend(torch.fx.symbolic_trace(pair), (a, b))

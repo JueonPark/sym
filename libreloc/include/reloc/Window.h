@@ -33,6 +33,19 @@ public:
   int64_t rows() const { return rowCount; }
   int64_t pitch() const { return rowPitch; }
   const std::vector<int64_t> &offsets() const { return prefixes; }
+  // A dense source or a zero fill targets this subvolume. Widths and
+  // pitches are bytes. The destination plane stride is pitch * planeRows.
+  struct Box {
+    int64_t offset, width, rows, planes, pitch, planeRows;
+    const char *mode() const {
+      return planes > 1 ? "3d" : rows > 1 ? "2d" : "contiguous";
+    }
+  };
+  struct StackPlan {
+    std::vector<Box> fills, uploads;
+    int64_t copyCalls = 0, zeroBytes = 0;
+  };
+  const std::optional<StackPlan> &stackPlan() const { return stack; }
   std::optional<std::string> execute(const std::vector<BufferView> &inputs,
                                      const BufferView &output, void *stream,
                                      std::shared_ptr<void> owners) const;
@@ -53,7 +66,7 @@ private:
   std::vector<Region> regions;
   std::vector<int64_t> prefixes;
   int64_t rowCount = 1, rowPitch = 0;
-  bool zeroInitialize = false;
+  std::optional<StackPlan> stack;
 };
 
 using ConcatLayout = PlacementLayout;
@@ -81,7 +94,8 @@ public:
   /// Zero a fresh NCHW batch and place two dense FP32 images at the
   /// top left of their slots. Only positive-zero right/bottom pads qualify.
   std::variant<PlacementLayout, BindError>
-  bindPaddedStack(const std::vector<int64_t> &offsets) const;
+  bindPaddedStack(const std::vector<int64_t> &offsets, bool paddingOnly = false,
+                  bool specialize = false) const;
 
   /// A blocking transfer consumes a single untyped, unpadded result.
   /// Always pair its layout with the displaced view returned by bindSource.
