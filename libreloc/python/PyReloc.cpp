@@ -720,6 +720,24 @@ PYBIND11_MODULE(_pyreloc, m) {
       .def_property_readonly("rows", &reloc::PlacementLayout::rows)
       .def_property_readonly("pitch", &reloc::PlacementLayout::pitch)
       .def_property_readonly("offsets", &reloc::PlacementLayout::offsets)
+      .def_property_readonly(
+          "stack_plan",
+          [](const reloc::PlacementLayout &layout) {
+            using namespace pybind11::literals;
+            const auto &plan = layout.stackPlan();
+            if (!plan)
+              throw py::value_error("expected a padded stack layout");
+            std::vector<std::string> copies, fills;
+            for (const auto &box : plan->uploads)
+              copies.emplace_back(box.mode());
+            if (copies.empty())
+              copies.assign(layout.offsets().size(), "per_plane");
+            for (const auto &box : plan->fills)
+              fills.emplace_back(box.mode());
+            return py::dict(
+                "copy_modes"_a = copies, "copy_calls"_a = plan->copyCalls,
+                "fill_modes"_a = fills, "zero_bytes"_a = plan->zeroBytes);
+          })
       .def("execute", [](const reloc::PlacementLayout &layout,
                          const std::vector<reloc::BufferView> &inputs,
                          const reloc::BufferView &output, uintptr_t stream,
@@ -740,14 +758,19 @@ PYBIND11_MODULE(_pyreloc, m) {
       });
   m.attr("ConcatLayout") = m.attr("PlacementLayout");
   py::class_<reloc::WindowProgram>(m, "WindowProgram")
-      .def("bind_padded_stack",
-           [](const reloc::WindowProgram &program,
-              const std::vector<int64_t> &offsets) {
-             auto bound = program.bindPaddedStack(offsets);
-             if (auto *error = std::get_if<reloc::BindError>(&bound))
-               throw BindException(error->message);
-             return std::get<reloc::PlacementLayout>(std::move(bound));
-           })
+      .def(
+          "bind_padded_stack",
+          [](const reloc::WindowProgram &program,
+             const std::vector<int64_t> &offsets, bool paddingOnly,
+             bool specialize) {
+            auto bound =
+                program.bindPaddedStack(offsets, paddingOnly, specialize);
+            if (auto *error = std::get_if<reloc::BindError>(&bound))
+              throw BindException(error->message);
+            return std::get<reloc::PlacementLayout>(std::move(bound));
+          },
+          py::arg("offsets"), py::kw_only(), py::arg("padding_only") = false,
+          py::arg("specialize") = false)
       .def("bind_copies",
            [](const reloc::WindowProgram &program,
               const std::vector<int64_t> &offsets) {

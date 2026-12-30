@@ -32,6 +32,15 @@ from .symbolic import Add, Const, FloorDiv, Mod, Mul, Symbol, dense_strides, exp
 # policy, while explicitly configuring AUTO alongside it remains ambiguous.
 _UNSPECIFIED_RESOURCES = object()
 
+# The two direct optimizations are independent. Keep the original direct
+# path available for comparisons and preserve staged placement by default.
+_STACK_H2D = {
+    "direct": dict(padding_only=False, specialize=False),
+    "direct_padding": dict(padding_only=True, specialize=False),
+    "direct_geometry": dict(padding_only=False, specialize=True),
+    "direct_geometry_padding": dict(padding_only=True, specialize=True),
+}
+
 
 def _tensor_arguments(values):
     import torch
@@ -123,6 +132,8 @@ class RelocBackend:
     ``indexed_h2d`` optionally overrides blocking indexed uploads only.
     ``stack_h2d="direct"`` selects blocking pitched copies into a zeroed
     CUDA batch for two FP32 CHW images with right/bottom zero padding.
+    ``direct_padding`` zeroes only padding, ``direct_geometry`` coalesces
+    channel copies and ``direct_geometry_padding`` combines both.
     Other stack layouts keep the original FX graph in this mode.
     ``compute_backend="inductor"`` passes the rewritten graph through Inductor
     and requires no_grad/inference_mode at capture and execution. Compilation
@@ -151,8 +162,8 @@ class RelocBackend:
         prepared_execution=False,
         consumer_layout=False,
     ):
-        if stack_h2d not in ("staged", "direct"):
-            raise ValueError("stack_h2d must be 'staged' or 'direct'")
+        if stack_h2d not in ("staged", *_STACK_H2D):
+            raise ValueError(f"stack_h2d must be one of {('staged', *_STACK_H2D)}")
         self._stack_h2d = stack_h2d
         if compute_backend not in ("eager", "inductor"):
             raise ValueError("compute_backend must be 'eager' or 'inductor'")
@@ -393,8 +404,8 @@ class RelocBackend:
                 if type(self.compiler) is not CompilerClient:
                     admit = admit_masked_fill if isinstance(recipe, MaskedFillRecipe) else admit_placement
                     compiled = admit(recipe, emit_mlir(recipe).encode(), artifact.plan, artifact.manifest)
-                if isinstance(recipe, StackRecipe) and self._stack_h2d == "direct":
-                    return compiled.with_direct_stack()
+                if isinstance(recipe, StackRecipe) and self._stack_h2d != "staged":
+                    return compiled.with_direct_stack(**_STACK_H2D[self._stack_h2d])
                 return compiled
 
             key = (recipe, self.compiler.identity, self.runtime.capability_identity)

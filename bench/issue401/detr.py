@@ -35,10 +35,12 @@ class DETR(Study):
     def verify_graph(self, name, path, after, stats):
         calls = 1 + WARMUPS + self.samples
         regions = 1 if path == STACK else 2
+        # Equal-sized, separately dispatched images share a compiled recipe.
+        plans = 1 if path == STACK else len(set(self.schedule("test")[name][1:]))
         if (after.count("reloc_torch.stack_transfer.default") != int(path == STACK)
                 or after.count("reloc_torch.transfer.default") != 2*int(path == SEPARATE)
                 or after.count("torch.stack(") != int(path == SEPARATE)
-                or stats["replaced_regions"] != regions or stats["plan_compiles"] != regions
+                or stats["replaced_regions"] != regions or stats["plan_compiles"] != plans
                 or stats["native_executions"] != calls*regions or stats["folded_executions"] != calls*regions
                 or stats["fallbacks"]):
             raise ValueError(f"unexpected DETR stack execution in {name}: {stats}")

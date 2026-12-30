@@ -47,13 +47,31 @@ def host(tensor):
     return _storage_view(tensor, "host", -1)
 
 
+MODES = ("direct", "direct_padding", "direct_geometry", "direct_geometry_padding")
+
+
+def expected_plan(fn, mode):
+    pad = mode.endswith("_padding")
+    shapes = {pair: ["2d", "2d"], reverse: ["2d", "2d"],
+              corners: ["3d", "contiguous"], equal: ["contiguous"]*2}
+    copies = shapes[fn] if "geometry" in mode else ["per_plane"]*2
+    fills = {pair: ["2d", "2d"], reverse: ["2d", "2d"],
+             corners: ["3d", "2d"], equal: []}
+    return dict(copy_modes=copies, copy_calls=2 if "geometry" in mode else 6,
+                fill_modes=fills[fn] if pad else ["contiguous"],
+                zero_bytes=840 - sum(t.nbytes for t in images(fn)) if pad else 840)
+
+
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("fn", [pair, reverse, corners, equal])
-def test_native_rectangles_and_zero_fill(compiler, fn):
+def test_native_rectangles_and_zero_fill(compiler, fn, mode):
     args = images(fn)
     artifact = compiler.compile(recipe(fn, args))
     assert artifact.direct_stack is None
     program = artifact.window._program
-    layout = program.bind_padded_stack(artifact.offsets)
+    layout = program.bind_padded_stack(artifact.offsets, padding_only=mode.endswith("_padding"),
+                                       specialize="geometry" in mode)
+    assert layout.stack_plan == expected_plan(fn, mode)
     assert (layout.rows, layout.pitch, layout.offsets) == (5, 28, [0, 420])
     ordered = args[::-1] if fn is reverse else args
     out = torch.full((2, 3, 5, 7), float("nan"))
@@ -78,6 +96,57 @@ def test_preflight_all_sources_before_zero(compiler):
         with pytest.raises(pyreloc.BindError):
             layout.execute([host(a), invalid], host(out), 0, (a, b, out))
         assert (out == 42).all()
+
+
+@pytest.mark.parametrize("height, mode", [(32767, "2d"), (32768, "3d")])
+def test_plane_pitch_boundary_without_allocating_images(compiler, height, mode):
+    from reloc_torch.recipe import Fill, Pad, Recipe, StackRecipe, TensorSpec
+    from reloc_torch.symbolic import Const, dense_strides
+
+    def spec(*dims):
+        shape = tuple(map(Const, dims))
+        return TensorSpec(shape, dense_strides(shape), Const(0), "float32")
+
+    # A 2 GiB plane cannot be represented by the device pitch attribute.
+    # A 3D descriptor can use the original 64 KiB row pitch instead.
+    source, slot = spec(3, height - 1, 16384), spec(3, height, 16384)
+    pad_bottom = Pad(1, Const(0), Const(1), Fill("float32", 0))
+    slots = (Recipe(source, (pad_bottom,), slot, "h2d"), Recipe(slot, (), slot, "h2d"))
+    artifact = compiler.compile(StackRecipe(slots, spec(2, 3, height, 16384)))
+    plan = artifact.with_direct_stack(padding_only=True, specialize=True).direct_stack.stack_plan
+    assert plan == dict(copy_modes=[mode, "contiguous"], copy_calls=2, fill_modes=[mode],
+                        zero_bytes=3*65536)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("channels", [1, 3])
+def test_two_corners_and_trailing_storage(compiler, device, channels):
+    if device != "cpu" and not (pyreloc.cuda_enabled and torch.cuda.is_available()):
+        pytest.skip("CUDA placement is unavailable")
+    # Neither slot reaches the right or bottom edge. A one-row input also
+    # exercises the contiguous specialization of an otherwise pitched copy.
+    def padded(a, b):
+        return torch.stack([pad(a.to("cuda:0"), (0, 5, 0, 4)),
+                            pad(b.to("cuda:0"), (0, 4, 0, 3))])
+
+    a = torch.full((channels, 1, 2), 2.)
+    b = torch.full((channels, 2, 3), 3.)
+    artifact = compiler.compile(recipe(padded, (a, b)))
+    layout = artifact.window._program.bind_padded_stack(
+        artifact.offsets, padding_only=True, specialize=True)
+    storage = torch.full((2*channels*5*7 + 128,), 42., device=device)
+    out = storage[:-128].view(2, channels, 5, 7)
+    expected = torch.zeros_like(out)
+    expected[0, :, :1, :2] = a
+    expected[1, :, :2, :3] = b
+    # Every padding byte starts dirty. Correct output and the exact
+    # complement byte count leave no bytes for duplicate or live fills.
+    assert layout.stack_plan["zero_bytes"] == out.nbytes - a.nbytes - b.nbytes
+    view = host(out) if device == "cpu" else _storage_view(out, "cuda", 0)
+    stream = 0 if device == "cpu" else torch.cuda.current_stream(0).cuda_stream
+    layout.execute([host(a), host(b)], view, stream, (a, b, out))
+    assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+    assert (storage[-128:] == 42).all()
 
 
 def test_direct_stack_is_opt_in_and_fails_closed(compiler):
@@ -119,10 +188,11 @@ def test_unsupported_stack_keeps_original_graph(cuda_device):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("fn", [pair, reverse, corners, equal])
 @pytest.mark.parametrize("pinned", [False, True])
-def test_direct_fullgraph_caller_stream_and_fresh_output(cuda_device, fn, pinned):
-    backend = RelocBackend(compute_backend="inductor", stack_h2d="direct")
+def test_direct_fullgraph_caller_stream_and_fresh_output(cuda_device, fn, pinned, mode):
+    backend = RelocBackend(compute_backend="inductor", stack_h2d=mode)
     try:
         with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
             a, b = images(fn)
@@ -141,7 +211,8 @@ def test_direct_fullgraph_caller_stream_and_fresh_output(cuda_device, fn, pinned
                 assert torch.equal(actual.view(torch.int32), ref.view(torch.int32))
         stats = backend.stats()
         assert stats["direct_stack_payload_bytes"] == 2*(a.nbytes + b.nbytes)
-        assert stats["direct_stack_zero_bytes"] == 2*first.nbytes
+        assert stats["direct_stack_last"] == expected_plan(fn, mode)
+        assert stats["direct_stack_zero_bytes"] == 2*expected_plan(fn, mode)["zero_bytes"]
         assert stats["folded_executions"] == 2 and not stats["fallbacks"]
         assert not stats["staging_decisions"] and not stats["transfer_resources"]
     finally:
@@ -149,8 +220,9 @@ def test_direct_fullgraph_caller_stream_and_fresh_output(cuda_device, fn, pinned
 
 
 @pytest.mark.gpu
-def test_invalid_second_source_and_no_retry_after_dispatch(cuda_device, monkeypatch):
-    backend = RelocBackend(stack_h2d="direct")
+@pytest.mark.parametrize("mode", MODES)
+def test_invalid_second_source_and_no_retry_after_dispatch(cuda_device, monkeypatch, mode):
+    backend = RelocBackend(stack_h2d=mode)
     a, b = images(pair)
     try:
         run = backend(torch.fx.symbolic_trace(pair), (a, b))
