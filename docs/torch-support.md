@@ -330,8 +330,8 @@ calls, ordered fill modes and initialized bytes. See the
 ### Inspect or force a padded stack plan
 
 For a graph with a single eligible two-image stack, use
-`RelocBackend(compute_backend="inductor")` to inspect all seven plans before
-editing FX. The IDs match the [DETR controls](../bench/issue430/SEARCH.md).
+`RelocBackend(compute_backend="inductor")` to inspect all eight plans before
+editing FX. The first seven IDs match the [DETR controls](../bench/issue430/SEARCH.md).
 The first row delegates the whole region to Inductor through the Sym backend.
 
 | `stack_plan` ID | FX retained inside the region | H2D payload | Explicit device temporaries |
@@ -343,6 +343,7 @@ The first row delegates the whole region to Inductor through the Sym backend.
 | `detr.v1/direct_padding` | None | Compact, C2 | None |
 | `detr.v1/direct_geometry` | None | Compact, C3 | None |
 | `detr.v1/direct_geometry_padding` | None | Compact, C2 + C3 | None |
+| `detr.v1/compact_inductor` | Original pads and stack | Compact, B1 | One flat buffer for both images |
 
 Using `batch` from the example above, the following code inspects the choices
 and explicitly keeps both pads and the join visible to Inductor.
@@ -383,6 +384,29 @@ complete. Inductor controls completion of any remaining FX work. A static
 rejection is reported in `plan.rejection`. An invalid forced choice raises
 without substituting another plan. Runtime device and allocation failures
 can still occur. No transfer is retried after submission.
+
+### Compact uploads with Inductor layout
+
+Use `RelocBackend(compute_backend="inductor", stack_plan="detr.v1/compact_inductor")`
+to control the blocking uploads while preserving layout fusion opportunities.
+The native placement checks both dense FP32 inputs and the fresh CUDA backing
+before copying either image. Two contiguous copies use the current stream in
+stack operand order. A single stream synchronization completes both uploads.
+The backing stays live through its two CHW views and their Inductor consumer.
+The original padding values, pad positions and stack remain in FX.
+
+The `stack_scratch_bytes` option caps this plan's compact device allocation
+at 32 MiB by default. The required capacity is the sum of the two unpadded
+image sizes. A smaller cap gives `stack_scratch_limit` before registration.
+This cap excludes the final output, driver allocations and Inductor workspace.
+The plan requests no host staging and retains no scratch between calls.
+Both pageable and pinned inputs use the same blocking contract. Existing
+nonblocking pinned transfers have a separate admission and lifetime contract.
+
+`backend.stats()` reports `compact_stack_payload_bytes` and
+`compact_stack_copy_calls` for completed uploads. The
+[B1 comparison](../bench/issue448/README.md) checks generated wrappers,
+actual CUDA activity and completed latency against intact Inductor.
 
 ## Integer and boolean layout transfers
 

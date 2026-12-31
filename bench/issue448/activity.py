@@ -45,26 +45,43 @@ def wrappers(study, assets, output):
                         owner.close()
 
 
+def compact_activity(record, name, arm, shapes, names, kernel_stream):
+    """Check both physical copies and separate the gaps around them."""
+    sizes = [h*w*12 for h, w in shapes]
+    summary = activity(record, sum(sizes))
+    summary.update(search_activity(record, name, arm))
+    kernels = [names[k] for k, *_ in record["kernels"]]
+    calls = [start for api, start, _ in record["runtime"] if api == "cudaMemcpyAsync"]
+    if (len(kernels) != 1 or "constant_pad_nd_stack" not in kernels[0]
+            or [c[2] for c in record["copies"]] != sizes or len(calls) != 2
+            or record["copy_streams"] != [kernel_stream]*2 or record["fills"]
+            or summary["event_syncs"] or summary["stream_syncs"] != (1 if arm == COMPACT else 2)):
+        raise ValueError(f"unexpected CUDA activity in {name} on {arm}")
+    first, second = record["copies"]
+    gap = second[-2] - first[-1]
+    to_kernel = record["kernels"][0][-2] - second[-1]
+    if min(gap, to_kernel) < 0:
+        raise ValueError("expected serialized uploads and layout on the caller stream")
+    return dict(summary, kernel=kernels[0], before_copy_api_ns=calls[0],
+                copy_gap_ns=gap, to_kernel_ns=to_kernel)
+
+
 def report(study, db):
     records = extract(db, prefix="430", details=True)
     names = dict(db.execute("SELECT id, value FROM StringIds"))
+    starts = dict(db.execute("SELECT text, start FROM NVTX_EVENTS WHERE text LIKE '430:%'"))
+    streams = dict(db.execute("SELECT start, streamId FROM CUPTI_ACTIVITY_KIND_KERNEL"))
     results = {}
     for name in pixel_cases(study):
         _, *shapes = study.schedule("validation")[name]
         arms = results[name] = {}
-        for arm, expected in study.wires(name).items():
+        for arm in study.wires(name):
             rows = arms[arm] = []
             for i in range(study.samples):
-                record = records[f"430:{name}:{arm}:{i}"]
-                summary = activity(record, expected)
-                summary.update(search_activity(record, name, arm))
-                kernels = [names[k] for k, *_ in record["kernels"]]
-                if (len(kernels) != 1 or "constant_pad_nd_stack" not in kernels[0]
-                        or [c[2] for c in record["copies"]] != [h*w*12 for h, w in shapes]
-                        or len(set(record["copy_streams"])) != 1 or record["fills"]
-                        or summary["event_syncs"] or summary["stream_syncs"] != (1 if arm == COMPACT else 2)):
-                    raise ValueError(f"unexpected CUDA activity in {name} on {arm}")
-                rows.append(dict(summary, kernel=kernels[0]))
+                tag = f"430:{name}:{arm}:{i}"
+                record = records[tag]
+                (_, start, _), = record["kernels"]
+                rows.append(compact_activity(record, name, arm, shapes, names, streams[starts[tag]+start]))
     return results
 
 
