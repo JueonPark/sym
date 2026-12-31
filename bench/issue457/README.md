@@ -6,6 +6,63 @@ The two paths have different queue and reporting contracts. Their difference
 includes all of those costs. To evaluate a later change, compare each path
 against its own baseline on the same machine.
 
+## Results
+
+[Source measured](https://github.com/JueonPark/sym/tree/7e68d360566bb175eb22ada9b52acf91dfce312a)
+and [raw timings, counters, build hashes and execution settings](baseline.json).
+One Ryzen 7 7800X3D and RTX 4070 Ti SUPER under WSL2, driver 617.42,
+Python 3.14.7, Torch 2.14.0+cu126, eight Torch threads, Release sm_89.
+Replay the tables with `python3 -m bench.issue457.study replay bench/issue457/baseline.json`.
+
+All times are in µs. Each row includes 200 completed samples and a separate
+200 submission samples. All outputs passed the bit and stride checks.
+
+| Group | Path | Setup | Bind | First | Submit p50 | Submit p95 | Completed p50 | Completed p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Small | Direct | 3018.1 | 214.4 | 1117.6 | 167.6 | 328.2 | 316.5 | 416.7 |
+| Small | Prepared | 2721.5 | 135.6 | 6943.5 | 84.4 | 145.9 | 128.3 | 237.4 |
+| Decode | Direct | 3587.2 | 17580.8 | 3991.4 | 363.4 | 810.2 | 1158.7 | 1273.1 |
+| Decode | Prepared | 4007.6 | 8420.2 | 10652.2 | 203.3 | 581.9 | 914.0 | 1162.2 |
+
+The existing prepared path had lower warm p50 in all four processes for
+both sizes. First use was highly variable. For example, small prepared
+first calls ranged from 919 to 18,068 µs. In one process decode completed
+p95 rose from 1247 to 1432 µs. These measurements characterize two existing
+APIs and include their different completion costs. They cannot isolate a
+speedup from the ownership fix or predict model latency.
+
+The two paths had equal measured maxima within each size. Pinned codes
+are included in prepared bytes. Native peak and retained scratch were
+equal. The Torch peak is the allocator increase over the warmed baseline
+during the completed loop, including correctness checks. These scopes
+exclude Python metadata and do not measure total process memory.
+
+| Group | Prepared bytes | Pinned codes | Native peak / retained bytes | Torch peak increase in bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Small | 18,440 | 16,384 | 17,408 | 41,472 |
+| Decode | 12,656,664 | 12,582,912 | 14,721,024 | 29,361,664 |
+
+### Repeated work
+
+Binding took one parameter snapshot per member and made four measured
+native calls per member on both paths. Each first submission built one
+native group and two full views per member. The following counts cover
+**ten warm submissions** in each process. All four processes agreed.
+
+| Group | Path | Python requests | Python groups | Full views | Native groups | Rebinds | Crossings | Detailed reports |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Small | Direct | 20 | 10 | 40 | 10 | 0 | 100 | 20 |
+| Small | Prepared | 0 | 0 | 0 | 0 | 10 | 90 | 0 |
+| Decode | Direct | 60 | 10 | 120 | 10 | 0 | 180 | 20 |
+| Decode | Prepared | 0 | 0 | 0 | 0 | 10 | 90 | 0 |
+
+Neither path repeated parameter snapshots. Direct converts the report
+both at `wait()` and during `close()` for queue accounting. Prepared
+matches [#264](../issue264/GROUPS.md) on construction and rebind counts.
+Five of its nine measured crossings per warm submission read the
+resource's closed state. The other four rebind, submit, wait and capture
+counters. Counts alone cannot establish how much time each call costs.
+
 ## Controls
 
 Use the [#264 weight shapes](../issue264/groups.py), seed 264 and the same
