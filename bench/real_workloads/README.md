@@ -135,6 +135,10 @@ The measured boundary begins with the actual T5 prompt embeddings and
 ends with decoded video frames. The INT8 representation is a single shared
 offline conversion of the real checkpoint. This experiment compares the
 two matched compact offload implementations, with blocking group loads.
+The Torch control keeps its own pinned INT8 codes and FP32 scales in operand
+order. The extra code copy costs one host byte per weight, outside the Sym
+budget. Both arms prepack before timing. The report separates
+`torch_control_pinned_bytes` from `sym_pinned_bytes`.
 It does not establish parity with the unquantized model or compare against
 Diffusers' native streamed group offload.
 

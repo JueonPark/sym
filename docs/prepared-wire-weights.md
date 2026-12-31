@@ -51,6 +51,12 @@ Close rejects new work, drains outstanding transfers/consumers and clears entrie
 Unknown CUDA completion quarantines buffers and keeps their budget charges.
 
 `describe()` returns immutable scalar metadata with no writable CPU tensor alias.
+For compatibility, `fast_entries(names)` exports each native template with a
+caller-owned, independent copy of the packed INT8 tensor. Pinning matches the
+snapshot. Exporting copies the full payload and charges memory to the caller
+outside the snapshot budget. Use `FastWeights` or `submit` for repeated
+transfers. They reuse the private packed allocation without a copy or value scan.
+
 GPU outputs are fresh; modifying one does not corrupt the checkpoint. Outputs
 retained after their completion closes are caller-owned outside the queue budget.
 

@@ -46,6 +46,72 @@ def test_preparation_owns_only_snapshot_and_no_public_tensor_alias(compiler):
     assert weights.stats()['closed']
 
 
+def test_fast_entries_mutation_cannot_change_a_published_revision(compiler):
+    q = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int8)
+    with owner(compiler) as weights:
+        info = weights.prepare('w', q, torch.ones(2))
+        (_, exported), = weights.fast_entries(['w'])
+        exported.numpy()[0, 0] = 42
+        q.zero_()
+        (_, current), = weights.fast_entries(['w'])
+        assert weights.describe('w')['revision'] == info['revision']
+        assert current.tolist() == [[1, 3, 5], [2, 4, 6]]
+        weights.invalidate('w')
+        assert weights.stats()['prepared_bytes'] == 0
+        assert exported[0, 0].item() == 42
+
+
+@pytest.mark.gpu
+def test_fast_submission_keeps_owned_codes_private_and_reuses_binding(compiler, cuda_device):
+    from reloc_torch.fast import FastTransfers, FastWeights
+    q, scale = inputs()
+    reference = expected(q, scale)
+    with PreparedWireWeights(cuda_device, compiler=compiler) as weights, FastTransfers(
+            cuda_device, compiler=compiler, contexts=1) as fast:
+        weights.prepare('w', q, scale)
+        loader = FastWeights(fast, weights)
+        (_, exported), = weights.fast_entries(['w'])
+        assert exported.is_pinned() and exported.is_contiguous()
+        exported.zero_()
+        q.fill_(3)
+        scale.fill_(2)
+        assert torch.equal(weights.load('w').cpu(), reference)
+        assert torch.equal(loader.load_many(['w'])[0].cpu(), reference)
+        old = loader.submit(['w'])
+        weights.prepare('w', q, scale)
+        assert torch.equal(old.wait()[0].cpu(), reference)
+        assert torch.equal(loader.load_many(['w'])[0].cpu(), expected(q, scale))
+        if fast.native_views:
+            assert fast.stats()['prepared_groups']['rebinds'] == 1
+
+
+@pytest.mark.gpu
+def test_cogvideo_prepacked_control_is_equivalent_and_independent(compiler, cuda_device):
+    from types import SimpleNamespace
+    from bench.real_workloads.cogvideo import install_blocks
+    from reloc_torch.fast import FastTransfers, FastWeights
+
+    block = torch.nn.Sequential(torch.nn.Linear(3, 2, bias=False))
+    block[0].weight.data.copy_(torch.tensor([[0., 0., 0.], [-2., 0., 2.]]))
+    transformer = torch.nn.Module()
+    transformer.transformer_blocks = torch.nn.ModuleList([block])
+    mode = dict(sym=False, window=None)
+    with torch.inference_mode(), PreparedWireWeights(
+            cuda_device, compiler=compiler, dtype='float16') as weights, FastTransfers(
+            cuda_device, compiler=compiler) as fast:
+        size = install_blocks(torch, SimpleNamespace(transformer=transformer), weights,
+                              FastWeights(fast, weights), cuda_device, mode)
+        loaded = transformer.transformer_blocks[0]
+        x = torch.eye(3, dtype=torch.float16, device=cuda_device)
+        result = loaded(x)
+        assert torch.equal(result.cpu(), block[0].weight.t().half())
+        assert loaded.codes[0].is_contiguous() and loaded.codes[0].is_pinned()
+        loaded.codes[0].zero_()
+        mode['sym'] = True
+        assert torch.equal(loaded(x), result)
+        assert size == 6 + 2 * 4  # INT8 codes and FP32 scales owned by the control
+
+
 def test_atomic_replacement_capacity_and_failed_binding(compiler):
     q, s = inputs()
     size = q.numel() + s.numel() * 8 + 4
