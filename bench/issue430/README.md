@@ -8,6 +8,9 @@ compilation of A shows how much the same code can vary. The
 [C1 comparison](DIRECT.md) adds direct H2D into a zeroed final batch.
 The [C2 and C3 comparison](GEOMETRY.md) isolates padding-only fill and
 one upload per image, then measures both together.
+The [COCO search and delegation study](SEARCH.md) covers 20 pairs with
+both pageable and pinned inputs and measures the cost of passing an
+unchanged stack through Sym to Inductor.
 This study makes no placement decisions and changes no runtime defaults.
 
 ## Local results on 2026-12-30
