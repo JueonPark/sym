@@ -279,6 +279,8 @@ BROADCAST_OP = torch.ops.reloc_torch.broadcast_backing.default
 unbind_backing = _define_placement('reloc_torch::unbind_backing')
 UNBIND_OP = torch.ops.reloc_torch.unbind_backing.default
 stack_transfer = _define_placement('reloc_torch::stack_transfer')
+compact_stack = _define_placement('reloc_torch::compact_stack')
+COMPACT_STACK_OP = torch.ops.reloc_torch.compact_stack.default
 concat_transfer = _define_placement('reloc_torch::concat_transfer')
 CONCAT_OP = torch.ops.reloc_torch.concat_transfer.default
 STACK_OP = torch.ops.reloc_torch.stack_transfer.default
@@ -290,5 +292,6 @@ TYPED_OP = torch.ops.reloc_torch.typed_transfer.default
 
 __all__ = ("OP", "QUALIFIED_NAME", "SCHEMA", "TYPED_OP", "TYPED_QUALIFIED_NAME", "TYPED_SCHEMA",
            "transfer", "typed_transfer", "INDEX_SELECT_OP", "index_select_transfer",
+           "COMPACT_STACK_OP", "compact_stack",
            "BROADCAST_OP", "broadcast_backing", "MASKED_FILL_OP", "masked_fill_transfer",
            "UNBIND_OP", "unbind_backing", "SPLIT_OP", "split_transfer", "STACK_OP", "stack_transfer", "CONCAT_OP", "concat_transfer", "COPY_OP", "copy_regions")

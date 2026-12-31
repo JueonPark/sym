@@ -421,6 +421,36 @@ WindowProgram::bindPaddedStack(const std::vector<int64_t> &offsets,
   return result;
 }
 
+std::variant<PlacementLayout, BindError>
+WindowProgram::bindCompactStack(const std::vector<int64_t> &offsets) const {
+  // Check the original padded batch and operand order. Only the new
+  // transfer destination uses compact offsets.
+  auto bound = stackLayouts(offsets);
+  if (auto *error = std::get_if<BindError>(&bound))
+    return *error;
+  if (sources.size() != 2 || destinations.front().tensor.shape.size() != 3 ||
+      destinations.front().tensor.width != 4)
+    return BindError{"expected two FP32 CHW stack slots"};
+
+  PlacementLayout result;
+  result.sources = sources;
+  auto &stack = result.stack.emplace();
+  int64_t bytes = 0;
+  for (const auto &src : sources) {
+    if (src.shape.size() != 3 || src.width != 4 ||
+        src.bytes > INT64_MAX - bytes)
+      return BindError{"invalid compact FP32 image footprint"};
+    result.prefixes.push_back(bytes);
+    result.regions.push_back({1, 1, src.bytes});
+    stack.uploads.push_back({bytes, src.bytes, 1, 1, src.bytes, 1});
+    ++stack.copyCalls;
+    bytes += src.bytes;
+  }
+  result.rowPitch = bytes;
+  result.destination = {{bytes / 4}, 4, bytes};
+  return result;
+}
+
 const BoundPlan *WindowProgram::transferLayout() const {
   return programs.size() == 1 ? transferLayout(0) : nullptr;
 }

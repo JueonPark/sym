@@ -771,6 +771,14 @@ PYBIND11_MODULE(_pyreloc, m) {
           },
           py::arg("offsets"), py::kw_only(), py::arg("padding_only") = false,
           py::arg("specialize") = false)
+      .def("bind_compact_stack",
+           [](const reloc::WindowProgram &program,
+              const std::vector<int64_t> &offsets) {
+             auto bound = program.bindCompactStack(offsets);
+             if (auto *error = std::get_if<reloc::BindError>(&bound))
+               throw BindException(error->message);
+             return std::get<reloc::PlacementLayout>(std::move(bound));
+           })
       .def("bind_copies",
            [](const reloc::WindowProgram &program,
               const std::vector<int64_t> &offsets) {
