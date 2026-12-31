@@ -36,7 +36,7 @@ def test_native_binder_reuses_structure_with_fresh_pointer_and_offset(cpu_binder
     replacement = torch.empty(100, dtype=torch.float32)[4:].view(12, 8)
     binder.rebind(group, [shifted], [replacement])
     assert group.rebind_count == 1
-    assert binder.stats() == dict(group_constructions=1, rebinds=1, view_descriptors=2)
+    assert binder.stats() == dict(bindings=1, group_constructions=1, rebinds=1, view_descriptors=2)
     assert group.report['logical_transfers'] == 1
 
 
@@ -169,4 +169,50 @@ def test_rebind_preserves_existing_unaligned_host_storage_contract(cpu_binder):
                                count=source.numel(), offset=1).view_as(source)
     group = binder.prepare([shifted], [output])
     binder.rebind(group, [shifted], [torch.empty_like(output)])
+    assert group.rebind_count == 1
+
+
+def test_native_registration_checks_plan_before_storage(compiler, cpu_binder):
+    _, source, output = cpu_binder
+    compiled = compiler.compile(transpose())
+    bound = bind_plan(compiled, bind_symbols(compiled, source))
+    good = member(bound, source, output)
+    # No tensors reach the constructor. Catch invalid geometry even for
+    # a later member, without allocating or submitting a single slot.
+    bad = member(bound, source, output[:6])
+    with pytest.raises(pyreloc.TransferError, match='plan_mismatch'):
+        _load_native_views().PreparedTensorGroup([good, bad])
+
+
+def test_native_slots_share_one_binding_and_keep_separate_state(cpu_binder):
+    binder, source, output = cpu_binder
+    assert binder.stats() == dict(bindings=1, group_constructions=0, rebinds=0, view_descriptors=0)
+    second = torch.empty_like(output)
+    a = binder.prepare([source], [output])
+    b = binder.prepare([source], [second])
+    binder.rebind(a, [source], [output])
+    assert a.rebind_count == 1 and b.rebind_count == 0
+    assert binder.stats() == dict(bindings=1, group_constructions=2, rebinds=1, view_descriptors=4)
+    with pytest.raises(ValueError, match='metadata'):
+        binder.rebind(b, [torch.empty_like(source, device='meta')], [second])
+    assert b.rebind_count == 0
+
+
+def test_native_second_output_checks_live_storage_even_on_first_use(cpu_binder, compiler):
+    _, source, output = cpu_binder
+    compiled = compiler.compile(transpose())
+    bound = bind_plan(compiled, bind_symbols(compiled, source))
+    binder = _load_native_views().PreparedTensorGroup([member(bound, source, output)] * 2)
+    short = torch.empty_like(output)
+    short.untyped_storage().resize_(short.nbytes - 1)
+    sources = [source, source]
+    with pytest.raises(pyreloc.TransferError, match='insufficient_capacity'):
+        binder.prepare(sources, [output, short])
+    assert binder.stats()['group_constructions'] == 0
+    good = [output, torch.empty_like(output)]
+    group = binder.prepare(sources, good)
+    with pytest.raises(pyreloc.TransferError, match='insufficient_capacity'):
+        binder.rebind(group, sources, [torch.empty_like(output), short])
+    assert group.rebind_count == 0
+    binder.rebind(group, sources, good)
     assert group.rebind_count == 1

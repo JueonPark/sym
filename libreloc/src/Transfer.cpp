@@ -2,6 +2,7 @@
 
 #include "reloc/Transfer.h"
 #include "TransferInternal.h"
+#include "bind/DispatchInternal.h"
 
 #include "reloc/ChunkSchedule.h"
 #include "reloc/Execute.h"
@@ -26,10 +27,6 @@ bool mulOk(size_t a, size_t b, size_t &out) {
   return !__builtin_mul_overflow(a, b, &out);
 }
 
-bool addOk(size_t a, size_t b, size_t &out) {
-  return !__builtin_add_overflow(a, b, &out);
-}
-
 bool mulOk(int64_t a, int64_t b, int64_t &out) {
   return !__builtin_mul_overflow(a, b, &out);
 }
@@ -47,7 +44,8 @@ bool elementCount(const std::vector<int64_t> &extents, int64_t &out) {
   return true;
 }
 
-bool isDense(const BufferView &view) {
+template <typename Layout>
+bool isDense(const Layout &view) {
   int64_t expected = 1;
   for (size_t k = view.extents.size(); k-- > 0;) {
     if (view.extents[k] != 1 && view.strides[k] != expected)
@@ -58,68 +56,9 @@ bool isDense(const BufferView &view) {
   return true;
 }
 
-std::string role(const char *what) { return std::string(what); }
-
-} // namespace
-
-std::variant<size_t, TransferError> viewSpanBytes(const BufferView &view,
-                                                  const char *what) {
-  if (view.base == 0)
-    return fail("invalid_view", role(what) + " base pointer is null");
-  if (view.elementSize == 0)
-    return fail("invalid_view", role(what) + " element size is zero");
-  if (view.extents.empty())
-    return fail("invalid_view", role(what) + " has rank zero");
-  if (view.extents.size() != view.strides.size())
-    return fail("invalid_view", role(what) + " extents/strides rank mismatch");
-  if (view.kind == MemoryKind::Cuda && view.device < 0)
-    return fail("invalid_view",
-                role(what) + " CUDA view lacks a device ordinal");
-  if (view.kind == MemoryKind::Host && view.device >= 0)
-    return fail("invalid_view",
-                role(what) + " host view declares a CUDA device");
-
-  // Admitted subset: nonempty, non-negative strides, injective addressing.
-  std::vector<std::pair<int64_t, int64_t>> axes; // (stride, extent), extent>1
-  for (size_t k = 0; k < view.extents.size(); ++k) {
-    if (view.extents[k] < 1)
-      return fail("invalid_view", role(what) + " has an extent below one");
-    if (view.strides[k] < 0)
-      return fail("unsupported_layout", role(what) + " has a negative stride");
-    if (view.extents[k] == 1)
-      continue;
-    if (view.strides[k] == 0)
-      return fail("unsupported_layout",
-                  role(what) + " broadcasts a stride of zero");
-    axes.emplace_back(view.strides[k], view.extents[k]);
-  }
-  std::sort(axes.begin(), axes.end());
-  int64_t span = 0; // largest element offset reachable so far
-  for (const auto &[stride, extent] : axes) {
-    if (stride <= span)
-      return fail("unsupported_layout",
-                  role(what) + " has overlapping strides");
-    int64_t reach = 0;
-    if (!mulOk(extent - 1, stride, reach) || !addOk(span, reach, span))
-      return fail("integer_overflow", role(what) + " span overflows");
-  }
-  size_t elements = static_cast<size_t>(span) + 1;
-  size_t bytes = 0, last = 0;
-  if (!mulOk(elements, static_cast<size_t>(view.elementSize), bytes) ||
-      !addOk(view.offsetBytes, bytes, last))
-    return fail("integer_overflow", role(what) + " byte span overflows");
-  if (last > view.capacityBytes)
-    return fail("insufficient_capacity",
-                role(what) + " needs " + std::to_string(last) +
-                    " bytes from its allocation base but only " +
-                    std::to_string(view.capacityBytes) + " are declared");
-  return bytes;
-}
-
-namespace {
-
-std::optional<TransferError> checkKinds(const BufferView &source,
-                                        const BufferView &destination,
+template <typename Layout>
+std::optional<TransferError> checkKinds(const Layout &source,
+                                        const Layout &destination,
                                         TransferDirection direction) {
   // Host views are admitted on either end so HostBackend can exercise the
   // forward path; a CUDA view must sit on the device end of its direction.
@@ -145,8 +84,9 @@ std::optional<TransferError> checkSourceKind(const BufferView &source,
 
 /// Plan-side proofs shared by both validators: element size, element count,
 /// and the plan's maximal source read inside the source span.
+template <typename Layout>
 std::optional<TransferError> checkPlanAgainstSource(const BoundPlan &bound,
-                                                    const BufferView &source,
+                                                    const Layout &source,
                                                     size_t sourceSpanBytes) {
   if (bound.extents.empty() ||
       bound.extents.size() != bound.srcStrides.size() ||
@@ -192,9 +132,10 @@ std::optional<TransferError> checkPlanAgainstSource(const BoundPlan &bound,
   return std::nullopt;
 }
 
+template <typename Layout>
 std::optional<TransferError>
-checkPlanAgainstDestination(const BoundPlan &bound,
-                            const BufferView &destination, size_t spanBytes) {
+checkPlanAgainstDestination(const BoundPlan &bound, const Layout &destination,
+                            size_t spanBytes) {
   if (bound.elementSize != destination.elementSize)
     return fail("plan_mismatch",
                 "plan element size differs from the destination view");
@@ -237,6 +178,18 @@ checkPlanAgainstDestination(const BoundPlan &bound,
 }
 
 } // namespace
+
+std::optional<TransferError> dispatch::group_detail::checkLayout(
+    const BoundPlan &plan, const TensorSpec &source,
+    const TensorSpec &destination, TransferDirection direction) {
+  if (auto error = checkKinds(source.layout(), destination.layout(), direction))
+    return error;
+  if (auto error =
+          checkPlanAgainstSource(plan, source.layout(), source.spanBytes()))
+    return error;
+  return checkPlanAgainstDestination(plan, destination.layout(),
+                                     destination.spanBytes());
+}
 
 std::variant<size_t, TransferError>
 validateTransferSource(const BoundPlan &bound, const BufferView &source,

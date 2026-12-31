@@ -7,6 +7,8 @@ add_executable(libreloc-test
   TypedDecodeTest.cpp
   EvalTest.cpp
   BindTest.cpp
+  bind/TensorTest.cpp
+  runtime/StorageTest.cpp
   TypedBindTest.cpp
   TypedExecuteTest.cpp
   DispatchTest.cpp

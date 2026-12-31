@@ -27,6 +27,10 @@ add_library(reloc_runtime SHARED
   src/IndexedSelection.cpp
   src/DispatchResourcePool.cpp
   src/Bind.cpp
+  src/bind/Tensor.cpp
+  src/bind/DispatchGroup.cpp
+  src/runtime/Storage.cpp
+  src/runtime/DispatchGroup.cpp
   src/Execute.cpp
   src/Transpose.cpp
   src/CopyRun.cpp

@@ -4,8 +4,8 @@
 // prepared transfer can be turned into a native request with one call
 // instead of a dozen Python attribute reads per tensor. Types it returns
 // (BufferView, DispatchRequest, DispatchGroup) are _pyreloc's; import
-// pyreloc first. The validation is the same native checkView path the
-// Python builders use; this file only replaces the descriptor plumbing.
+// pyreloc first. The bridge checks live tensor metadata. libreloc checks
+// plan compatibility at registration and live storage at submission.
 //
 //===----------------------------------------------------------------------===//
 
@@ -15,11 +15,13 @@
 #include <ATen/ATen.h>
 #include <torch/csrc/autograd/python_variable.h>
 
+#include "TorchBinding.h"
 #include "reloc/Bind.h"
 #include "reloc/Dispatch.h"
 #include "reloc/GatherPool.h"
 #include "reloc/Transfer.h"
 #include "reloc/TypedExecute.h"
+#include "reloc/runtime/DispatchGroup.h"
 #ifdef RELOC_ENABLE_CUDA
 #include "reloc/CudaKernels.h"
 #include <cuda_runtime.h>
@@ -51,16 +53,6 @@ const at::Tensor &unpack(const py::handle &object, const char *what) {
   return THPVariable_Unpack(object.ptr());
 }
 
-// Shape signatures survive rebinding. The new allocation may have a
-// different alignment (for instance a tensor backed by an external buffer).
-void checkStorage(const at::Tensor &tensor, const char *what) {
-  if (tensor.is_neg() || tensor.is_conj())
-    throw py::value_error(std::string(what) + " must have physical values");
-  if ((tensor.scalar_type() == at::kInt || tensor.scalar_type() == at::kLong) &&
-      reinterpret_cast<uintptr_t>(tensor.data_ptr()) % tensor.element_size())
-    throw py::value_error(std::string(what) + " has unaligned storage");
-}
-
 /// The same declaration reloc_torch.transport._storage_view derives in Python:
 /// the allocation (storage base, nbytes) and the logical view over it.
 reloc::BufferView viewOf(const at::Tensor &tensor, const char *what) {
@@ -68,14 +60,12 @@ reloc::BufferView viewOf(const at::Tensor &tensor, const char *what) {
     throw py::value_error(std::string(what) + " must not require grad");
   if (tensor.layout() != at::kStrided)
     throw py::value_error(std::string(what) + " must be a strided tensor");
-  checkStorage(tensor, what);
-  const at::Storage &storage = tensor.storage();
+  auto storage = reloc::torch_bridge::storageOf(tensor, what);
   reloc::BufferView view;
-  view.base = reinterpret_cast<uintptr_t>(storage.data());
-  view.capacityBytes = storage.nbytes();
+  view.base = storage.base;
+  view.capacityBytes = storage.capacityBytes;
+  view.offsetBytes = storage.offsetBytes;
   view.elementSize = static_cast<uint32_t>(tensor.element_size());
-  view.offsetBytes =
-      static_cast<size_t>(tensor.storage_offset()) * view.elementSize;
   view.extents.assign(tensor.sizes().begin(), tensor.sizes().end());
   view.strides.assign(tensor.strides().begin(), tensor.strides().end());
   if (tensor.is_cuda()) {
@@ -140,117 +130,90 @@ at::ScalarType scalarType(const std::string &name) {
 }
 
 class PreparedTensorGroup {
-  struct Metadata {
-    at::ScalarType dtype;
-    std::vector<int64_t> shape, strides;
-    int device;
+  struct Dtypes {
+    at::ScalarType source, destination;
   };
-  struct Member {
-    Plan plan;
-    reloc::TransferDirection direction;
-    Metadata source, destination;
-  };
-  std::vector<Member> members_;
-  std::shared_ptr<const void> identity_ = std::make_shared<const uint8_t>(0);
-  py::object tensorType_, parameterType_;
+  std::vector<Dtypes> dtypes_;
+  reloc::dispatch::GroupSpec spec_;
+  reloc::torch_bridge::TensorChecks checks_;
   uint64_t constructions_ = 0, rebinds_ = 0;
 
-  const at::Tensor &checked(const py::handle &object, const Metadata &metadata,
-                            const char *what) const {
-    auto *type = reinterpret_cast<PyObject *>(Py_TYPE(object.ptr()));
-    if (type != tensorType_.ptr() && type != parameterType_.ptr())
-      throw py::type_error(std::string(what) +
-                           " must be a plain inference tensor");
-    const auto &tensor = unpack(object, what);
-    if (tensor.requires_grad() || tensor.is_conj() || tensor.is_neg() ||
-        tensor.layout() != at::kStrided)
-      throw py::value_error(std::string(what) +
-                            " must be a plain inference tensor");
-    if ((!tensor.is_cuda() && !tensor.device().is_cpu()) ||
-        (tensor.is_cuda() ? tensor.get_device() : -1) != metadata.device ||
-        tensor.scalar_type() != metadata.dtype ||
-        !tensor.sizes().equals(metadata.shape) ||
-        !tensor.strides().equals(metadata.strides))
-      throw py::value_error(std::string(what) +
-                            " metadata differs from prepared program");
-    checkStorage(tensor, what);
-    return tensor;
+  static reloc::TensorLayout layout(std::vector<int64_t> shape,
+                                    std::vector<int64_t> strides, int device,
+                                    at::ScalarType type) {
+    return {std::move(shape), std::move(strides),
+            static_cast<uint32_t>(c10::elementSize(type)),
+            device < 0 ? reloc::MemoryKind::Host : reloc::MemoryKind::Cuda,
+            device};
   }
 
-  void count(const py::sequence &sources, const py::sequence &outputs) const {
-    if (py::len(sources) != members_.size() ||
-        py::len(outputs) != members_.size())
+  std::vector<reloc::dispatch::GroupBinding>
+  bindings(const py::sequence &sources, const py::sequence &outputs) const {
+    if (py::len(sources) != spec_->size() || py::len(outputs) != spec_->size())
       throw py::value_error(
           "one source and output per prepared member is required");
-  }
-
-  static reloc::dispatch::BufferBinding binding(const at::Tensor &tensor) {
-    const auto &storage = tensor.storage();
-    return {reinterpret_cast<uintptr_t>(storage.data()), storage.nbytes(),
-            size_t(tensor.storage_offset()) * tensor.element_size()};
+    std::vector<reloc::dispatch::GroupBinding> live;
+    live.reserve(spec_->size());
+    for (size_t i = 0; i < spec_->size(); ++i) {
+      const auto &step = (*spec_)[i];
+      live.push_back({checks_.checked(sources[i], step.source,
+                                      dtypes_[i].source, "source"),
+                      checks_.checked(outputs[i], step.destination,
+                                      dtypes_[i].destination, "destination")});
+    }
+    return live;
   }
 
 public:
-  explicit PreparedTensorGroup(const std::vector<PreparedMember> &members) {
+  explicit PreparedTensorGroup(std::vector<PreparedMember> members) {
     if (members.empty() || members.size() > 256)
       throw py::value_error("a group holds between 1 and 256 transfers");
-    auto torch = py::module_::import("torch");
-    tensorType_ = torch.attr("Tensor");
-    parameterType_ = torch.attr("nn").attr("Parameter");
-    members_.reserve(members.size());
-    for (const auto &[plan, direction, srcType, dstType, srcShape, srcStrides,
-                      srcDevice, dstShape, dstStrides, dstDevice] : members)
-      members_.push_back(
-          {plan,
-           parseDirection(direction),
-           {scalarType(srcType), srcShape, srcStrides, srcDevice},
-           {scalarType(dstType), dstShape, dstStrides, dstDevice}});
+    std::vector<reloc::dispatch::GroupMember> descriptions;
+    descriptions.reserve(members.size());
+    dtypes_.reserve(members.size());
+    for (auto &[plan, direction, srcType, dstType, srcShape, srcStrides,
+                srcDevice, dstShape, dstStrides, dstDevice] : members) {
+      Dtypes types{scalarType(srcType), scalarType(dstType)};
+      dtypes_.push_back(types);
+      descriptions.push_back({std::move(plan),
+                              layout(std::move(srcShape), std::move(srcStrides),
+                                     srcDevice, types.source),
+                              layout(std::move(dstShape), std::move(dstStrides),
+                                     dstDevice, types.destination),
+                              parseDirection(direction)});
+    }
+    auto bound = reloc::dispatch::bindDispatchGroup(std::move(descriptions));
+    if (auto *error = std::get_if<reloc::TransferError>(&bound))
+      raise(*error);
+    spec_ = std::get<reloc::dispatch::GroupSpec>(std::move(bound));
   }
 
   reloc::dispatch::GroupRequest prepare(const py::sequence &sources,
                                         const py::sequence &outputs) {
-    count(sources, outputs);
-    std::vector<reloc::dispatch::GroupEntry> entries;
-    entries.reserve(members_.size());
-    for (size_t i = 0; i < members_.size(); ++i) {
-      const auto &member = members_[i];
-      const auto &source = checked(sources[i], member.source, "source");
-      const auto &output =
-          checked(outputs[i], member.destination, "destination");
-      entries.push_back({member.plan, viewOf(source, "source"),
-                         viewOf(output, "destination"), member.direction});
-    }
-    auto prepared = reloc::dispatch::prepareReusableDispatchGroup(entries);
+    auto prepared =
+        reloc::dispatch::makeDispatchSlot(spec_, bindings(sources, outputs));
     if (auto *error = std::get_if<reloc::TransferError>(&prepared))
       raise(*error);
-    auto group = std::get<reloc::dispatch::GroupRequest>(std::move(prepared));
-    group.bindingIdentity = identity_;
     ++constructions_;
-    return group;
+    return std::get<reloc::dispatch::GroupRequest>(std::move(prepared));
   }
 
   void rebind(reloc::dispatch::GroupRequest &group, const py::sequence &sources,
               const py::sequence &outputs) {
-    if (group.bindingIdentity != identity_)
+    if (group.spec != spec_)
       throw py::value_error("group belongs to a different prepared binder");
-    count(sources, outputs);
-    std::vector<reloc::dispatch::GroupBinding> bindings;
-    bindings.reserve(members_.size());
-    for (size_t i = 0; i < members_.size(); ++i)
-      bindings.push_back(
-          {binding(checked(sources[i], members_[i].source, "source")),
-           binding(
-               checked(outputs[i], members_[i].destination, "destination"))});
-    if (auto error = reloc::dispatch::rebindDispatchGroup(group, bindings))
+    if (auto error = reloc::dispatch::rebindDispatchGroup(
+            group, bindings(sources, outputs)))
       raise(*error);
     ++rebinds_;
   }
 
   py::dict stats() const {
     py::dict result;
+    result["bindings"] = 1; // One successful registration per binder.
     result["group_constructions"] = constructions_;
     result["rebinds"] = rebinds_;
-    result["view_descriptors"] = 2 * constructions_ * members_.size();
+    result["view_descriptors"] = 2 * constructions_ * spec_->size();
     return result;
   }
 };
@@ -543,7 +506,7 @@ PYBIND11_MODULE(_pyreloc_torch, m) {
   m.doc() = "libtorch-backed request builders for reloc_torch.fast";
   bindPackedStorage(m);
   py::class_<PreparedTensorGroup>(m, "PreparedTensorGroup")
-      .def(py::init<const std::vector<PreparedMember> &>(), py::arg("members"))
+      .def(py::init<std::vector<PreparedMember>>(), py::arg("members"))
       .def("prepare", &PreparedTensorGroup::prepare, py::arg("sources"),
            py::arg("outputs"))
       .def("rebind", &PreparedTensorGroup::rebind, py::arg("group"),
