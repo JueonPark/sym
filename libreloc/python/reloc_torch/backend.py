@@ -16,7 +16,7 @@ import os
 import threading
 import weakref
 
-from . import compat
+from . import compat, stack_plans
 from .artifact import CompiledRecipe, UnsupportedRecipe
 from .cache import DEFAULT_CAPACITY, REGISTRY, ArtifactCache, artifact_key
 from .diagnostics import Diagnostics
@@ -34,12 +34,7 @@ _UNSPECIFIED_RESOURCES = object()
 
 # The two direct optimizations are independent. Keep the original direct
 # path available for comparisons and preserve staged placement by default.
-_STACK_H2D = {
-    "direct": dict(padding_only=False, specialize=False),
-    "direct_padding": dict(padding_only=True, specialize=False),
-    "direct_geometry": dict(padding_only=False, specialize=True),
-    "direct_geometry_padding": dict(padding_only=True, specialize=True),
-}
+_STACK_H2D = stack_plans.DIRECT_MODES
 
 
 def _tensor_arguments(values):
@@ -99,7 +94,12 @@ class GraphCallable:
                     or compat.dtype_name(source.dtype) != spec.dtype
                     or tuple(source.shape) != tuple(d.value for d in spec.shape)
                     or tuple(source.stride()) != tuple(s.value for s in spec.strides)
-                    or source.storage_offset() != 0):
+                    or source.storage_offset() != 0
+                    or (reason == "stack_source" and (
+                        source.is_neg() or source.is_conj()
+                        or source.untyped_storage().nbytes() < source.nbytes))):
+                if reason == "stack_source":
+                    raise UnsupportedRecipe(reason, name)
                 self._backend.diagnostics.record_fallback(reason)
                 return self.original(*args, **kwargs)
         if self._executor is not None:
@@ -135,6 +135,9 @@ class RelocBackend:
     ``direct_padding`` zeroes only padding, ``direct_geometry`` coalesces
     channel copies and ``direct_geometry_padding`` combines both.
     Other stack layouts keep the original FX graph in this mode.
+    With Inductor, ``stack_plan`` forces one plan ID from ``stack_plans``
+    for a single two-image region. An unavailable choice raises before
+    rewriting the graph. Omit this option to keep normal backend behavior.
     ``compute_backend="inductor"`` passes the rewritten graph through Inductor
     and requires no_grad/inference_mode at capture and execution. Compilation
     errors propagate; CUDA graph capture and training are not supported in this
@@ -150,6 +153,7 @@ class RelocBackend:
         transfer_options=None,
         indexed_h2d=None,
         stack_h2d="staged",
+        stack_plan=None,
         cache_capacity=DEFAULT_CAPACITY,
         importer=None,
         registry=REGISTRY,
@@ -165,6 +169,13 @@ class RelocBackend:
         if stack_h2d not in ("staged", *_STACK_H2D):
             raise ValueError(f"stack_h2d must be one of {('staged', *_STACK_H2D)}")
         self._stack_h2d = stack_h2d
+        if stack_plan is not None:
+            if stack_plan not in stack_plans.PLAN_IDS:
+                raise ValueError(f"stack_plan must be one of {stack_plans.PLAN_IDS}")
+            if compute_backend != "inductor" or stack_h2d != "staged" or consumer_layout:
+                raise ValueError("stack_plan requires compute_backend='inductor', "
+                                 "stack_h2d='staged' and no consumer_layout")
+        self._stack_plan = stack_plan
         if compute_backend not in ("eager", "inductor"):
             raise ValueError("compute_backend must be 'eager' or 'inductor'")
         if inductor_options is not None and compute_backend != "inductor":
@@ -457,6 +468,48 @@ class RelocBackend:
         entry.handle = f"eager/{direction}/{dtype}/rank{src.dim()}"
         return entry
 
+    def stack_plans(self, gm, example_inputs):
+        """Inspect static feasibility without FX edits, handles or CUDA work.
+
+        This may populate the artifact cache. Device availability, concurrent
+        leases and actual allocations are checked at execution.
+        """
+        from dataclasses import replace
+
+        self._require_open()
+        if self._compute_backend != "inductor" or self._stack_h2d != "staged" or self._consumer_layout:
+            raise ValueError("stack_plans requires Inductor without stack_h2d or consumer_layout overrides")
+        report = self.importer(gm, example_inputs)
+        region = stack_plans.stack_region(gm, report.candidates, _region_reason)
+        plans = []
+        for plan in stack_plans.choices(region):
+            try:
+                plan, _, _ = stack_plans.prepare(self, region, plan)
+            except UnsupportedRecipe as error:
+                plan = replace(plan, rejection=error.reason)
+            plans.append(plan)
+        return tuple(plans)
+
+    def _force_stack(self, gm, candidates, example_inputs):
+        region = stack_plans.stack_region(gm, candidates, _region_reason)
+        choices = {p.plan_id: p for p in stack_plans.choices(region)}
+        plan, selected, artifacts = stack_plans.prepare(self, region, choices[self._stack_plan])
+        if plan.rejection:
+            raise UnsupportedRecipe(plan.rejection, plan.plan_id)
+        if selected:
+            import pyreloc
+
+            if not pyreloc.cuda_enabled:
+                raise UnsupportedRecipe("cuda_unavailable", plan.plan_id)
+        # Guard both inputs before entering Inductor. In particular, a bad
+        # second input must never be discovered after the first H2D.
+        inputs = (n for n in gm.graph.nodes if n.op == "placeholder")
+        positions = {n.name: (i, n.target) for i, n in enumerate(inputs)}
+        guards = [(*positions[name], slot.source, "stack_source")
+                  for name, slot in zip(plan.sources, region.recipe.slots, strict=True)]
+        rewritten, registrations, _ = self._rewrite(gm, selected, example_inputs, prepared=artifacts)
+        return rewritten, registrations, guards
+
     def __call__(self, gm, example_inputs):
         self._require_open()
         compat.check_version()
@@ -475,7 +528,10 @@ class RelocBackend:
         report = self.importer(layout_graph, example_inputs)
         for exclusion in report.exclusions:
             self.diagnostics.record_exclusion(exclusion.reason)
-        rewritten, registrations, guards = self._rewrite(layout_graph, report.candidates, example_inputs)
+        if self._stack_plan is None:
+            rewritten, registrations, guards = self._rewrite(layout_graph, report.candidates, example_inputs)
+        else:
+            rewritten, registrations, guards = self._force_stack(layout_graph, report.candidates, example_inputs)
         if self._compute_backend == "inductor":
             try:
                 # Inductor/AOT may mutate their input graph. Keep both our
@@ -498,7 +554,7 @@ class RelocBackend:
         return GraphCallable(gm, rewritten, registrations,
                              backend=self if guards or layout_graph is not gm else None, guards=guards)
 
-    def _rewrite(self, gm, candidates, example_inputs=None):
+    def _rewrite(self, gm, candidates, example_inputs=None, *, prepared=None):
         from torch.fx import GraphModule
 
         if not candidates:
@@ -535,7 +591,9 @@ class RelocBackend:
                 self.diagnostics.record_exclusion(reason)
                 continue
             try:
-                if (self._d2h_shadow or self._d2h_admission) and isinstance(candidate.recipe, D2HByteRecipe):
+                if prepared is not None:
+                    compiled = prepared[candidate.tail]
+                elif (self._d2h_shadow or self._d2h_admission) and isinstance(candidate.recipe, D2HByteRecipe):
                     compiled, cache = self.compile_recipe(candidate.recipe, _with_status=True)
                 else:
                     compiled = self.compile_recipe(candidate.recipe)
@@ -612,6 +670,7 @@ class RelocBackend:
                 indexed=candidate.index is not None,
             )
             entry.fx_region = True
+            entry.forced_plan = self._stack_plan
             entry.row_upload = getattr(candidate, "row_upload", None)
             with self._lock:
                 self._require_open()

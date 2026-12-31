@@ -327,6 +327,63 @@ reports the most recent copy modes in operand order, number of copy
 calls, ordered fill modes and initialized bytes. See the
 [DETR comparison](../bench/issue430/GEOMETRY.md) for measured trade-offs.
 
+### Inspect or force a padded stack plan
+
+For a graph with a single eligible two-image stack, use
+`RelocBackend(compute_backend="inductor")` to inspect all seven plans before
+editing FX. The IDs match the [DETR controls](../bench/issue430/SEARCH.md).
+The first row delegates the whole region to Inductor through the Sym backend.
+
+| `stack_plan` ID | FX retained inside the region | H2D payload | Explicit device temporaries |
+|---|---|---|---|
+| `detr.v1/keep_fx` | Original uploads, pads and stack | Compact | Two compact images |
+| `detr.v1/separate_transfers` | Stack | Padded | Two padded images |
+| `detr.v1/stack_transfer` | None | Padded | None |
+| `detr.v1/direct_stack` | None | Compact, C1 | None |
+| `detr.v1/direct_padding` | None | Compact, C2 | None |
+| `detr.v1/direct_geometry` | None | Compact, C3 | None |
+| `detr.v1/direct_geometry_padding` | None | Compact, C2 + C3 | None |
+
+Using `batch` from the example above, the following code inspects the choices
+and explicitly keeps both pads and the join visible to Inductor.
+
+```python
+inputs = (torch.randn(3, 5, 4), torch.randn(3, 3, 7))
+backend = RelocBackend(compute_backend="inductor", stack_plan="detr.v1/keep_fx")
+try:
+    with torch.inference_mode():
+        for plan in backend.stack_plans(torch.fx.symbolic_trace(batch), inputs):
+            print(plan.plan_id, plan.wire_bytes, plan.staging_bytes, plan.rejection)
+        run = torch.compile(batch, backend=backend, fullgraph=True, dynamic=False)
+        result = run(*inputs)
+        assert backend.stats()["live_handles"] == 0
+finally:
+    backend.close()
+```
+
+Inspection can populate the compiler cache. It registers no handles and
+submits no transfers. Execution alone binds just the requested plan.
+`keep_fx` needs no Sym compilation. Omitting `stack_plan` preserves the
+existing default and the `stack_h2d` controls. Use the default `stack_h2d`
+setting and disable consumer layout rewriting when forcing a plan.
+The separate transfer plan also requires placement policies and prepared
+execution to be off so that neither can redirect an individual upload.
+
+`wire_bytes`, `staging_bytes` and `cacheable_bytes` follow stack operand
+order. Each staged transfer needs a ring of the reported minimum capacity.
+The native cache rounds each slot even for a ring too large to retain.
+The two blocking uploads can reuse a ring or evict one between calls.
+Both must individually fit the live limit before either can start.
+`device_scratch_bytes` counts explicit intermediates separately from the
+fresh `output_bytes`. Actual peak usage also depends on Inductor fusion,
+workspace, allocator reuse and previously retained buffers.
+
+All plans use the caller's current CUDA stream. Sym uploads block until
+complete. Inductor controls completion of any remaining FX work. A static
+rejection is reported in `plan.rejection`. An invalid forced choice raises
+without substituting another plan. Runtime device and allocation failures
+can still occur. No transfer is retried after submission.
+
 ## Integer and boolean layout transfers
 
 ```python

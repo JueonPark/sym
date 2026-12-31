@@ -60,6 +60,7 @@ from ._pyreloc import (  # noqa: F401
     estimate,
     execute_dispatch,
     execute_transfer,
+    h2d_staging_bytes,
     h2d,
     load_calibration,
     load_plan,

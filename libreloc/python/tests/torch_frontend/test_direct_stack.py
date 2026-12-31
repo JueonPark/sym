@@ -243,3 +243,242 @@ def test_invalid_second_source_and_no_retry_after_dispatch(cuda_device, monkeypa
         assert backend.stats()["runtime_executions"] == 1
     finally:
         backend.close()
+
+
+# The stable IDs also identify the corresponding controls in bench/issue430.
+KEEP, SEPARATE, STACK, *DIRECT = (
+    "detr.v1/keep_fx", "detr.v1/separate_transfers", "detr.v1/stack_transfer",
+    "detr.v1/direct_stack", "detr.v1/direct_padding", "detr.v1/direct_geometry",
+    "detr.v1/direct_geometry_padding",
+)
+PLANS = (KEEP, SEPARATE, STACK, *DIRECT)
+
+
+@pytest.mark.parametrize("fn", [pair, reverse, equal])
+def test_stack_plans_before_rewrite(compiler, fn):
+    args = images(fn)
+    gm = torch.fx.symbolic_trace(fn)
+    original = str(gm.graph)
+    backend = RelocBackend(compiler=compiler, compute_backend="inductor")
+    try:
+        plans = backend.stack_plans(gm, args)
+        assert tuple(p.plan_id for p in plans) == PLANS
+        keep, separate, combined, *direct = plans
+        assert keep.retained_fx == tuple(n.name for n in gm.graph.nodes if n.op == "call_function"
+                                         or n.op == "call_method")
+        assert separate.retained_fx == ("stack",)
+        assert all(not p.retained_fx for p in (combined, *direct))
+        order = args[::-1] if fn is reverse else args
+        compact = tuple(t.nbytes for t in order)
+        for p in plans:
+            assert p.rejection is None
+            assert p.sources == (("b", "a") if fn is reverse else ("a", "b"))
+            assert p.output_bytes == 840
+            assert p.stream == "current_cuda_stream"
+            staged = p in (separate, combined)
+            assert p.wire_bytes == ((420, 420) if staged else compact)
+            assert p.staging_bytes == ((256 << 10,)*2 if staged else (0, 0))
+            assert p.cacheable_bytes == p.staging_bytes
+        assert keep.device_scratch_bytes == sum(compact)
+        assert separate.device_scratch_bytes == 840
+        assert all(not p.device_scratch_bytes for p in (combined, *direct))
+        for plan, mode in zip(direct, MODES, strict=True):
+            expected = expected_plan(fn, mode)
+            assert plan.copy_modes == tuple(expected["copy_modes"])
+            assert plan.fill_modes == tuple(expected["fill_modes"])
+            assert plan.zero_bytes == expected["zero_bytes"]
+        assert str(gm.graph) == original
+        assert not backend.stats()["live_handles"] and not backend.stats()["runtime_executions"]
+    finally:
+        backend.close()
+
+
+def test_stack_force_requires_one_verified_region(compiler):
+    with pytest.raises(ValueError, match="stack_plan"):
+        RelocBackend(compute_backend="inductor", stack_plan="unknown")
+    with pytest.raises(ValueError, match="stack_h2d"):
+        RelocBackend(compute_backend="inductor", stack_plan=KEEP, stack_h2d="direct")
+    with pytest.raises(ValueError, match="inductor"):
+        RelocBackend(stack_plan=KEEP)
+
+    def escaping(a, b):
+        x = a.to("cuda:0")
+        return torch.stack([x, b.to("cuda:0")]), x
+
+    backend = RelocBackend(compiler=compiler, compute_backend="inductor", stack_plan=DIRECT[0])
+    try:
+        with torch.inference_mode(), pytest.raises(UnsupportedRecipe, match="stack_region"):
+            backend(torch.fx.symbolic_trace(escaping), images(equal))
+
+        def left(a, b):
+            return torch.stack([pad(a.to("cuda:0"), (3, 0)), b.to("cuda:0")])
+
+        gm = torch.fx.symbolic_trace(left)
+        a, b = images(equal)
+        args = (a[:, :, :4].contiguous(), b)
+        plans = backend.stack_plans(gm, args)
+        assert [p.rejection for p in plans] == [None]*3 + ["direct_stack_layout"]*4
+        with torch.inference_mode(), pytest.raises(UnsupportedRecipe, match="direct_stack_layout"):
+            backend(gm, args)
+        assert not backend.stats()["live_handles"] and not backend.stats()["inductor_compiles"]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("choice", [SEPARATE, STACK])
+def test_stack_budget_checks_both_rings_before_submission(compiler, choice):
+    from reloc_torch import TransferResources
+
+    # COCO pair 0. Padding width and padding height produce different
+    # coalesced outer rows, despite equal padded slot sizes.
+    def original(a, b):
+        return torch.stack([pad(a.to("cuda:0"), (0, 821, 0, 0)),
+                            pad(b.to("cuda:0"), (0, 0, 0, 1002))])
+
+    gm = torch.fx.symbolic_trace(original)
+    args = (torch.empty(3, 1333, 512), torch.empty(3, 331, 1333))
+    with TransferResources(max_live_staging_bytes=18 << 20, max_retained_bytes=0) as resources:
+        backend = RelocBackend(compiler=compiler, compute_backend="inductor", stack_plan=choice,
+                               transfer_resources=resources)
+        try:
+            keep, separate, combined, *direct = backend.stack_plans(gm, args)
+            assert sum(keep.wire_bytes) == 13_484_628
+            assert all(p.rejection is None for p in (keep, *direct))
+            for p in (separate, combined):
+                assert p.staging_bytes[0] <= 18 << 20 < p.staging_bytes[1]
+                assert p.cacheable_bytes == (0, 0)
+                assert p.rejection == "resource_limit"
+            with torch.inference_mode(), pytest.raises(UnsupportedRecipe, match="resource_limit"):
+                backend(gm, args)
+            assert not resources.stats()["requests"]
+            assert not backend.stats()["live_handles"]
+        finally:
+            backend.close()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("fn", [pair, reverse, equal])
+@pytest.mark.parametrize("choice", PLANS)
+def test_force_stack_once(cuda_device, fn, choice):
+    from reloc_torch.compat import fx_kind
+
+    backend = RelocBackend(compute_backend="inductor", stack_plan=choice)
+    captures = []
+
+    def capture(gm, example_inputs):
+        run = backend(gm, example_inputs)
+        captures.append(run)
+        return run
+
+    try:
+        with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+            a, b = images(fn)
+            if fn is reverse:
+                a, b = a.pin_memory(), b.pin_memory()
+            run = torch.compile(fn, backend=capture, fullgraph=True, dynamic=False)
+            first = run(a, b)
+            expected = fn(a, b)
+            a.add_(4)
+            b.sub_(3)
+            second = run(a, b)
+            assert first.data_ptr() != second.data_ptr()
+            for actual, ref in ((first, expected), (second, fn(a, b))):
+                assert actual.device == ref.device and actual.stride() == ref.stride()
+                assert torch.equal(actual.view(torch.int32), ref.view(torch.int32))
+        captured, = captures
+        count = 0 if choice == KEEP else 2 if choice == SEPARATE else 1
+        assert len(captured.handles) == count
+        kinds = [fx_kind(n) for n in captured.rewritten.graph.nodes]
+        assert kinds.count("stack") == int(choice in (KEEP, SEPARATE))
+        assert kinds.count("pad") == (2 if choice == KEEP and fn is not equal else 0)
+        stats = backend.stats()
+        assert stats["inductor_executions"] == 2
+        assert stats["runtime_executions"] == 2*count and not stats["fallbacks"]
+        if choice == KEEP:
+            assert captured.original is captured.rewritten and not stats["plan_compiles"]
+        elif choice in DIRECT:
+            assert stats["direct_stack_last"] == expected_plan(fn, MODES[DIRECT.index(choice)])
+        else:
+            assert sum(stats["staging_decisions"].values()) == 4
+    finally:
+        backend.close()
+
+
+def test_staging_uses_configured_ring_and_worker_limits(compiler):
+    from reloc_torch import TransferResources
+
+    gm = torch.fx.symbolic_trace(pair)
+    with TransferResources(max_background_workers=0) as resources:
+        backend = RelocBackend(compiler=compiler, compute_backend="inductor", transfer_resources=resources,
+                               transfer_options={"gather_threads": 2})
+        try:
+            plans = backend.stack_plans(gm, images(pair))
+            assert [p.rejection for p in plans] == [None, "resource_limit", "resource_limit"] + [None]*4
+        finally:
+            backend.close()
+    backend = RelocBackend(compiler=compiler, compute_backend="inductor", transfer_resources=None)
+    try:
+        _, separate, combined, *_ = backend.stack_plans(gm, images(pair))
+        for p in (separate, combined):
+            assert p.staging_bytes == (420, 420) and p.cacheable_bytes == (0, 0)
+    finally:
+        backend.close()
+
+
+def test_stack_plans_do_not_route_through_prepared_execution(compiler):
+    backend = RelocBackend(compiler=compiler, compute_backend="inductor", prepared_execution=True)
+    try:
+        plans = backend.stack_plans(torch.fx.symbolic_trace(pair), images(pair))
+        assert [p.rejection for p in plans] == [None, "stack_placement"] + [None]*5
+    finally:
+        backend.close()
+
+
+def test_stack_guard_checks_both_storage_spans_before_inductor(monkeypatch):
+    from reloc_torch import compat
+
+    called = []
+    monkeypatch.setattr(compat, "compile_inductor", lambda *args: lambda *xs: called.append(xs))
+    backend = RelocBackend(compute_backend="inductor", stack_plan=KEEP)
+    try:
+        with torch.inference_mode():
+            a, b = images(pair)
+            run = backend(torch.fx.symbolic_trace(pair), (a, b))
+            b.untyped_storage().resize_(b.nbytes - 4)
+            with pytest.raises(UnsupportedRecipe, match="stack_source"):
+                run(a, b)
+            assert not called
+    finally:
+        backend.close()
+
+
+@pytest.mark.gpu
+def test_forced_separate_never_substitutes_a_transfer(cuda_device, monkeypatch):
+    from reloc_torch import compat
+
+    # Exercise the actual custom ops with a deterministic order and inject
+    # an adapter failure after the first image has completed.
+    monkeypatch.setattr(compat, "compile_inductor", lambda graph, inputs, options: graph)
+    backend = RelocBackend(compute_backend="inductor", stack_plan=SEPARATE)
+    try:
+        with torch.inference_mode():
+            a, b = images(pair)
+            run = backend(torch.fx.symbolic_trace(pair), (a, b))
+            bad = b.transpose(1, 2).contiguous().transpose(1, 2)
+            with pytest.raises(UnsupportedRecipe, match="stack_source"):
+                run(a, bad)
+            assert backend.stats()["runtime_executions"] == 0
+            preflight = backend.runtime.preflight
+
+            def reject_second(compiled, src, *args, **kwargs):
+                if src is b:
+                    raise UnsupportedRecipe("second_upload", "injected failure")
+                return preflight(compiled, src, *args, **kwargs)
+
+            monkeypatch.setattr(backend.runtime, "preflight", reject_second)
+            with pytest.raises(UnsupportedRecipe, match="second_upload"):
+                run(a, b)
+            assert backend.stats()["runtime_executions"] == 1
+            assert not backend.stats()["fallbacks"]
+    finally:
+        backend.close()
