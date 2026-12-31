@@ -97,6 +97,11 @@ public:
   bindPaddedStack(const std::vector<int64_t> &offsets, bool paddingOnly = false,
                   bool specialize = false) const;
 
+  /// Upload two unpadded FP32 CHW inputs to one flat buffer. The caller
+  /// keeps the original pad maps and join in its compute graph.
+  std::variant<PlacementLayout, BindError>
+  bindCompactStack(const std::vector<int64_t> &offsets) const;
+
   /// A blocking transfer consumes a single untyped, unpadded result.
   /// Always pair its layout with the displaced view returned by bindSource.
   const BoundPlan *transferLayout() const;

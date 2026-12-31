@@ -64,6 +64,21 @@ class PlacementArtifact:
     concat: object = None
     copies: object = None
     direct_stack: object = None
+    compact_stack: object = None
+
+    def with_compact_stack(self):
+        import pyreloc
+        from .artifact import UnsupportedRecipe
+
+        try:
+            layout = self.window._program.bind_compact_stack(self.offsets)
+        except pyreloc.BindError as error:
+            raise UnsupportedRecipe("compact_stack_layout", str(error)) from error
+        return replace(self, compact_stack=layout)
+
+    @property
+    def compact_shape(self):
+        return (self.compact_stack.pitch // self.layouts[0].element_size,)
 
     def with_direct_stack(self, *, padding_only=False, specialize=False):
         """Bind only after the stack plan, offsets and pad maps are admitted."""

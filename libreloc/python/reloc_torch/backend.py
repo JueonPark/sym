@@ -138,6 +138,8 @@ class RelocBackend:
     With Inductor, ``stack_plan`` forces one plan ID from ``stack_plans``
     for a single two-image region. An unavailable choice raises before
     rewriting the graph. Omit this option to keep normal backend behavior.
+    ``stack_scratch_bytes`` bounds the compact CUDA backing for the
+    ``detr.v1/compact_inductor`` plan separately from the final output.
     ``compute_backend="inductor"`` passes the rewritten graph through Inductor
     and requires no_grad/inference_mode at capture and execution. Compilation
     errors propagate; CUDA graph capture and training are not supported in this
@@ -154,6 +156,7 @@ class RelocBackend:
         indexed_h2d=None,
         stack_h2d="staged",
         stack_plan=None,
+        stack_scratch_bytes=32 << 20,
         cache_capacity=DEFAULT_CAPACITY,
         importer=None,
         registry=REGISTRY,
@@ -176,6 +179,9 @@ class RelocBackend:
                 raise ValueError("stack_plan requires compute_backend='inductor', "
                                  "stack_h2d='staged' and no consumer_layout")
         self._stack_plan = stack_plan
+        if type(stack_scratch_bytes) is not int or stack_scratch_bytes < 0:
+            raise ValueError("stack_scratch_bytes must be a nonnegative integer")
+        self._stack_scratch_bytes = stack_scratch_bytes
         if compute_backend not in ("eager", "inductor"):
             raise ValueError("compute_backend must be 'eager' or 'inductor'")
         if inductor_options is not None and compute_backend != "inductor":
@@ -681,6 +687,11 @@ class RelocBackend:
                     entry.row_uploads = self._row_uploads
                 registration = self._registry.register(entry)
                 self._live[registration] = entry
+            if isinstance(candidate.recipe, StackRecipe) and compiled.compact_stack is not None:
+                _insert_compact_stack(graph, nodes, candidate, compiled, registration.handle)
+                registrations.append(registration)
+                replaced += 1
+                continue
             if isinstance(candidate.recipe, SplitRecipe):
                 _insert_split(graph, root, members, compiled.recipe, registration.handle, device)
                 registrations.append(registration)
@@ -774,6 +785,28 @@ def _region_reason(nodes, candidate):
     if any(user not in member_set for member in members[:-1] for user in member.users):
         return "escaping_intermediate"
     return None
+
+
+def _insert_compact_stack(graph, nodes, candidate, compiled, handle):
+    """Replace just the two uploads. Preserve both original pads and the join."""
+    import torch
+    from .ops import COMPACT_STACK_OP
+
+    parts = candidate.stack_parts
+    sources = [nodes[part.source] for part in parts]
+    # The first transfer in FX need not be the first operand of the stack.
+    with graph.inserting_before(nodes[candidate.members[0]]):
+        backing = graph.call_function(COMPACT_STACK_OP,
+                                      (sources, handle, list(compiled.compact_shape), candidate.device))
+        for part, offset in zip(parts, compiled.compact_stack.offsets, strict=True):
+            spec = part.recipe.source
+            shape = [d.value for d in spec.shape]
+            strides = [s.value for s in spec.strides]
+            image = graph.call_function(torch.ops.aten.as_strided.default,
+                                        (backing, shape, strides, offset // compiled.layouts[0].element_size))
+            nodes[part.members[0]].replace_all_uses_with(image)
+    for part in parts:
+        graph.erase_node(nodes[part.members[0]])
 
 
 def _insert_broadcast(graph, root, members, compiled, handle, device):

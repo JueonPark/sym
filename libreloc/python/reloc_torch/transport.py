@@ -306,12 +306,14 @@ def execute_placement(entry, sources, out_shape, device):
     kind = recipe.kind if isinstance(recipe, RepeatedReadRecipe) else "unbind"
     spec = recipe.source if packed else recipe.destination
     inputs = (spec,) if packed else tuple(slot.source for slot in recipe.slots)
-    direct = artifact.layout if packed else artifact.direct_stack or artifact.concat
-    shape = tuple(d.value for d in spec.shape)
+    compact = not packed and artifact.compact_stack is not None
+    direct = artifact.layout if packed else artifact.compact_stack or artifact.direct_stack or artifact.concat
+    shape = artifact.compact_shape if compact else tuple(d.value for d in spec.shape)
     if (len(sources) != len(inputs) or tuple(out_shape) != shape or
             device.type != "cuda"):
         raise RuntimeError("placement signature mismatch")
-    promised = ConcreteDescriptor(shape, tuple(s.value for s in spec.strides), spec.dtype, device)
+    strides = (1,) if compact else tuple(s.value for s in spec.strides)
+    promised = ConcreteDescriptor(shape, strides, spec.dtype, device)
     with suspend_interception():
         for source, desc in zip(sources, inputs):
             reason = source_reason(source)
@@ -335,6 +337,9 @@ def execute_placement(entry, sources, out_shape, device):
             if packed:
                 entry.diagnostics.increment(kind + "_transfers")
                 entry.diagnostics.increment(kind + "_payload_bytes", out.nbytes)
+            elif compact:
+                entry.diagnostics.increment("compact_stack_payload_bytes", out.nbytes)
+                entry.diagnostics.increment("compact_stack_copy_calls", len(sources))
             elif artifact.direct_stack is not None:
                 entry.diagnostics.record_direct_stack(sum(src.nbytes for src in sources), direct.stack_plan)
             entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
