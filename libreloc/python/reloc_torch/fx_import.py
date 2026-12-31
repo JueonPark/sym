@@ -63,6 +63,9 @@ class Candidate:
     index: str | None = None
     # The original upload sites determine the producer and completion contract.
     row_upload: str | None = None
+    # Preserve the checked transfer regions in stack operand order. A physical
+    # plan may keep the join in FX without rediscovering its producers.
+    stack_parts: tuple["Candidate", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -776,7 +779,8 @@ def _placement_candidate(gm, nodes, originals, join, tails):
     recipe = ConcatRecipe(slots, target, axis) if concat else StackRecipe(slots, target)
     return Candidate(first.source, join.name, tuple(n.name for n in members), recipe, (), (),
                      GraphModule(gm, graph), device=first.device,
-                     parameters=tuple(p.source for p in parts[1:]))
+                     parameters=tuple(p.source for p in parts[1:]),
+                     stack_parts=() if concat else tuple(parts))
 
 
 def _copy_origin(index, dst, src):

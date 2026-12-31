@@ -1,6 +1,8 @@
 #include "TransferResourcePolicy.h"
+#include "ChunkGeometry.h"
 #include "reloc/GatherPool.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <limits>
@@ -143,3 +145,26 @@ describeCachedTransfer(const TransferRequest &request,
   return result;
 }
 } // namespace reloc::detail
+
+namespace reloc {
+std::variant<size_t, TransferError> h2dStagingBytes(const BoundPlan &bound,
+                                                    int nBuffers, bool cached) {
+  if (nBuffers < 1 || bound.typed || bound.extents.empty())
+    return TransferError{"invalid_options",
+                         "expected a bound layout and a positive buffer count"};
+  const auto geometry = detail::chunkGeometry(bound, nBuffers, 0);
+  size_t capacity = geometry.maxChunkBytes;
+  if (cached) {
+    auto rounded = detail::roundStagingCapacity(capacity);
+    if (auto *error = std::get_if<TransferError>(&rounded))
+      return *error;
+    capacity = std::get<size_t>(rounded);
+  }
+  size_t bytes;
+  if (!capacity ||
+      __builtin_mul_overflow(
+          capacity, std::min<size_t>(nBuffers, geometry.count()), &bytes))
+    return TransferError{"integer_overflow", "staging ring overflows"};
+  return bytes;
+}
+} // namespace reloc

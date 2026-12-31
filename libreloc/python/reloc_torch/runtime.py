@@ -114,6 +114,7 @@ class ExecutionEntry:
         self._closed = False
         self._closed_event = closed_event
         self.fx_region = False
+        self.forced_plan = None
         self.fallback_calls = 0
         self._lock = threading.Lock()
 
@@ -607,6 +608,8 @@ def _derived_symbols(entry, src):
 
 
 def _fallback(entry, src, symbols, reason, promised=None, parameters=()):
+    if entry.forced_plan is not None:
+        raise UnsupportedRecipe(reason, entry.forced_plan)
     if symbols is None:
         # Symbol values only matter for the original region's scalar
         # placeholders; eager identity entries have none.

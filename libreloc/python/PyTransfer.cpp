@@ -365,6 +365,19 @@ void registerTransferBindings(py::module_ &m) {
         return r.native.destination;
       });
 
+  m.def(
+      "h2d_staging_bytes",
+      [](const reloc::BoundPlan &bound, int buffers, bool cached) {
+        auto result = reloc::h2dStagingBytes(bound, buffers, cached);
+        if (auto *error = std::get_if<reloc::TransferError>(&result))
+          raise(*error);
+        return std::get<size_t>(result);
+      },
+      py::arg("bound"), py::kw_only(), py::arg("n_buffers") = 4,
+      py::arg("cached") = true,
+      "Minimum live staging bytes for a bound H2D layout without allocating a "
+      "ring.");
+
   py::class_<reloc::TransferResourceCache,
              std::shared_ptr<reloc::TransferResourceCache>>(
       m, "TransferResourceCache",

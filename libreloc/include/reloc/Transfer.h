@@ -118,6 +118,12 @@ struct StagingDecision {
   std::string reason;
 };
 
+/// Minimum live bytes for one blocking layout H2D ring, before allocation.
+/// Requires a successfully bound layout plan. A resource cache rounds each
+/// slot even when the ring will be ephemeral. Excludes already retained rings.
+std::variant<size_t, TransferError> h2dStagingBytes(const BoundPlan &bound,
+                                                    int nBuffers, bool cached);
+
 struct TransferOptions {
   int nBuffers = 4;             // pinned staging ring size (H2D)
   size_t chunkSizeOverride = 0; // 0 = heuristic
