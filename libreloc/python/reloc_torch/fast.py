@@ -1307,8 +1307,9 @@ class FastWeights:
             self.owner._check_open()
             names = tuple(names)
             items = []
-            # fast_entries releases its snapshot lock before any eviction waits.
-            for name, (template, source) in zip(names, self.weights.fast_entries(names)):
+            # Resolve all revisions under one snapshot lock. Release it before
+            # eviction waits and keep the packed sources private to submission.
+            for name, (template, source) in zip(names, self.weights._submission_entries(names)):
                 entry = self._entries.get(name)
                 if entry is None or entry[1] is not source:
                     if entry is not None:

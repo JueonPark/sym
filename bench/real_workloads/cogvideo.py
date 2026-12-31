@@ -35,7 +35,7 @@ class WeightWindow:
 
 def layer_sources(torch, block, index, weights, device):
     """Snapshot the actual Linear weights, leaving shared small tensors resident."""
-    shapes, scales = {}, {}
+    shapes, scales, packed = {}, {}, []
     for path, child in block.named_modules():
         if not isinstance(child, torch.nn.Linear):
             continue
@@ -46,6 +46,8 @@ def layer_sources(torch, block, index, weights, device):
         name = f"{path}.weight"
         key = f"{index}.{name}"
         weights.prepare(key, codes.t().contiguous(), scale.contiguous())
+        # Pin the same [out, in] codes once for the independent Torch control.
+        packed.append(codes.contiguous().pin_memory())
         shapes[name] = key
         scales[key] = scale.pin_memory()
     if not shapes:
@@ -59,15 +61,15 @@ def layer_sources(torch, block, index, weights, device):
         parent, _, leaf = name.rpartition(".")
         module = block.get_submodule(parent) if parent else block
         setattr(module, leaf, buffer.to(device))
-    return shapes, scales
+    return shapes, scales, tuple(packed)
 
 
 def install_blocks(torch, pipe, weights, fast_weights, device, mode):
     class OffloadedBlock(torch.nn.Module):
-        def __init__(self, block, names, keys, scales):
+        def __init__(self, block, names, keys, scales, codes):
             super().__init__()
             self.block, self.names, self.keys, self.scales = block, names, keys, scales
-            self.codes = tuple(source for _, source in weights.fast_entries(keys))
+            self.codes = codes
 
         def forward(self, *args, **kwargs):
             window = mode["window"]
@@ -89,11 +91,14 @@ def install_blocks(torch, pipe, weights, fast_weights, device, mode):
     for name, module in transformer.named_children():
         if name != "transformer_blocks":
             module.to(device)
+    control_bytes = 0
     for index, block in enumerate(transformer.transformer_blocks):
-        mapping, scales = layer_sources(torch, block, index, weights, device)
+        mapping, scales, codes = layer_sources(torch, block, index, weights, device)
+        control_bytes += sum(t.nbytes for t in (*codes, *scales.values()))
         transformer.transformer_blocks[index] = OffloadedBlock(
-            block, tuple(mapping), tuple(mapping.values()), scales,
+            block, tuple(mapping), tuple(mapping.values()), scales, codes,
         )
+    return control_bytes
 
 
 def main():
@@ -151,7 +156,7 @@ def main():
         pipe.vae.to(device)
         pipe.vae.enable_tiling()
         pipe.vae.enable_slicing()
-        install_blocks(torch, pipe, weights, FastWeights(owner, weights), device, mode)
+        control_bytes = install_blocks(torch, pipe, weights, FastWeights(owner, weights), device, mode)
         # The standalone runner is finished with the text encoder. Return
         # idle segments once, before either arm validates or times a request.
         reserved_before = torch.cuda.memory_reserved(device)
@@ -191,6 +196,7 @@ def main():
         save_report(torch, device, args, model=MODEL, diffusers=diffusers.__version__, prompts=prompts,
                     scope="prompt embeddings to decoded video, no file encoding",
                     precision="per-output-row INT8 wire, float32 dequantize, FP16 compute",
+                    torch_control_pinned_bytes=control_bytes, sym_pinned_bytes=weights.stats()["pinned_bytes"],
                     encoder_cache_release_ms=release_ms, reserved_before_release_bytes=reserved_before,
                     reserved_after_release_bytes=reserved_after,
                     preparation_ms=preparation_ms, sym_stats=owner.stats(), measurements=rows)
