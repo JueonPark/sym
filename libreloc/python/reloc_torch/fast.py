@@ -706,6 +706,7 @@ class FastTransfers:
         self._prepared_cache = OrderedDict()
         self._prepared_handles = WeakSet()
         self._wire_restores = WeakSet()
+        self._kv_requests = WeakSet()
         self._prepared_counts = dict(handles_created=0, cache_hits=0, cache_misses=0, evictions=0,
                                      bindings=0, group_constructions=0, rebinds=0, view_descriptors=0)
         self.gather_threads, self.pinning, self.n_buffers = gather_threads, pinning, n_buffers
@@ -770,7 +771,7 @@ class FastTransfers:
             self._registrations.clear()
             error = None
             try:
-                for handle in (*tuple(self._wire_restores), *tuple(self._prepared_handles)):
+                for handle in (*tuple(self._kv_requests), *tuple(self._wire_restores), *tuple(self._prepared_handles)):
                     try:
                         handle.close()
                     except BaseException as exc:
@@ -1171,6 +1172,7 @@ class KVCacheSwap:
         self._programs = {}
         self._inflight = deque()
         self._wire_restore = None
+        self._requests = WeakSet()
 
     def _program(self, recipe, tensor):
         key = (recipe is self._evict_recipe, tensor.shape)
@@ -1243,7 +1245,20 @@ class KVCacheSwap:
                 self.owner._wire_restores.add(self._wire_restore)
             return self._wire_restore.restore(stored)
 
+    def layerwise(self, prefix, *, group_layers=1, max_new_tokens, max_pinned_bytes=4 << 30, prefetch=True):
+        """Prepare one append-only request over a ready, immutable pinned KV prefix."""
+        from .layerwise_kv import LayerwiseKV
+        self.owner._check_process()
+        with self.owner._lock:
+            self.owner._check_open()
+            request = LayerwiseKV(self, prefix, group_layers, max_new_tokens, max_pinned_bytes, prefetch)
+            self.owner._kv_requests.add(request)
+            self._requests.add(request)
+            return request
+
     def drain(self):
+        for request in tuple(self._requests):
+            request.drain()
         self._retire(block=True)
         if self._wire_restore is not None:
             self._wire_restore.drain()
