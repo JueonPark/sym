@@ -25,3 +25,7 @@ bench/results/*_cuda_gpu_trace.csv
 /bench-rtrack
 /bench-cpu-rooflines
 /calibration.json
+
+# Generated compact placement measurements are published in the Artifacts Wiki.
+/bench/issue459/*.csv
+/bench/issue459/*.json
