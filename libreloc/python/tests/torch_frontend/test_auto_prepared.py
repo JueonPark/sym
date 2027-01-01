@@ -143,6 +143,7 @@ def test_same_address_parameter_revision_changes_row_legality(compiler, cuda_dev
             exact(out, expected)
         stats = owner.stats()['prepared_execution']
         assert stats['preparations'] == 2 and stats['cache_hits'] == 2
+        assert stats['native']['prepared_groups']['bindings'] == 2
         assert stats['parameter_snapshots'] == 4
         assert len(stats['native']['dispatches']) == 2
         assert stats['retained_parameter_bytes'] == 2 * 11 * 8
@@ -717,3 +718,29 @@ def test_shared_rows_separate_growth_reuse_and_reset(compiler, cuda_device):
             assert transfer(large)['resource_state'] == 'cold'
         finally:
             owner.close()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize('capacity, bindings, hits, evictions', [(2, 2, 1, 0), (1, 3, 0, 2)])
+def test_symbolic_group_binds_once_per_resident_signature(
+        compiler, cuda_device, capacity, bindings, hits, evictions):
+    owner = backend(compiler, prepared_execution=policy(max_entries=capacity))
+    try:
+        run = torch.compile(cast, backend=owner, dynamic=True, fullgraph=True)
+        held = []
+        with torch.no_grad():
+            for n in (17, 19, 17):
+                x = torch.randn(7, n, 9)
+                held.append((run(x), cast(x)))
+        for actual, expected in held:
+            exact(actual, expected)
+        stats = owner.stats()
+        prepared = stats['prepared_execution']
+        groups = prepared['native']['prepared_groups']
+        assert stats['plan_compiles'] == 1
+        assert groups['bindings'] == prepared['preparations'] == bindings
+        assert groups['group_constructions'] == bindings
+        assert groups['rebinds'] == prepared['cache_hits'] == hits
+        assert prepared['evictions'] == evictions
+    finally:
+        owner.close()

@@ -1,0 +1,37 @@
+group,path,metric,unit,before,after,latency_change_pct,outcome
+Small,Prepared,Setup,µs,2765.459,2953.4995,6.799613,degradation
+Small,Prepared,Bind,µs,174.876,163.794,-6.337062,improvement
+Small,Prepared,First,µs,7122.366,7407.318,4.000805,degradation
+Small,Prepared,Submit p50,µs,115.86025,97.113,-16.180916,improvement
+Small,Prepared,Submit p95,µs,195.984,161.4475,-17.622102,improvement
+Small,Prepared,Completed p50,µs,147.84725,122.2315,-17.325821,improvement
+Small,Prepared,Completed p95,µs,266.374,189.51,-28.855669,improvement
+Decode,Prepared,Setup,µs,3861.3755,4002.4735,3.654086,degradation
+Decode,Prepared,Bind,µs,8301.835,8501.9815,2.410871,degradation
+Decode,Prepared,First,µs,9911.452,11075.653,11.746019,degradation
+Decode,Prepared,Submit p50,µs,187.7365,196.75775,4.805272,degradation
+Decode,Prepared,Submit p95,µs,221.8765,457.0845,106.008523,degradation
+Decode,Prepared,Completed p50,µs,904.24025,935.0795,3.410515,degradation
+Decode,Prepared,Completed p95,µs,1061.866,1083.0135,1.991541,degradation
+Small,Direct,Setup,µs,3086.8775,3140.5825,1.739784,degradation
+Small,Direct,Bind,µs,165.6365,158.0175,-4.599832,improvement
+Small,Direct,First,µs,1175.2935,1021.944,-13.047762,improvement
+Small,Direct,Submit p50,µs,160.26075,159.721,-0.336795,improvement
+Small,Direct,Submit p95,µs,216.875,213.537,-1.539135,improvement
+Small,Direct,Completed p50,µs,232.9165,268.19075,15.14459,degradation
+Small,Direct,Completed p95,µs,380.7045,347.952,-8.603129,improvement
+Decode,Direct,Setup,µs,3379.4255,3896.4605,15.299494,degradation
+Decode,Direct,Bind,µs,15124.3275,14572.784,-3.646731,improvement
+Decode,Direct,First,µs,4012.405,4153.7525,3.522763,degradation
+Decode,Direct,Submit p50,µs,442.331,345.0855,-21.984781,improvement
+Decode,Direct,Submit p95,µs,706.9795,612.4335,-13.373231,improvement
+Decode,Direct,Completed p50,µs,1065.1725,1077.88175,1.193164,degradation
+Decode,Direct,Completed p95,µs,1294.3225,1380.791,6.680599,degradation
+Small,Isolated,Registration,ns,5976.5,5594.5,-6.391701,improvement
+Small,Isolated,First,ns,12050.5,8751.5,-27.376457,improvement
+Small,Isolated,Extra,ns,5561.5,2447.5,-55.992088,improvement
+Small,Isolated,Rebind,ns,538.5,495.0,-8.077994,improvement
+Decode,Isolated,Registration,ns,18935.0,15670.0,-17.2432,improvement
+Decode,Isolated,First,ns,37989.0,23898.5,-37.091,improvement
+Decode,Isolated,Extra,ns,17601.0,8221.0,-53.292427,improvement
+Decode,Isolated,Rebind,ns,1097.5,1072.0,-2.323462,improvement

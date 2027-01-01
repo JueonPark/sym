@@ -707,7 +707,7 @@ class FastTransfers:
         self._prepared_handles = WeakSet()
         self._wire_restores = WeakSet()
         self._prepared_counts = dict(handles_created=0, cache_hits=0, cache_misses=0, evictions=0,
-                                     group_constructions=0, rebinds=0, view_descriptors=0)
+                                     bindings=0, group_constructions=0, rebinds=0, view_descriptors=0)
         self.gather_threads, self.pinning, self.n_buffers = gather_threads, pinning, n_buffers
         self.chunk_size = 0 if chunk_size is None else chunk_size
         self.max_scratch_bytes = max_scratch_bytes

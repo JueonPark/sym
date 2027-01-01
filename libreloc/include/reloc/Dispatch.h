@@ -22,6 +22,7 @@
 #include "reloc/Prefold.h"
 #include "reloc/Transfer.h"
 #include "reloc/TypedExecute.h"
+#include "reloc/runtime/Storage.h"
 
 #include <atomic>
 #include <cstdint>
@@ -239,6 +240,9 @@ struct GroupReport {
   std::vector<StagingDecision> staging;
   std::string implementationId = {}; // direction-scoped typed ID
 };
+class BoundGroup;
+using GroupSpec = std::shared_ptr<const BoundGroup>;
+
 struct GroupRequest {
   std::vector<std::variant<DispatchRequest, TransferRequest>> items;
   std::vector<Report> reports;
@@ -249,11 +253,9 @@ struct GroupRequest {
   // Stable shared flag across moves; reports are immutable once it clears.
   std::shared_ptr<std::atomic<bool>> pending =
       std::make_shared<std::atomic<bool>>(false);
-  // Populated only by prepareReusableDispatchGroup; the one-shot path does
-  // not copy report skeletons or retain reusable binding metadata.
-  std::vector<Report> initialReports;
-  std::vector<std::pair<size_t, size_t>> bindingSpans;
-  std::shared_ptr<const void> bindingIdentity;
+  // Empty on the one-shot path. The shared specialization also identifies
+  // the binder that can safely supply new storage for this slot.
+  GroupSpec spec;
   uint64_t rebindCount = 0;
 };
 /// Validate the entire group before any allocation/submission; at most 256
@@ -264,10 +266,7 @@ prepareDispatchGroup(const std::vector<GroupEntry> &);
 /// Storage of a fresh buffer with the prepared view's exact metadata. A
 /// framework bridge must validate dtype/shape/strides/device before supplying
 /// this compact declaration. Values are always read from the supplied base.
-struct BufferBinding {
-  uintptr_t base = 0;
-  size_t capacityBytes = 0, offsetBytes = 0;
-};
+using BufferBinding = StorageBinding;
 struct GroupBinding {
   BufferBinding source, destination;
 };

@@ -5,6 +5,7 @@
 #include "IndexedSchedule.h"
 #include "Trace.h"
 #include "TransferInternal.h"
+#include "bind/DispatchInternal.h"
 #include "reloc/Ablation.h"
 
 #include "reloc/ChunkSchedule.h"
@@ -163,7 +164,8 @@ int64_t tempBytes(const Program &p, uint32_t from, uint32_t to,
 // descriptor, dense destination of exactly the padded result.
 //===----------------------------------------------------------------------===//
 
-bool isDense(const BufferView &view) {
+template <typename Layout>
+bool isDense(const Layout &view) {
   int64_t expected = 1;
   for (size_t k = view.extents.size(); k-- > 0;) {
     if (view.extents[k] != 1 && view.strides[k] != expected)
@@ -174,9 +176,10 @@ bool isDense(const BufferView &view) {
   return true;
 }
 
-std::optional<TransferError> checkView(const Program &program,
-                                       const BufferView &view, bool isSource,
-                                       TransferDirection direction) {
+template <typename Layout>
+std::optional<TransferError>
+checkProgramLayout(const Program &program, const Layout &view, size_t span,
+                   bool isSource, TransferDirection direction) {
   const char *what = isSource ? "source" : "destination";
   if (direction == TransferDirection::HostToDevice && isSource &&
       view.kind == MemoryKind::Cuda)
@@ -186,9 +189,6 @@ std::optional<TransferError> checkView(const Program &program,
       view.kind == MemoryKind::Cuda)
     return fail("direction_mismatch",
                 "device-to-host destination must be host memory");
-  auto span = viewSpanBytes(view, what);
-  if (auto *error = std::get_if<TransferError>(&span))
-    return *error;
   const uint32_t boundary =
       isSource ? 0 : static_cast<uint32_t>(program.stages.size());
   if (view.elementSize != typed::widthAt(program, boundary))
@@ -217,12 +217,12 @@ std::optional<TransferError> checkView(const Program &program,
         view.extents != program.indexedSourceExtents)
       return fail("plan_mismatch",
                   "indexed source requires the prepared host row shape");
-    return std::nullopt; // viewSpanBytes already proved the full allocation.
+    return std::nullopt; // the source spans the whole indexed table.
   }
   const int64_t expectedBytes = typed::bytesAt(program, boundary, !isSource);
-  if (std::get<size_t>(span) != static_cast<size_t>(expectedBytes))
+  if (span != static_cast<size_t>(expectedBytes))
     return fail("plan_mismatch", std::string(what) + " view spans " +
-                                     std::to_string(std::get<size_t>(span)) +
+                                     std::to_string(span) +
                                      " bytes but the typed program needs " +
                                      std::to_string(expectedBytes));
   if (isSource) {
@@ -235,6 +235,16 @@ std::optional<TransferError> checkView(const Program &program,
                   "source descriptor");
   }
   return std::nullopt;
+}
+
+std::optional<TransferError> checkView(const Program &program,
+                                       const BufferView &view, bool isSource,
+                                       TransferDirection direction) {
+  auto span = viewSpanBytes(view, isSource ? "source" : "destination");
+  if (auto *error = std::get_if<TransferError>(&span))
+    return *error;
+  return checkProgramLayout(program, view, std::get<size_t>(span), isSource,
+                            direction);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1215,7 +1225,33 @@ DispatchRequest makeRequest(const Program &program, const BufferView &source,
   request.destination = destination;
   request.direction = direction;
   request.selected = choice.row;
-  Report &report = request.report;
+  request.report = group_detail::typedReport(program, direction, choice);
+  return request;
+}
+
+} // namespace
+
+std::optional<TransferError>
+group_detail::checkTyped(const DispatchTemplate &plan, const TensorSpec &source,
+                         const TensorSpec &destination) {
+  if (auto error = checkProgramLayout(plan.program, source.layout(),
+                                      source.spanBytes(), true, plan.direction))
+    return error;
+  if (auto error =
+          checkProgramLayout(plan.program, destination.layout(),
+                             destination.spanBytes(), false, plan.direction))
+    return error;
+  if (plan.cuda != (source.layout().kind == MemoryKind::Cuda ||
+                    destination.layout().kind == MemoryKind::Cuda))
+    return fail("backend_mismatch",
+                "views do not match the prepared device end");
+  return std::nullopt;
+}
+
+Report group_detail::typedReport(const Program &program,
+                                 TransferDirection direction,
+                                 const Selection &choice) {
+  Report report;
   report.implementation = choice.row.label();
   if (hasTypedId(program))
     report.implementationId = typedId(direction, report.implementation);
@@ -1248,10 +1284,8 @@ DispatchRequest makeRequest(const Program &program, const BufferView &source,
   else if (row.id == kCudaStagesThenCpu)
     report.hostKernel = typed::hostKernelName(
         typed::hostKernel(program, row.wireBoundary, stages));
-  return request;
+  return report;
 }
-
-} // namespace
 
 //===----------------------------------------------------------------------===//
 // Capability.
@@ -1681,16 +1715,8 @@ prepareDispatchGroup(const std::vector<GroupEntry> &entries) {
       auto request = std::get<TransferRequest>(std::move(prepared));
       inputBytes = request.sourceSpanBytes;
       outputBytes = request.destinationBytes;
-      report.implementation = "layout_cpu";
-      report.policy = "layout";
-      report.placementReason = "group_forward_layout";
-      report.method = "A";
-      report.sourceBytes = inputBytes;
-      report.destinationBytes = outputBytes;
-      report.wireBytes = entry.direction == TransferDirection::HostToDevice
-                             ? outputBytes
-                             : inputBytes;
-      report.artifactVersion = 0;
+      report =
+          group_detail::layoutReport(inputBytes, outputBytes, entry.direction);
       group.items.emplace_back(std::move(request));
     }
     for (const auto *view : {&entry.source, &entry.destination}) {
@@ -1726,118 +1752,6 @@ prepareDispatchGroup(const std::vector<GroupEntry> &entries) {
         return fail("group_alias", "group outputs must not overlap");
   }
   return group;
-}
-
-std::variant<GroupRequest, TransferError>
-prepareReusableDispatchGroup(const std::vector<GroupEntry> &entries) {
-  auto prepared = prepareDispatchGroup(entries);
-  if (auto *error = std::get_if<TransferError>(&prepared))
-    return *error;
-  auto group = std::get<GroupRequest>(std::move(prepared));
-  group.initialReports = group.reports;
-  group.bindingSpans.reserve(entries.size());
-  for (const auto &entry : entries) {
-    // These views were fully checked above. Retain their spans so warm
-    // binding need not rebuild descriptors or re-prove invariant strides.
-    auto source = viewSpanBytes(entry.source, "source");
-    auto destination = viewSpanBytes(entry.destination, "destination");
-    if (auto *error = std::get_if<TransferError>(&source))
-      return *error;
-    if (auto *error = std::get_if<TransferError>(&destination))
-      return *error;
-    group.bindingSpans.emplace_back(std::get<size_t>(source),
-                                    std::get<size_t>(destination));
-  }
-  return group;
-}
-
-std::optional<TransferError>
-rebindDispatchGroup(GroupRequest &group,
-                    const std::vector<GroupBinding> &bindings) {
-  if (group.executing || group.pending->load())
-    return fail("group_pending", "cannot rebind a pending group");
-  if (group.failed)
-    return fail("group_failed", "a failed group cannot be rebound");
-  if (group.initialReports.empty() ||
-      group.bindingSpans.size() != group.items.size())
-    return fail("not_prepared", "group has no reusable binding structure");
-  if (bindings.size() != group.items.size())
-    return fail("invalid_group", "binding count differs from prepared group");
-  struct Interval {
-    uintptr_t begin, end;
-    MemoryKind kind;
-    int device;
-  };
-  std::vector<Interval> inputs, outputs;
-  inputs.reserve(bindings.size());
-  outputs.reserve(bindings.size());
-  auto validate = [](const BufferBinding &binding, const BufferView &view,
-                     size_t span,
-                     Interval &out) -> std::optional<TransferError> {
-    if (!binding.base)
-      return fail("invalid_view", "binding base pointer is null");
-    size_t last;
-    if (__builtin_add_overflow(binding.offsetBytes, span, &last) ||
-        __builtin_add_overflow(binding.base, binding.offsetBytes, &out.begin) ||
-        __builtin_add_overflow(out.begin, span, &out.end))
-      return fail("integer_overflow", "binding span overflows");
-    if (last > binding.capacityBytes)
-      return fail("insufficient_capacity", "binding does not fit storage");
-    out.kind = view.kind;
-    out.device = view.device;
-    return std::nullopt;
-  };
-  for (size_t i = 0; i < bindings.size(); ++i) {
-    Interval input{}, output{};
-    auto error = std::visit(
-        [&](const auto &request) -> std::optional<TransferError> {
-          if (auto error = validate(bindings[i].source, request.source,
-                                    group.bindingSpans[i].first, input))
-            return error;
-          return validate(bindings[i].destination, request.destination,
-                          group.bindingSpans[i].second, output);
-        },
-        group.items[i]);
-    if (error)
-      return error;
-    inputs.push_back(input);
-    outputs.push_back(output);
-  }
-  auto overlaps = [](const Interval &a, const Interval &b) {
-    return a.kind == b.kind && a.device == b.device && a.begin < b.end &&
-           b.begin < a.end;
-  };
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    for (const auto &input : inputs)
-      if (overlaps(outputs[i], input))
-        return fail("group_alias", "a group output aliases an input");
-    for (size_t j = 0; j < i; ++j)
-      if (overlaps(outputs[i], outputs[j]))
-        return fail("group_alias", "group outputs must not overlap");
-  }
-  // No request state changes until every binding has passed validation.
-  group.report = {};
-  for (size_t i = 0; i < bindings.size(); ++i) {
-    std::visit(
-        [&](auto &request) {
-          request.source.base = bindings[i].source.base;
-          request.source.capacityBytes = bindings[i].source.capacityBytes;
-          request.source.offsetBytes = bindings[i].source.offsetBytes;
-          request.destination.base = bindings[i].destination.base;
-          request.destination.capacityBytes =
-              bindings[i].destination.capacityBytes;
-          request.destination.offsetBytes = bindings[i].destination.offsetBytes;
-          request.consumed = false;
-        },
-        group.items[i]);
-    if (auto *typed = std::get_if<DispatchRequest>(&group.items[i]))
-      typed->report = group.initialReports[i];
-    group.reports[i] = group.initialReports[i];
-    group.report.outputBytes += group.initialReports[i].destinationBytes;
-  }
-  group.consumed = false;
-  ++group.rebindCount;
-  return std::nullopt;
 }
 
 // Resources' arena keeps even logically freed scratch busy until the group

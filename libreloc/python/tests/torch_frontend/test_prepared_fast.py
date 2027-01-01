@@ -112,6 +112,7 @@ def test_shared_handle_concurrent_calls_count_each_completion_once(compiler, cud
             list(pool.map(lambda _: completions[0].wait(), range(16)))
         stats = runtime.stats()
         assert stats['groups'] == 16
+        assert stats['prepared_groups']['bindings'] == 1
         assert stats['prepared_groups']['group_constructions'] <= 2
         assert stats['prepared_groups']['live_slots'] <= 2
         assert stats['prepared_groups']['rebinds'] >= 14
@@ -131,7 +132,9 @@ def test_weight_revision_replaces_implicit_handle_and_retains_old_inflight_value
         assert torch.equal(new.wait()[0], (q.float() * 2).t().contiguous().to(cuda_device))
         gc.collect()
         assert old_source() is None
-        assert runtime.stats()['prepared_groups']['cached_handles'] == 1
+        groups = runtime.stats()['prepared_groups']
+        assert groups['cached_handles'] == 1
+        assert groups['bindings'] == 2 and groups['evictions'] == 1
         assert old.report['logical_transfers'] == new.report['logical_transfers'] == 1
 
 
@@ -147,6 +150,7 @@ def test_legacy_and_absent_bridge_remain_functional(compiler, cuda_device, monke
             output, = runtime.submit([(program, source * i)]).wait()
             assert torch.equal(output, expected(source * i, cuda_device))
         assert runtime.stats()['groups'] == 2
+        assert runtime.stats()['prepared_groups']['bindings'] == 0
         assert runtime.stats()['prepared_groups']['group_constructions'] == 0
 
 

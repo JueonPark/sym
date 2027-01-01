@@ -76,16 +76,35 @@ with owner.prepare_group([program_a, program_b]) as group:
     # outputs still contains the first request's values.
 ```
 
-Every binding checks actual shape, strides, dtype, device, storage bounds,
-and aliases. Storage offsets may change when the same view still fits its
-allocation. Invalid binding leaves a slot reusable; execution failure
-permanently discards that slot. Pending slots are completed before reuse.
+Registration binds the ordered programs once. The [group specification](../libreloc/include/reloc/bind/DispatchGroup.h)
+owns concrete layouts, required spans, selected steps and initial report
+fields. It holds no live storage, streams, scratch leases or completions.
+Each [execution slot](../libreloc/src/runtime/DispatchGroup.cpp) materializes
+the existing executor's request objects once, including its own program
+copies, views and mutable reports. A second in-flight call can use another
+slot sharing the same specification.
+
+On first use and every reuse, the [Torch bridge](../libreloc/python/TorchBinding.h)
+checks the actual tensor class, shape, strides, dtype, device and view flags.
+[Storage checks](../libreloc/include/reloc/runtime/Storage.h) validate each
+address, offset and capacity against the bound span and reject overlapping
+writes before the executor updates any slot. A compact executor can require
+zero offset with `OffsetPolicy::Zero`. Group offsets may change when the
+view still fits its allocation. Invalid binding leaves a slot reusable.
+Execution failure permanently discards that slot. Pending slots finish
+before reuse.
 Output tensors remain fresh unless valid `outputs=` are supplied. Keep inputs
 unchanged until transfer completion, including when using `wait_stream()`.
 
-Implicit handles use program identity as their key. `FastWeights` invalidates
-handles using an old snapshot program on its next lookup after replacement;
-in-flight requests retain their old values and parameters. Explicit handles
+Implicit handles use the ordered program identities as their key inside one
+owner. These fix the plans, signatures, device, selected rows and revisions.
+Stream and scheduling options are supplied at launch. For symbolic graphs,
+[automatic execution](automatic-prepared-execution.md) bounds the number
+of concrete specializations per owner. Each resident group binds once.
+
+After replacement, `FastWeights` invalidates handles for the old snapshot
+program on its next lookup. In-flight requests retain their old values
+and parameters. Explicit handles
 retain their chosen program revisions until close. Structural handles, shape
 specializations, and compact weight snapshots have separate lifetimes.
 Eviction and close drain active transfers and preserve returned outputs.
@@ -106,9 +125,11 @@ existing detailed schema only when `completion.report` is accessed after
 completion has been finalized by `done()` or a wait. Reports remain valid
 after slot reuse and owner close; modifying a returned dictionary does not
 change subsequent reports. `stats()` includes `prepared_groups` counters
-(constructions, view descriptors, rebinds, slots, cache hits/misses/evictions)
-and `report_materializations`. Metadata counts are distinct from native
-scratch bytes and Torch output storage.
+and `report_materializations`. Under `prepared_groups`, `bindings` counts
+successful native registrations, `group_constructions` counts created
+slots, `view_descriptors` counts their full views and `rebinds` counts
+successful reuse. Metadata counts are distinct from native scratch bytes
+and Torch output storage.
 
 `prepared_groups=False` retains per-call group construction, and
 `report_mode="eager"` retains eager detailed accounting for comparison.

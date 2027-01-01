@@ -410,8 +410,7 @@ TEST(Dispatch, ReusableGroupKeepsProgramAndViewStorageAcrossBindings) {
   EXPECT_EQ(group.rebindCount, 1u);
   auto legacy = reloc::dispatch::prepareDispatchGroup(entries);
   auto &oneShot = std::get<reloc::dispatch::GroupRequest>(legacy);
-  EXPECT_TRUE(oneShot.initialReports.empty());
-  EXPECT_TRUE(oneShot.bindingSpans.empty());
+  EXPECT_FALSE(oneShot.spec);
   EXPECT_EQ(reloc::dispatch::rebindDispatchGroup(oneShot, {})->code,
             "not_prepared");
 }
