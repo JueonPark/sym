@@ -13,6 +13,12 @@ Rebinding an existing slot saved less than 0.05 µs at the median. The full
 transfer experiment shows **no consistent warm latency improvement**. Both
 versions already reuse warm slots. Keep the existing defaults.
 
+**How to read the tables.** Negative latency changes mean improvement.
+Positive changes mean degradation. Each Δ is `100 × (After − Before) / Before`
+using unrounded aggregates from the matched #457 rerun and #458.
+[Download the comparison CSV](comparison.csv) for all 36 timing comparisons,
+including the direction of each change.
+
 ### Matched transfers
 
 We reran the [#457 study](../issue457/README.md) on
@@ -24,20 +30,24 @@ submission samples. Times are in µs, aggregated as the median of four
 process percentiles. Setup creates the owners and compiles the plan. Bind
 packs the weights. First use includes lazy group registration and submission.
 
-| Group | Path | Version | Setup | Bind | First | Submit p50 | Submit p95 | Completed p50 | Completed p95 |
+| Group | Path | Row | Setup | Bind | First | Submit p50 | Submit p95 | Completed p50 | Completed p95 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Small | Prepared | Before | 2765.5 | 174.9 | 7122.4 | 115.9 | 196.0 | 147.8 | 266.4 |
 | Small | Prepared | After | 2953.5 | 163.8 | 7407.3 | 97.1 | 161.4 | 122.2 | 189.5 |
+| Small | Prepared | **Δ latency** | +6.8% | -6.3% | +4.0% | -16.2% | -17.6% | -17.3% | -28.9% |
 | Decode | Prepared | Before | 3861.4 | 8301.8 | 9911.5 | 187.7 | 221.9 | 904.2 | 1061.9 |
 | Decode | Prepared | After | 4002.5 | 8502.0 | 11075.7 | 196.8 | 457.1 | 935.1 | 1083.0 |
+| Decode | Prepared | **Δ latency** | +3.7% | +2.4% | +11.7% | +4.8% | +106.0% | +3.4% | +2.0% |
 | Small | Direct | Before | 3086.9 | 165.6 | 1175.3 | 160.3 | 216.9 | 232.9 | 380.7 |
 | Small | Direct | After | 3140.6 | 158.0 | 1021.9 | 159.7 | 213.5 | 268.2 | 348.0 |
+| Small | Direct | **Δ latency** | +1.7% | -4.6% | -13.0% | -0.3% | -1.5% | +15.1% | -8.6% |
 | Decode | Direct | Before | 3379.4 | 15124.3 | 4012.4 | 442.3 | 707.0 | 1065.2 | 1294.3 |
 | Decode | Direct | After | 3896.5 | 14572.8 | 4153.8 | 345.1 | 612.4 | 1077.9 | 1380.8 |
+| Decode | Direct | **Δ latency** | +15.3% | -3.6% | +3.5% | -22.0% | -13.4% | +1.2% | +6.7% |
 
 The apparent Small prepared p50 improvement occurred in two of four pairs
 for both metrics. Decode prepared completed p50 rose in three pairs. Its
-submission p95 increased from 221.9 to 457.1 µs, with paired differences
+submission p95 increased from 221.9 to 457.1 µs (+106.0%), with paired differences
 of −337.6, +267.9, +403.1 and −11.2 µs. Direct also varied substantially.
 The original [#457 prepared completed p50](../issue457/README.md#results)
 was 128.3 µs for Small and 914.0 µs for Decode. No reliable full-transfer
@@ -79,12 +89,14 @@ Rebind updates the first slot. Each column is timed independently, including
 Python call overhead. Values are median nanoseconds per call from the
 [raw batches](slots.json). These timings cannot explain the full Decode tail.
 
-| Group | Version | Registration | First | Extra | Rebind |
+| Group | Row | Registration | First | Extra | Rebind |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Small | Before | 5976.5 | 12050.5 | 5561.5 | 538.5 |
 | Small | After | 5594.5 | 8751.5 | 2447.5 | 495.0 |
+| Small | **Δ latency** | -6.4% | -27.4% | -56.0% | -8.1% |
 | Decode | Before | 18935 | 37989 | 17601 | 1097.5 |
 | Decode | After | 15670 | 23898.5 | 8221 | 1072 |
+| Decode | **Δ latency** | -17.2% | -37.1% | -53.3% | -2.3% |
 
 ## Reproduce
 
