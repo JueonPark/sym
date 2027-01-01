@@ -36,6 +36,9 @@
 namespace py = pybind11;
 
 void bindPackedStorage(py::module_ &module);
+#ifdef RELOC_TORCH_PLACEMENT
+void bindTorchPlacement(py::module_ &module);
+#endif
 
 namespace {
 
@@ -505,6 +508,9 @@ PYBIND11_MODULE(_pyreloc_torch, m) {
   py::module_::import("pyreloc._pyreloc"); // registers the returned types
   m.doc() = "libtorch-backed request builders for reloc_torch.fast";
   bindPackedStorage(m);
+#ifdef RELOC_TORCH_PLACEMENT
+  bindTorchPlacement(m);
+#endif
   py::class_<PreparedTensorGroup>(m, "PreparedTensorGroup")
       .def(py::init<std::vector<PreparedMember>>(), py::arg("members"))
       .def("prepare", &PreparedTensorGroup::prepare, py::arg("sources"),

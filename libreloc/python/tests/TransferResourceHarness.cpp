@@ -1,6 +1,7 @@
 // Build-only faults/gates for Python ownership and GIL tests. Not installed.
 #include "../../test/TransferTestSupport.h"
 #include "../PyTransfer.h"
+#include "reloc/bind/Placement.h"
 #include <pybind11/stl.h>
 
 namespace py = pybind11;
@@ -51,6 +52,17 @@ struct Control : std::enable_shared_from_this<Control> {
 
 PYBIND11_MODULE(_reloc_transfer_test, m) {
   py::module_::import("pyreloc");
+  // No owners, so even an accidentally valid span cannot submit a copy.
+  m.def("reject_compact_storage",
+        [](const reloc::PlacementLayout &layout,
+           const std::array<std::array<size_t, 3>, 3> &live) {
+          auto bound = reloc::CompactPlacement::bind(layout, 0, layout.pitch());
+          auto binding = [&](size_t i) -> reloc::StorageBinding {
+            return {live[i][0], live[i][1], live[i][2]};
+          };
+          return std::get<reloc::CompactPlacement>(bound).execute(
+              {binding(0), binding(1)}, binding(2), nullptr, nullptr);
+        });
   py::class_<Control, std::shared_ptr<Control>>(m, "Control")
       .def(py::init<std::string, bool>(), py::arg("mode") = "healthy",
            py::arg("gated") = true)

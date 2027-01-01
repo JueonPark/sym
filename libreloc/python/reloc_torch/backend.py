@@ -677,6 +677,9 @@ class RelocBackend:
             )
             entry.fx_region = True
             entry.forced_plan = self._stack_plan
+            if isinstance(candidate.recipe, StackRecipe) and compiled.compact_stack is not None:
+                from .transport import prepare_compact
+                entry.compact_placement = prepare_compact(compiled, device, self._stack_scratch_bytes)
             entry.row_upload = getattr(candidate, "row_upload", None)
             with self._lock:
                 self._require_open()

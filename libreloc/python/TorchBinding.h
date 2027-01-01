@@ -39,14 +39,16 @@ public:
   }
 
   StorageBinding checked(const pybind11::handle &object, const TensorSpec &spec,
-                         at::ScalarType dtype, const char *what) const {
+                         at::ScalarType dtype, const char *what,
+                         bool allowGrad = false) const {
     auto *type = reinterpret_cast<PyObject *>(Py_TYPE(object.ptr()));
     if ((type != tensorType_.ptr() && type != parameterType_.ptr()) ||
         !THPVariable_Check(object.ptr()))
       throw pybind11::type_error(std::string(what) +
                                  " must be a plain inference tensor");
     const auto &tensor = THPVariable_Unpack(object.ptr());
-    if (tensor.requires_grad() || tensor.layout() != at::kStrided)
+    if ((!allowGrad && tensor.requires_grad()) || tensor.is_nested() ||
+        tensor.layout() != at::kStrided)
       throw pybind11::value_error(std::string(what) +
                                   " must be a plain inference tensor");
     const auto &layout = spec.layout();

@@ -564,7 +564,9 @@ def test_compact_stack_keeps_pad_semantics_and_operand_order(cuda_device):
 
 @pytest.mark.gpu
 def test_compact_stack_no_retry_after_submission(cuda_device, monkeypatch):
-    from reloc_torch import compat
+    from reloc_torch import compat, fast
+
+    monkeypatch.setattr(fast, "_load_native_views", lambda: None)
 
     monkeypatch.setattr(compat, "compile_inductor", lambda graph, inputs, options: graph)
     backend = RelocBackend(compute_backend="inductor", stack_plan=COMPACT)
@@ -592,3 +594,118 @@ def test_compact_stack_no_retry_after_submission(cuda_device, monkeypatch):
             assert not backend.stats()["fallbacks"]
     finally:
         backend.close()
+
+
+@pytest.mark.gpu
+def test_native_compact_checks_all_storage_before_copy(cuda_device, compiler):
+    ext = pytest.importorskip("pyreloc._pyreloc_torch")
+    a, b = images(pair)
+    artifact = compiler.compile(recipe(pair, (a, b))).with_compact_stack()
+    layout = artifact.compact_stack
+    with pytest.raises(ValueError, match="scratch"):
+        ext.CompactPlacement(layout, 0, layout.pitch - 1)
+    with pytest.raises(ValueError, match="compact"):
+        ext.CompactPlacement(artifact.window._program.bind_padded_stack(artifact.offsets), 0, 4096)
+    prepared = ext.CompactPlacement(layout, 0, layout.pitch)
+    out = torch.full(artifact.compact_shape, -4., device="cuda:0")
+
+    def displaced(x):
+        return torch.empty(x.numel()+1, device=x.device)[1:].view_as(x)
+
+    short = b.clone()
+    short.untyped_storage().resize_(short.nbytes - 4)
+    for bad in (short, displaced(b), b.double(), b.transpose(1, 2), b._neg_view(), b.cuda()):
+        with pytest.raises(ValueError):
+            prepared.execute([a, bad], out)
+        assert (out == -4).all()
+    with pytest.raises(ValueError, match="offset"):
+        prepared.execute([displaced(a), b], out)
+    with pytest.raises(ValueError, match="offset"):
+        prepared.execute([a, b], displaced(out))
+    with pytest.raises(ValueError, match="metadata"):
+        prepared.execute([a, b], out.cpu())
+    small = out.clone()
+    small.untyped_storage().resize_(small.nbytes - 4)
+    with pytest.raises(ValueError, match="storage"):
+        prepared.execute([a, b], small)
+    assert (out == -4).all()
+
+
+@pytest.mark.gpu
+def test_native_compact_reuses_only_geometry(cuda_device, monkeypatch):
+    import weakref
+    from reloc_torch import compat, transport
+
+    ext = pytest.importorskip("pyreloc._pyreloc_torch")
+    monkeypatch.setattr(compat, "compile_inductor", lambda graph, inputs, options: graph)
+    backend = RelocBackend(compute_backend="inductor", stack_plan=COMPACT)
+    try:
+        with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+            a, b = images(reverse)
+            run = backend(torch.fx.symbolic_trace(reverse), (a, b))
+            b = b.clone()  # Keep the runtime owner distinct from example inputs.
+            monkeypatch.setattr(transport, "_storage_view", lambda *args: pytest.fail("rebuilt view"))
+            monkeypatch.setattr(transport, "ConcreteDescriptor", lambda *args: pytest.fail("rebuilt descriptor"))
+            first = run(a, b)
+            expected = reverse(a, b)
+            a.add_(3)
+            previous = weakref.ref(b)
+            b = torch.nn.Parameter(b.clone().sub_(2))
+            assert previous() is None
+            with torch.cuda.stream(torch.cuda.Stream()):
+                second = run(a, b)
+                torch.cuda.current_stream().synchronize()
+            assert first.data_ptr() != second.data_ptr()
+            for actual, ref in ((first, expected), (second, reverse(a, b))):
+                assert actual.device == ref.device and actual.stride() == ref.stride()
+                assert torch.equal(actual.view(torch.int32), ref.view(torch.int32))
+
+            execute = ext.CompactPlacement.execute
+
+            def failed(self, inputs, out):
+                execute(self, inputs, out)
+                assert torch.cuda.current_stream().query()
+                raise RuntimeError("late native failure")
+
+            monkeypatch.setattr(ext.CompactPlacement, "execute", failed)
+            with pytest.raises(RuntimeError, match="late native failure"):
+                run(a, b)
+            assert backend.stats()["runtime_executions"] == 3
+            assert not backend.stats()["fallbacks"]
+            run.release()
+            with pytest.raises(RuntimeError, match="unknown or closed"):
+                run(a, b)
+    finally:
+        backend.close()
+
+
+def test_compact_storage_rejects_overlaps_and_short_spans(compiler):
+    # No CUDA allocation needed. The build-only harness supplies storage
+    # addresses directly, including aliases that Torch cannot safely create.
+    harness = pytest.importorskip("_reloc_transfer_test")
+    a, b = images(pair)
+    layout = compiler.compile(recipe(pair, (a, b))).with_compact_stack().compact_stack
+    buffers = [(4096, a.nbytes, 0), (8192, b.nbytes, 0), (16384, layout.pitch, 0)]
+
+    def rejected(index, replacement, reason):
+        live = buffers.copy()
+        live[index] = replacement
+        assert reason in harness.reject_compact_storage(layout, live)
+
+    for i, (base, size, _) in enumerate(buffers):
+        rejected(i, (base, size+4, 4), "zero storage offset")
+        rejected(i, (base, size-1, 0), "does not fit")
+        rejected(i, (base+1, size, 0), "unaligned")
+    for base, size, _ in buffers[:2]:
+        rejected(2, (base+size-4, layout.pitch, 0), "overlaps")
+
+
+def test_compact_fake_metadata_without_live_handle():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from reloc_torch.ops import COMPACT_STACK_OP
+
+    with FakeTensorMode():
+        sources = [torch.empty(3, 5, 4), torch.empty(3, 3, 7)]
+        out = COMPACT_STACK_OP(sources, "missing", [123], torch.device("cuda:0"))
+        assert out.shape == (123,) and out.stride() == (1,) and out.storage_offset() == 0
+        assert out.device == torch.device("cuda:0") and out.dtype == torch.float32
