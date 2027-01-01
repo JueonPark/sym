@@ -188,8 +188,17 @@ def test_pageable_and_strided_scales_fallback(cuda_device):
         for scales in (torch.ones(4), torch.ones(8, pin_memory=True)[::2]):
             torch.cuda.synchronize()
             assert torch.equal(run(q, scales), upload_pair(q, scales))
+        strided = torch.ones((4, 16), dtype=torch.int8, pin_memory=True)[:, ::2]
+        torch.cuda.synchronize()
+        assert torch.equal(run(strided, s), upload_pair(strided, s))
+        # A manually invoked static FX handle promises dense output. A
+        # transpose would return a different stride and must fail closed.
+        transposed = torch.ones((8, 4), dtype=torch.int8, pin_memory=True).t()
+        with pytest.raises(RuntimeError, match='output metadata mismatch'):
+            run(transposed, s)
         stats = backend.stats()
-        assert stats['fallbacks'] == {'row_scale_pageable': 1, 'row_scale_source': 1}
+        assert stats['fallbacks'] == {'row_scale_pageable': 1, 'row_scale_source': 1,
+                                      'unsupported_layout': 2}
         assert not stats['folded_executions']
     finally:
         backend.close()
@@ -233,3 +242,151 @@ def test_scratch_headroom_and_budget(cuda_device):
             assert stats['fallbacks'] == {'row_scale_scratch': 1}
     finally:
         backend.close()
+
+
+@pytest.mark.gpu
+@torch.inference_mode()
+def test_live_binding_reuses_exact_revisions_and_fresh_outputs(cuda_device):
+    from bench.issue457.probe import count_work
+    from reloc_torch.fast import _load_native_views
+    if _load_native_views() is None:
+        pytest.skip('optional Torch binder unavailable')
+    q = torch.arange(-128, 128, dtype=torch.int8).reshape(8, 32).pin_memory()
+    s = torch.ones(8, pin_memory=True)
+    stream = torch.cuda.Stream(device=cuda_device)
+    backend = RelocBackend()
+    try:
+        with torch.cuda.stream(stream):
+            run = torch.compile(upload_pair, backend=backend, fullgraph=True, dynamic=False)
+            held = []
+
+            def transfer(codes, scales):
+                stream.synchronize()
+                out = run(codes, scales)
+                ref = upload_pair(codes, scales)
+                assert out.stride() == ref.stride()
+                assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+                held.append((out, ref))
+
+            transfer(q, s)
+            q.add_(2)
+            with count_work() as hits:
+                transfer(q, s)
+                transfer(q.clone().pin_memory(), s.clone().pin_memory())
+            assert hits['rebinds'] == 2
+            assert hits['parameter_snapshots'] == 2
+            assert not any(hits[k] for k in ('python_requests', 'python_groups', 'native_groups', 'full_views'))
+            s.numpy()[0] = .25  # even an edit invisible to version counters
+            transfer(q, s)
+            transfer(q.neg().pin_memory(), torch.ones_like(s, pin_memory=True))
+            assert len({out.data_ptr() for out, _ in held}) == len(held)
+            assert all(torch.equal(out, ref) for out, ref in held)
+        stats = backend.stats()
+        assert not stats['fallbacks']
+        assert stats['plan_compiles'] == 1
+        assert stats['row_scale_bindings'] == 2 and stats['row_scale_rebinds'] == 3
+        assert stats['row_scale_copy_calls'] == 10 and stats['row_scale_kernel_launches'] == 5
+    finally:
+        backend.close()
+
+
+@pytest.mark.gpu
+@torch.inference_mode()
+def test_busy_capture_and_pageable_do_not_touch_slot(cuda_device, monkeypatch):
+    from reloc_torch.row_scale import RowUploads
+    q = torch.ones(4, 32, dtype=torch.int8, pin_memory=True)
+    s = torch.ones(4, pin_memory=True)
+    backend = RelocBackend()
+    try:
+        run = backend(torch.fx.symbolic_trace(upload_pair), (q, s))
+        torch.cuda.synchronize()
+        first = run(q, s)
+        for reason in ('busy', 'capture', 'pageable'):
+            torch.cuda.synchronize()
+            with monkeypatch.context() as m:
+                if reason == 'busy':
+                    m.setattr(RowUploads, '_retire', lambda self: False)
+                if reason == 'capture':
+                    m.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+                codes = torch.zeros_like(q, pin_memory=reason != 'pageable')
+                assert torch.all(run(codes, s) == 0)
+        assert torch.all(first == 1)
+        stats = backend.stats()
+        assert stats['fallbacks'] == {'row_scale_' + k: 1 for k in ('busy', 'capture', 'pageable')}
+        assert stats['typed_executions'] == 1
+    finally:
+        backend.close()
+
+
+@pytest.mark.gpu
+@torch.inference_mode()
+def test_symbolic_shapes_eviction_and_close(cuda_device, monkeypatch):
+    from reloc_torch.fast import _load_native_views
+    from reloc_torch.row_scale import RowUploads
+    if _load_native_views() is None:
+        pytest.skip('optional Torch binder unavailable')
+    monkeypatch.setattr(RowUploads, '_MAX_BINDINGS', 2)
+    backend = RelocBackend()
+    try:
+        run = torch.compile(upload_pair, backend=backend, fullgraph=True, dynamic=True)
+        for rows in (8, 16, 8, 32, 16):
+            q = torch.ones(rows, 64, dtype=torch.int8, pin_memory=True)
+            s = torch.full((rows,), .5, pin_memory=True)
+            torch.cuda.synchronize()
+            out = run(q, s)
+            assert out.shape == q.shape and out.stride() == q.stride()
+            assert torch.all(out == .5)
+        stats = backend.stats()
+        assert stats['plan_compiles'] == 1
+        assert stats['row_scale_bindings'] == 4 and stats['row_scale_rebinds'] == 1
+        assert stats['row_scale_evictions'] == 2
+        torch.cuda.synchronize()
+        retained = run(q, s)
+    finally:
+        backend.close()
+    assert torch.all(retained == .5)
+    assert not backend._row_uploads._idle and backend._row_uploads._pending is None
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize('bridge', [False, True])
+@torch.inference_mode()
+def test_one_shot_when_unavailable_or_oversized(cuda_device, monkeypatch, bridge):
+    from reloc_torch import fast
+    from reloc_torch.row_scale import RowUploads
+    if not bridge:
+        monkeypatch.setattr(fast, '_load_native_views', lambda: None)
+    else:
+        monkeypatch.setattr(RowUploads, '_MAX_SCALE_BYTES', 16)
+    q = torch.ones(8, 64, dtype=torch.int8, pin_memory=True)
+    s = torch.ones(8, pin_memory=True)
+    backend = RelocBackend()
+    try:
+        run = backend(torch.fx.symbolic_trace(upload_pair), (q, s))
+        for value in (.5, 1.):
+            s.fill_(value)
+            torch.cuda.synchronize()
+            assert torch.all(run(q, s) == value)
+        stats = backend.stats()
+        assert stats['row_scale_one_shots'] == 2
+        assert not stats['fallbacks'] and not stats['row_scale_bindings']
+    finally:
+        backend.close()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize('mode', [1, 2, 5, 6])
+def test_row_failure_after_submission(cuda_device, mode):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    import pyreloc
+    from reloc_torch.fast import _load_native_views
+    if _load_native_views() is None:
+        pytest.skip('optional Torch binder unavailable')
+    shim = Path(pyreloc.__file__).resolve().parent.parent / 'libtyped_dispatch_faults.so'
+    env = dict(os.environ, LD_PRELOAD=str(shim), SYM_DISPATCH_FAULT_SHIM=str(shim))
+    result = subprocess.run([sys.executable, str(Path(__file__).with_name('row_fault_scenario.py')),
+                             str(mode)], env=env, text=True, capture_output=True, timeout=45)
+    assert result.returncode == 0, result.stdout + result.stderr

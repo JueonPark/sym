@@ -1,4 +1,5 @@
 """Recognize an exact FP32 row product followed by a single FP16 narrowing."""
+from collections import OrderedDict
 from dataclasses import replace
 import operator
 
@@ -132,12 +133,21 @@ def guard(mode, codes, scales, device):
 class RowUploads:
     """One asynchronous typed group per backend. Never block to make room."""
 
+    # At most 256 KiB of scale keys in the idle LRU, separate from the
+    # single in-flight group and its existing scratch/retention limits.
+    _MAX_BINDINGS = 4
+    _MAX_SCALE_BYTES = 64 << 10
+    _IMPLEMENTATION = "cpu_stages_cuda_stages@0"
     _SCRATCH_BYTES = 64 << 20
     _RETAINED_BYTES = _SCRATCH_BYTES // 2
 
     def __init__(self, diagnostics):
         from threading import Lock
+        from .fast import _load_native_views
         from .resources import TransferResources
+
+        self._bridge = _load_native_views()
+        self._idle = OrderedDict()
 
         self._lock = Lock()
         self._diagnostics = diagnostics
@@ -149,13 +159,18 @@ class RowUploads:
 
     def _retire(self, wait=False):
         if self._pending is not None:
-            completion, group = self._pending
+            completion, group, key, binder = self._pending
             if wait:
                 completion.wait()
             elif not completion.query():
                 return False
             self._pending = None
             self._diagnostics.record_row_group(group.report)
+            if binder is not None and not self._closed:
+                self._idle[key] = binder, group
+                if len(self._idle) > self._MAX_BINDINGS:
+                    self._idle.popitem(last=False)
+                    self._diagnostics.increment("row_scale_evictions")
         return True
 
     def poll(self):
@@ -168,12 +183,82 @@ class RowUploads:
             try:
                 self._retire(wait=True)
             finally:
+                # Even on a late error native resources own unsafe buffers.
+                self._pending = None
+                self._idle.clear()
                 self._resources.close()
 
-    def submit(self, compiled, codes, scales, device):
-        from .artifact import UnsupportedRecipe
+    def _one_shot(self, compiled, codes, scales, device):
         from .dispatch import prepare_typed_transfer
         from .group import prepare_transfer_group, _execute_transfer_group
+
+        param, = compiled.parameters
+        request = prepare_typed_transfer(compiled, codes.detach(), device,
+            parameters={param.name: scales}, threads=1, implementation=self._IMPLEMENTATION)
+        group = prepare_transfer_group((request,))
+        completion, outputs, _ = _execute_transfer_group(
+            group, resources=self._resources, gather_threads=1, pinning="pinned",
+            max_scratch_bytes=self._SCRATCH_BYTES, submit=True)
+        self._pending = completion, group.native, None, None
+        self._diagnostics.increment("row_scale_one_shots")
+        return outputs[0]
+
+    def _bind(self, compiled, bindings, snapshot, codes, dest):
+        import pyreloc
+        from .artifact import UnsupportedRecipe
+        from .transport import _code
+
+        param, = compiled.parameters
+        try:
+            bound = pyreloc.bind_typed(compiled.decoded_plan, bindings, {param.name: snapshot})
+            template = pyreloc.prepare_dispatch_template(
+                bound, "h2d", "cuda", threads=1, implementation=self._IMPLEMENTATION)
+            return self._bridge.PreparedTensorGroup([
+                (template, "h2d", "int8", dest.dtype, tuple(codes.shape), codes.stride(),
+                 -1, dest.shape, dest.strides, dest.device.index)])
+        except pyreloc.BindError as error:
+            raise UnsupportedRecipe("bind_error", str(error)) from error
+        except pyreloc.TransferError as error:
+            raise UnsupportedRecipe(_code(error), str(error)) from error
+
+    def _submit_bound(self, compiled, codes, scales, bindings, dest, stream):
+        import pyreloc
+        from .dispatch import _parameter_snapshot
+
+        # The frontend just checked the live descriptors and producer. The
+        # snapshot is both the exact lookup key and the input to bind on miss.
+        param, = compiled.parameters
+        snapshot = _parameter_snapshot(param.name, scales, (param.dtype, param.extents))
+        key = (compiled.plan_bytes, tuple(sorted(bindings.items())), tuple(codes.shape),
+               codes.stride(), dest, snapshot[2])
+        cached = self._idle.pop(key, None)
+        if cached is None:
+            binder = self._bind(compiled, bindings, snapshot, codes, dest)
+        else:
+            binder, group = cached
+        output = torch.empty_strided(dest.shape, dest.strides,
+                                     dtype=getattr(torch, dest.dtype), device=dest.device)
+        sources, outputs = (codes,), (output,)
+        if cached is None:
+            group = binder.prepare(sources, outputs)
+            self._diagnostics.increment("row_scale_bindings")
+        else:
+            binder.rebind(group, sources, outputs)
+            self._diagnostics.increment("row_scale_rebinds")
+        # Sources and output stay owned in native completion/quarantine.
+        # Failed slots are never returned to the idle set.
+        try:
+            completion = pyreloc.submit_dispatch_group(group, caller_stream=stream,
+                gather_threads=1, pinning="pinned", max_scratch_bytes=self._SCRATCH_BYTES,
+                resources=self._resources.native_typed, owners=(sources, outputs, (scales,)))
+        except pyreloc.TransferError as error:
+            raise RuntimeError(f"transfer group failed: {error}") from error
+        self._pending = completion, group, key, binder
+        return output
+
+    def submit(self, compiled, codes, scales, bindings, destination):
+        """Called after live frontend admission, symbol binding and row guards."""
+        from .artifact import UnsupportedRecipe
 
         with self._lock:
             if self._closed:
@@ -187,20 +272,16 @@ class RowUploads:
             wire_capacity = max(codes.nbytes, self._RETAINED_BYTES)
             if wire_capacity + 2 * scales.nbytes > self._SCRATCH_BYTES:
                 raise UnsupportedRecipe("row_scale_scratch", "group scratch budget exceeded")
-            param, = compiled.parameters
-            # Keep INT8 on the wire. The native selector must qualify both
-            # ordered stages on CUDA, including the zero point and row axis.
-            request = prepare_typed_transfer(
-                compiled, codes.detach(), device, parameters={param.name: scales},
-                threads=1, implementation="cpu_stages_cuda_stages@0")
-            group = prepare_transfer_group((request,))
-            # The group allocates the result on this stream. The native
-            # completion retains the owners and orders its queue after it.
-            completion, outputs, _ = _execute_transfer_group(
-                group, resources=self._resources, gather_threads=1, pinning="pinned",
-                max_scratch_bytes=self._SCRATCH_BYTES, submit=True)
-            self._pending = completion, group.native
-            completion.wait_stream(compat.cuda_stream_handle(device))
+            device = destination.device
+            if device.index is None:
+                device = torch.device("cuda", torch.cuda.current_device())
+                destination = replace(destination, device=device)
+            stream = compat.cuda_stream_handle(device)
+            if self._bridge is None or scales.nbytes > self._MAX_SCALE_BYTES:
+                output = self._one_shot(compiled, codes, scales, device)
+            else:
+                output = self._submit_bound(compiled, codes, scales, bindings, destination, stream)
+            self._pending[0].wait_stream(stream)
             self._diagnostics.increment("runtime_executions")
             self._diagnostics.record_execution("native", fx_region=True)
-            return outputs[0]
+            return output

@@ -701,7 +701,8 @@ def execute_or_fallback(entry, src, symbols, device, *, non_blocking=False, decl
                 return _fallback(entry, src, symbols, reason, promised, parameters)
             if entry.row_upload == "nonblocking":
                 try:
-                    result = entry.row_uploads.submit(entry.compiled, src, parameters[0], device)
+                    result = entry.row_uploads.submit(entry.compiled, src, parameters[0],
+                                                      bindings, destination)
                 except UnsupportedRecipe as error:
                     return _fallback(entry, src, symbols, error.reason, promised, parameters)
                 return verify_result(result, src, promised)

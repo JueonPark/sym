@@ -797,6 +797,25 @@ binding requires the CPU to read the scales. When the caller stream still
 has work, the runtime preserves the original pair before reading any scale.
 Order other producers and keep inputs unchanged as for direct uploads.
 
+With the optional Torch extension, a backend caches up to four retired
+native groups for nonblocking pairs. Each entry specializes the plan,
+concrete symbols, source and destination layouts, CUDA device and **exact
+FP32 scale bytes**. The runtime snapshots the scales once per eligible call
+after checking producer readiness. Changing the scales binds a new revision
+unless those exact bytes are already cached. Invalid scales never publish
+an entry. Even in-place edits through NumPy are visible. The INT8 codes
+are read from the current source on every call. A hit checks live storage,
+allocates a fresh result and rebinds both tensor pointers.
+
+The least recently used group is evicted first. Each cached scale key is
+at most 64 KiB, so idle keys consume at most 256 KiB. Native parameter
+copies in the bound group and its slot, and the one outstanding transfer,
+are additional. Larger scale vectors and builds without the extension use
+single-use typed requests. These still qualify for the same fused kernel.
+`row_scale_bindings`, `row_scale_rebinds`, `row_scale_evictions` and
+`row_scale_one_shots` distinguish these paths. The blocking and host
+product implementations are unchanged.
+
 Each backend permits one outstanding fused group with a 64 MiB scratch
 budget and up to 32 MiB of retained buffers. Admission reserves the larger
 of the code size and the retention limit, plus two copies of the scale
