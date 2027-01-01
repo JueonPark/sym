@@ -4,10 +4,14 @@ from copy import deepcopy
 import pytest
 
 from bench.issue448.activity import compact_activity
-from reloc_torch.stack_plans import COMPACT
+from reloc_torch.stack_plans import COMPACT, FUSED
 
 
-def test_compact_activity_checks_both_uploads_and_fused_launch():
+@pytest.mark.parametrize("plan,kernel", [
+    (COMPACT, "triton_poi_fused_as_strided_constant_pad_nd_stack_0"),
+    (FUSED, "_compact_pad_stack"),
+])
+def test_compact_activity_checks_both_uploads_and_fused_launch(plan, kernel):
     record = dict(
         wall_ns=100, copies=[[1, 1, 24, 10, 40], [1, 1, 12, 45, 60]],
         copy_streams=[5, 5], kernels=[[9, 70, 85]], fills=[],
@@ -17,8 +21,7 @@ def test_compact_activity_checks_both_uploads_and_fused_launch():
     )
 
     def inspect(row, stream=5):
-        return compact_activity(row, "pixels/1", COMPACT, [(1, 2), (1, 1)],
-                                {9: "triton_poi_fused_as_strided_constant_pad_nd_stack_0"}, stream)
+        return compact_activity(row, "pixels/1", plan, [(1, 2), (1, 1)], {9: kernel}, stream)
 
     summary = inspect(record)
     assert summary["pinned_bytes"] == summary["h2d_bytes"] == 36

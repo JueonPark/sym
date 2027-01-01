@@ -252,7 +252,8 @@ KEEP, SEPARATE, STACK, *DIRECT = (
     "detr.v1/direct_geometry_padding",
 )
 COMPACT = "detr.v1/compact_inductor"
-PLANS = (KEEP, SEPARATE, STACK, *DIRECT, COMPACT)
+FUSED = "detr.v1/compact_triton"
+PLANS = (KEEP, SEPARATE, STACK, *DIRECT, COMPACT, FUSED)
 
 
 @pytest.mark.parametrize("fn", [pair, reverse, equal])
@@ -264,7 +265,7 @@ def test_stack_plans_before_rewrite(compiler, fn):
     try:
         plans = backend.stack_plans(gm, args)
         assert tuple(p.plan_id for p in plans) == PLANS
-        keep, separate, combined, *direct, upload = plans
+        keep, separate, combined, *direct, upload, fused = plans
         assert keep.retained_fx == tuple(n.name for n in gm.graph.nodes if n.op == "call_function"
                                          or n.op == "call_method")
         assert separate.retained_fx == ("stack",)
@@ -283,7 +284,9 @@ def test_stack_plans_before_rewrite(compiler, fn):
             assert p.staging_bytes == ((256 << 10,)*2 if staged else (0, 0))
             assert p.cacheable_bytes == p.staging_bytes
         assert keep.device_scratch_bytes == sum(compact)
-        assert upload.device_scratch_bytes == sum(compact)
+        assert upload.device_scratch_bytes == fused.device_scratch_bytes == sum(compact)
+        assert not fused.retained_fx and fused.completion == "blocking_h2d_then_triton"
+        assert fused.copy_modes == upload.copy_modes
         assert upload.copy_modes == ("contiguous", "contiguous")
         assert not upload.fill_modes and not upload.zero_bytes
         assert separate.device_scratch_bytes == 840
@@ -323,7 +326,7 @@ def test_stack_force_requires_one_verified_region(compiler):
         a, b = images(equal)
         args = (a[:, :, :4].contiguous(), b)
         plans = backend.stack_plans(gm, args)
-        assert [p.rejection for p in plans] == [None]*3 + ["direct_stack_layout"]*4 + [None]
+        assert [p.rejection for p in plans] == [None]*3 + ["direct_stack_layout"]*4 + [None, "direct_stack_layout"]
         with torch.inference_mode(), pytest.raises(UnsupportedRecipe, match="direct_stack_layout"):
             backend(gm, args)
         assert not backend.stats()["live_handles"] and not backend.stats()["inductor_compiles"]
@@ -402,8 +405,9 @@ def test_force_stack_once(cuda_device, fn, choice):
         assert stats["runtime_executions"] == 2*count and not stats["fallbacks"]
         if choice == KEEP:
             assert captured.original is captured.rewritten and not stats["plan_compiles"]
-        elif choice == COMPACT:
-            assert captured.rewritten.code.count("reloc_torch.compact_stack.default") == 1
+        elif choice in (COMPACT, FUSED):
+            op = "compact_stack" if choice == COMPACT else "stack_transfer"
+            assert captured.rewritten.code.count(f"reloc_torch.{op}.default") == 1
             assert "transfer" not in kinds
             assert stats["compact_stack_payload_bytes"] == 2*(a.nbytes + b.nbytes)
             assert stats["compact_stack_copy_calls"] == 4
@@ -425,7 +429,7 @@ def test_staging_uses_configured_ring_and_worker_limits(compiler):
                                transfer_options={"gather_threads": 2})
         try:
             plans = backend.stack_plans(gm, images(pair))
-            assert [p.rejection for p in plans] == [None, "resource_limit", "resource_limit"] + [None]*5
+            assert [p.rejection for p in plans] == [None, "resource_limit", "resource_limit"] + [None]*6
         finally:
             backend.close()
     backend = RelocBackend(compiler=compiler, compute_backend="inductor", transfer_resources=None)
@@ -441,7 +445,7 @@ def test_stack_plans_do_not_route_through_prepared_execution(compiler):
     backend = RelocBackend(compiler=compiler, compute_backend="inductor", prepared_execution=True)
     try:
         plans = backend.stack_plans(torch.fx.symbolic_trace(pair), images(pair))
-        assert [p.rejection for p in plans] == [None, "stack_placement"] + [None]*6
+        assert [p.rejection for p in plans] == [None, "stack_placement"] + [None]*7
     finally:
         backend.close()
 
@@ -514,7 +518,8 @@ def test_compact_stack_validates_both_regions_before_copy(compiler):
     assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
 
 
-def test_compact_stack_scratch_budget(compiler):
+@pytest.mark.parametrize("choice", [COMPACT, FUSED])
+def test_compact_stack_scratch_budget(compiler, choice):
     args = images(pair)
     size = sum(x.nbytes for x in args)
     gm = torch.fx.symbolic_trace(pair)
@@ -522,10 +527,12 @@ def test_compact_stack_scratch_budget(compiler):
         with pytest.raises(ValueError, match="stack_scratch_bytes"):
             RelocBackend(stack_scratch_bytes=invalid)
     for cap in (0, size-1, size):
-        backend = RelocBackend(compiler=compiler, compute_backend="inductor", stack_plan=COMPACT,
+        backend = RelocBackend(compiler=compiler, compute_backend="inductor", stack_plan=choice,
                                stack_scratch_bytes=cap)
         try:
-            *other, compact = backend.stack_plans(gm, args)
+            *other, upload, fused = backend.stack_plans(gm, args)
+            assert upload.rejection == fused.rejection
+            compact = upload if choice == COMPACT else fused
             assert compact.device_scratch_bytes == size < compact.output_bytes
             assert not any(p.rejection for p in other)
             assert compact.rejection == ("stack_scratch_limit" if cap < size else None)
@@ -563,13 +570,14 @@ def test_compact_stack_keeps_pad_semantics_and_operand_order(cuda_device):
 
 
 @pytest.mark.gpu
-def test_compact_stack_no_retry_after_submission(cuda_device, monkeypatch):
+@pytest.mark.parametrize("choice", [COMPACT, FUSED])
+def test_compact_stack_no_retry_after_submission(cuda_device, monkeypatch, choice):
     from reloc_torch import compat, fast
 
     monkeypatch.setattr(fast, "_load_native_views", lambda: None)
 
     monkeypatch.setattr(compat, "compile_inductor", lambda graph, inputs, options: graph)
-    backend = RelocBackend(compute_backend="inductor", stack_plan=COMPACT)
+    backend = RelocBackend(compute_backend="inductor", stack_plan=choice)
     try:
         with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
             a, b = images(pair)
@@ -632,13 +640,14 @@ def test_native_compact_checks_all_storage_before_copy(cuda_device, compiler):
 
 
 @pytest.mark.gpu
-def test_native_compact_reuses_only_geometry(cuda_device, monkeypatch):
+@pytest.mark.parametrize("choice", [COMPACT, FUSED])
+def test_native_compact_reuses_only_geometry(cuda_device, monkeypatch, choice):
     import weakref
     from reloc_torch import compat, transport
 
     ext = pytest.importorskip("pyreloc._pyreloc_torch")
     monkeypatch.setattr(compat, "compile_inductor", lambda graph, inputs, options: graph)
-    backend = RelocBackend(compute_backend="inductor", stack_plan=COMPACT)
+    backend = RelocBackend(compute_backend="inductor", stack_plan=choice)
     try:
         with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
             a, b = images(reverse)
@@ -709,3 +718,76 @@ def test_compact_fake_metadata_without_live_handle():
         out = COMPACT_STACK_OP(sources, "missing", [123], torch.device("cuda:0"))
         assert out.shape == (123,) and out.stride() == (1,) and out.storage_offset() == 0
         assert out.device == torch.device("cuda:0") and out.dtype == torch.float32
+
+
+@pytest.mark.gpu
+def test_fused_stack_corners_and_reordered_uploads(cuda_device):
+    def swapped(a, b):
+        x = pad(a.to("cuda:0"), (0, 3, 0, 2))
+        y = b.to("cuda:0")
+        return torch.stack([y, x])
+
+    backend = RelocBackend(compute_backend="inductor", stack_plan=FUSED)
+    try:
+        with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+            a, b = images(corners)
+            a.view(torch.int32)[0, 1, 1] = 0x7fc01234
+            run = torch.compile(swapped, backend=backend, fullgraph=True, dynamic=False)
+            expected = swapped(a, b)
+            out = run(a, b)
+            a.zero_()
+            b.zero_()
+            assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+            assert backend.stats()["compact_stack_copy_calls"] == 2
+    finally:
+        backend.close()
+
+
+def test_fused_rejects_nonzero_padding_before_registration(compiler):
+    def filled(a, b):
+        return torch.stack([pad(a.to("cuda:0"), (0, 3, 0, 2), value=1.), b.to("cuda:0")])
+
+    backend = RelocBackend(compiler=compiler, compute_backend="inductor", stack_plan=FUSED)
+    try:
+        gm = torch.fx.symbolic_trace(filled)
+        args = images(corners)
+        *_, b1, b2 = backend.stack_plans(gm, args)
+        assert b1.rejection is None and b2.rejection == "direct_stack_layout"
+        with torch.inference_mode(), pytest.raises(UnsupportedRecipe, match="direct_stack_layout"):
+            backend(gm, args)
+        assert not backend.stats()["live_handles"] and not backend.stats()["runtime_executions"]
+    finally:
+        backend.close()
+
+
+@pytest.mark.gpu
+def test_fused_stack_does_not_retry_layout(cuda_device, monkeypatch):
+    from reloc_torch import _stack_triton, compat
+
+    prepare = _stack_triton.prepare
+    calls = []
+
+    def wrap(*args):
+        shape, device, launch = prepare(*args)
+
+        def fail(backing, result):
+            calls.append(torch.cuda.current_stream())
+            launch(backing, result)
+            raise RuntimeError("late layout failure")
+
+        return shape, device, fail
+
+    monkeypatch.setattr(_stack_triton, "prepare", wrap)
+    monkeypatch.setattr(compat, "compile_inductor", lambda graph, inputs, options: graph)
+    backend = RelocBackend(compute_backend="inductor", stack_plan=FUSED)
+    try:
+        with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+            args = images(pair)
+            run = backend(torch.fx.symbolic_trace(pair), args)
+            with pytest.raises(RuntimeError, match="late layout failure"):
+                run(*args)
+            assert calls == [torch.cuda.current_stream()]
+            assert backend.stats()["compact_stack_copy_calls"] == 2
+            assert not backend.stats()["fallbacks"]
+    finally:
+        backend.close()

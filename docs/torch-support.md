@@ -330,7 +330,7 @@ calls, ordered fill modes and initialized bytes. See the
 ### Inspect or force a padded stack plan
 
 For a graph with a single eligible two-image stack, use
-`RelocBackend(compute_backend="inductor")` to inspect all eight plans before
+`RelocBackend(compute_backend="inductor")` to inspect all nine plans before
 editing FX. The first seven IDs match the [DETR controls](../bench/issue430/SEARCH.md).
 The first row delegates the whole region to Inductor through the Sym backend.
 
@@ -344,6 +344,7 @@ The first row delegates the whole region to Inductor through the Sym backend.
 | `detr.v1/direct_geometry` | None | Compact, C3 | None |
 | `detr.v1/direct_geometry_padding` | None | Compact, C2 + C3 | None |
 | `detr.v1/compact_inductor` | Original pads and stack | Compact, B1 | One flat buffer for both images |
+| `detr.v1/compact_triton` | None | Compact, B2 | One flat buffer for both images |
 
 Using `batch` from the example above, the following code inspects the choices
 and explicitly keeps both pads and the join visible to Inductor.
@@ -415,6 +416,23 @@ nonblocking pinned transfers have a separate admission and lifetime contract.
 `compact_stack_copy_calls` for completed uploads. The
 [B1 comparison](../bench/issue448/README.md) checks generated wrappers,
 actual CUDA activity and completed latency against intact Inductor.
+
+### Compact uploads with Triton layout
+
+Force `stack_plan="detr.v1/compact_triton"` with Inductor for an indexed
+CUDA destination. B2 shares B1's scratch limit, upload counters, two
+blocking copies and single stream wait. It requires Triton and the same
+dense CHW, right/bottom positive-zero padding proof as direct placement.
+The layout uses signed 32-bit element indices and one grid row per
+batch/channel plane. A batch with at least 2³¹ elements or more than
+65,535 planes is rejected before registration.
+
+The handle prepares the kernel for the selected device before dispatch.
+One launch on the current stream copies pixel bits and writes every pad
+element in the fresh output. Same-stream allocation keeps the compact
+backing safe through its last read. The layout is asynchronous with
+respect to the host. Neither upload nor layout errors trigger a retry.
+See the [blocking comparison](../bench/issue448/FUSED.md).
 
 ## Integer and boolean layout transfers
 
