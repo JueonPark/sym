@@ -183,3 +183,60 @@ def test_fast_owner_close_fences_wire_copy_without_explicit_drain(compiler, pack
         assert stream.query() and swap._wire_restore.stats()['closed']
         assert torch.equal(out[0].cpu(),packed[0])
     finally: fast.close()
+
+
+def test_packed_kv_rejects_invalid_storage_before_submission():
+    from unittest.mock import Mock
+    from reloc_torch.fast import KVCacheSwap
+
+    swap = KVCacheSwap(Mock(), 4, 8, dtype="float16")
+    cpu = torch.empty(4, 7, 4, 8, dtype=torch.float16)
+    for invalid in (cpu, cpu[0], cpu[:0], cpu[:, :0], cpu.transpose(0, 1), cpu.float(),
+                    cpu[:, :, :3], cpu[:, :, :, :6], cpu.detach().requires_grad_()):
+        with pytest.raises(ValueError, match="packed"):
+            swap.restore_packed_wire(invalid)
+    assert swap._wire_restore is None
+
+
+@pytest.mark.gpu
+def test_packed_kv_nonzero_offset_one_copy_and_fresh_views(packed):
+    from reloc_torch.fast import FastTransfers, KVCacheSwap
+
+    stream = torch.cuda.Stream()
+    with FastTransfers(contexts=1) as fast:
+        swap = KVCacheSwap(fast, 4, 8, dtype="float16")
+        host = packed[1:]
+        with torch.cuda.stream(stream):
+            first = swap.restore_packed_wire(host).transpose(1, 2)
+            check = first.clone()
+        stream.synchronize()
+        assert torch.equal(check.cpu(), host.transpose(1, 2))
+        assert not first.is_contiguous()
+        stats, = fast.stats()["wire_restore"]
+        assert stats["copy_calls"] == stats["packed_groups"] == 1
+        assert stats["payload_bytes"] == host.numel() * host.element_size()
+        host.add_(1)
+        second = swap.restore_packed_wire(host)
+        del host
+    assert torch.equal(first, check)
+    assert torch.equal(second.cpu(), packed[1:])
+    with pytest.raises(RuntimeError, match="closed"):
+        swap.restore_packed_wire(packed)
+
+
+@pytest.mark.gpu
+def test_packed_kv_budget_and_input_guards(packed):
+    from reloc_torch.fast import FastTransfers, KVCacheSwap
+    from reloc_torch.memory import MemoryBudgetError
+
+    with FastTransfers(contexts=1, max_scratch_bytes=packed.nbytes - 1) as fast:
+        swap = KVCacheSwap(fast, 4, 8, dtype="float16")
+        for invalid in (packed[0], packed[:, :-1], packed.transpose(0, 1),
+                        packed.view(4, 7, 8, 4), packed.view(torch.bfloat16),
+                        packed.detach().requires_grad_(), torch._neg_view(packed)):
+            with pytest.raises(ValueError, match="packed"):
+                swap.restore_packed_wire(invalid)
+        with pytest.raises(MemoryBudgetError):
+            swap.restore_packed_wire(packed)
+        stats, = fast.stats()["wire_restore"]
+        assert stats["copy_calls"] == 0
