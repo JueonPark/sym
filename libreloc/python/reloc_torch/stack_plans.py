@@ -12,6 +12,7 @@ KEEP = "detr.v1/keep_fx"
 SEPARATE = "detr.v1/separate_transfers"
 COMBINED = "detr.v1/stack_transfer"
 COMPACT = "detr.v1/compact_inductor"
+FUSED = "detr.v1/compact_triton"
 # Keep the existing stack_h2d spellings and the #430 replay IDs stable.
 DIRECT_MODES = {
     "direct": dict(padding_only=False, specialize=False),
@@ -25,7 +26,7 @@ DIRECT = {
     "detr.v1/direct_geometry": DIRECT_MODES["direct_geometry"],
     "detr.v1/direct_geometry_padding": DIRECT_MODES["direct_geometry_padding"],
 }
-PLAN_IDS = (KEEP, SEPARATE, COMBINED, *DIRECT, COMPACT)
+PLAN_IDS = (KEEP, SEPARATE, COMBINED, *DIRECT, COMPACT, FUSED)
 
 
 @dataclass(frozen=True)
@@ -92,8 +93,10 @@ def choices(region):
     # Each checked part starts with a blocking upload and may end in a pad.
     uploads = {part.members[0] for part in region.stack_parts}
     retained = tuple(name for name in region.members if name not in uploads)
-    yield StackPlan(COMPACT, sources, retained, "compact", compact, sum(compact), output,
-                    "blocking_h2d_then_inductor", copy_modes=("contiguous", "contiguous"))
+    upload = StackPlan(COMPACT, sources, retained, "compact", compact, sum(compact), output,
+                       "blocking_h2d_then_inductor", copy_modes=("contiguous", "contiguous"))
+    yield upload
+    yield replace(upload, plan_id=FUSED, retained_fx=(), completion="blocking_h2d_then_triton")
 
 
 def _staging(plan, layouts, runtime):
@@ -123,7 +126,7 @@ def prepare(backend, region, plan):
     """Bind only the requested alternative. Never register or execute it here."""
     if plan.plan_id == KEEP:
         return plan, (), {}
-    if plan.plan_id == COMPACT and plan.device_scratch_bytes > backend._stack_scratch_bytes:
+    if plan.plan_id in (COMPACT, FUSED) and plan.device_scratch_bytes > backend._stack_scratch_bytes:
         return replace(plan, rejection="stack_scratch_limit"), (), {}
     runtime = backend.runtime
     if type(runtime) is not TransportAdapter or not runtime.available:
@@ -139,7 +142,14 @@ def prepare(backend, region, plan):
     artifact = backend.compile_recipe(region.recipe)
     if plan.plan_id == COMBINED:
         plan = _staging(plan, artifact.layouts, runtime)
-    elif plan.plan_id == COMPACT:
+    elif plan.plan_id in (COMPACT, FUSED):
+        if plan.plan_id == FUSED:
+            # Reuse the native proof of top-left CHW with positive-zero padding.
+            artifact.with_direct_stack()
+            if region.device.index is None:
+                raise UnsupportedRecipe("stack_device", "Triton requires an indexed CUDA device")
+            if plan.output_bytes // 4 >= 2**31 or region.recipe.destination.shape[1].value * 2 > 65535:
+                raise UnsupportedRecipe("stack_grid", "Triton index or grid limit exceeded")
         artifact = artifact.with_compact_stack()
         if (artifact.compact_stack.pitch != plan.device_scratch_bytes or
                 artifact.compact_stack.offsets != [0, plan.wire_bytes[0]]):

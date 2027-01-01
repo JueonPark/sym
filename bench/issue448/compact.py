@@ -5,7 +5,7 @@ from bench.issue401.detr import DETR, PAIRS
 from bench.issue401.graph_study import FX, REPEAT, WARMUPS
 from bench.issue401.shadow_report import distribution
 from bench.issue430.baseline import Baseline, paired_gains
-from reloc_torch.stack_plans import COMPACT, KEEP
+from reloc_torch.stack_plans import COMPACT, FUSED, KEEP
 
 
 class Compact(Baseline):
@@ -31,7 +31,7 @@ class Compact(Baseline):
         return (model, batches), provenance
 
     def wires(self, name):
-        return dict.fromkeys((FX, REPEAT, KEEP, COMPACT), super().wires(name)[FX])
+        return dict.fromkeys((FX, REPEAT, *self.execution["plans"]), super().wires(name)[FX])
 
     def backend(self, path):
         from reloc_torch import RelocBackend
@@ -41,17 +41,19 @@ class Compact(Baseline):
 
     def verify_rewrite(self, name, path, after, stats):
         calls = 1 + WARMUPS + self.samples
-        native = int(path == COMPACT)
+        native = int(path in (COMPACT, FUSED))
+        b1, b2 = int(path == COMPACT), int(path == FUSED)
         if (stats["inductor_compiles"] != 1 or stats["inductor_executions"] != calls
                 or stats["live_handles"] != native or stats["plan_compiles"] != native
                 or stats["runtime_executions"] != native*calls or stats["native_executions"] != native*calls
                 or stats["compact_stack_payload_bytes"] != native*calls*self.wires(name)[path]
                 or stats["compact_stack_copy_calls"] != 2*native*calls or stats["fallbacks"]
                 or stats["staging_decisions"] or stats["async_h2d_bytes"]
-                or after.count("reloc_torch.compact_stack.default") != native
-                or after.count("aten.as_strided.default") != 2*native
+                or after.count("reloc_torch.compact_stack.default") != b1
+                or after.count("reloc_torch.stack_transfer.default") != b2
+                or after.count("aten.as_strided.default") != 2*b1
                 or after.count(".to(") != 2*(1-native)
-                or after.count(".pad(") != 2 or after.count("torch.stack(") != 1):
+                or after.count(".pad(") != 2*(1-b2) or after.count("torch.stack(") != 1-b2):
             raise ValueError(f"unexpected compact stack execution in {name} on {path}")
 
     def verify(self, name, case, decision):

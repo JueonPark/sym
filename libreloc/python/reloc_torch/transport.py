@@ -308,11 +308,29 @@ def prepare_compact(artifact, device, scratch_bytes):
 def execute_placement(entry, sources, out_shape, device):
     """Validate every slot before submitting the first blocking H2D."""
     import torch
-    from .recipe import RepeatedReadRecipe, UnbindRecipe
-    from .runtime import _fallback, suspend_interception
+    from .runtime import suspend_interception
 
     if entry.closed:
         raise RuntimeError("execution entry is closed")
+    if entry.compact_layout is not None:
+        shape, expected_device, launch = entry.compact_layout
+        if tuple(out_shape) != shape or device != expected_device:
+            raise RuntimeError("placement signature mismatch")
+        with suspend_interception(), torch.cuda.device(device):
+            # Allocate both tensors on the launch stream before the first H2D.
+            # Its allocator orders reuse of the backing after the layout read.
+            result = torch.empty(shape, dtype=torch.float32, device=device)
+            backing = _place(entry, sources, entry.compiled.compact_shape, device)
+            launch(backing, result)
+            return result
+    return _place(entry, sources, out_shape, device)
+
+
+def _place(entry, sources, out_shape, device):
+    import torch
+    from .recipe import RepeatedReadRecipe, UnbindRecipe
+    from .runtime import _fallback, suspend_interception
+
     artifact = entry.compiled
     if entry.compact_placement is not None:
         placement, shape, expected_device = entry.compact_placement

@@ -116,6 +116,7 @@ class ExecutionEntry:
         self.fx_region = False
         self.forced_plan = None
         self.compact_placement = None
+        self.compact_layout = None
         self.fallback_calls = 0
         self._lock = threading.Lock()
 

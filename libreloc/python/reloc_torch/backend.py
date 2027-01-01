@@ -139,7 +139,7 @@ class RelocBackend:
     for a single two-image region. An unavailable choice raises before
     rewriting the graph. Omit this option to keep normal backend behavior.
     ``stack_scratch_bytes`` bounds the compact CUDA backing for the
-    ``detr.v1/compact_inductor`` plan separately from the final output.
+    Inductor and Triton layout plans separately from the final output.
     ``compute_backend="inductor"`` passes the rewritten graph through Inductor
     and requires no_grad/inference_mode at capture and execution. Compilation
     errors propagate; CUDA graph capture and training are not supported in this
@@ -680,6 +680,12 @@ class RelocBackend:
             if isinstance(candidate.recipe, StackRecipe) and compiled.compact_stack is not None:
                 from .transport import prepare_compact
                 entry.compact_placement = prepare_compact(compiled, device, self._stack_scratch_bytes)
+                if self._stack_plan == stack_plans.FUSED:
+                    try:
+                        from ._stack_triton import prepare
+                    except ImportError as error:
+                        raise UnsupportedRecipe("triton_unavailable", str(error)) from error
+                    entry.compact_layout = prepare(compiled.recipe, device)
             entry.row_upload = getattr(candidate, "row_upload", None)
             with self._lock:
                 self._require_open()
@@ -690,7 +696,7 @@ class RelocBackend:
                     entry.row_uploads = self._row_uploads
                 registration = self._registry.register(entry)
                 self._live[registration] = entry
-            if isinstance(candidate.recipe, StackRecipe) and compiled.compact_stack is not None:
+            if self._stack_plan == stack_plans.COMPACT:
                 _insert_compact_stack(graph, nodes, candidate, compiled, registration.handle)
                 registrations.append(registration)
                 replaced += 1
