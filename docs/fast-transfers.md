@@ -262,3 +262,46 @@ type registry.
 - `bindIndexed` over a caller-owned span (`bind_indexed_from_pointer`).
 - A vectorized per-channel dequantize kernel (`char4` → `float4`, one scale
   per quad) with bit-identical results.
+
+## Layerwise KV offload
+
+`KVCacheSwap.layerwise` opens one append-only inference request. It accepts
+one ready, immutable, contiguous pinned CPU prefix in
+`[2 * layers, sequence, heads, head_dim]` order, alternating K and V. Use
+the swap's dtype. Keep the prefix and its storage unchanged until close.
+The existing `restore`, `restore_wire` and `evict` paths keep their contracts.
+
+```python
+# Each decoder step supplies one [heads, tokens, head_dim] pair per layer.
+with swap.layerwise(prefix, group_layers=3, max_new_tokens=64) as request:
+    for tokens, projections in steps:
+        with request.step(tokens):
+            for layer, (key, value) in enumerate(projections):
+                k, v = request.update(layer, key, value)
+                attend(layer, k, v)
+```
+
+Call every layer exactly once in ascending order on the step's thread and
+current CUDA stream. Order producers on that stream before `update`.
+Each call returns fresh head-major tensors including the new rows. They can
+be held across steps and slot reuse. Apply normal Torch stream dependencies
+when passing them to another stream. `request.length` advances on successful
+step exit. A step may use a different stream from its predecessor.
+
+The group width must divide the layer count. The request allocates one or
+two GPU slots, starts the next upload on a side stream and waits for each
+group just before use. Once both new tensors are assembled, a stream wait
+orders the group's writeback and subsequent slot reuse. The pinned journal
+holds only appended rows. The next step reloads both the original prefix
+and the populated journal. Set `prefetch=False` for the same transfers on
+the caller stream. Call `drain()` for host completion. Context exit closes
+the request and releases scratch. A cancelled or failed step invalidates
+the request and drains outstanding work without replay.
+
+`max_new_tokens` includes the first suffix. The per-request pinned limit
+(`max_pinned_bytes`, default 4 GiB) charges the entire prefix storage plus
+the journal. Explicit device slots must fit
+`owner.contexts * owner.max_scratch_bytes`. The limits exclude caller-held
+attention outputs, allocator reservations and other requests. Check
+`request.stats()` for declared bytes, copy counts, traffic and completed
+steps. See the [Qwen example and matched controls](../bench/issue249/README.md).
