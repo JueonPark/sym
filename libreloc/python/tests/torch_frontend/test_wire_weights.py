@@ -257,7 +257,8 @@ def test_replacement_with_outstanding_revision_and_bounded_prefetch(compiler, cu
 
 @pytest.mark.gpu
 @pytest.mark.parametrize('mode', [1, 2, 3, 4, 5, 6])
-def test_failed_wire_upload_releases_or_quarantines_charged_snapshot(mode, cuda_device):
+@pytest.mark.parametrize('path', ['wire', 'bound'])
+def test_failed_wire_upload_releases_or_quarantines_charged_snapshot(mode, cuda_device, path):
     from pathlib import Path
     import os
     import subprocess
@@ -266,6 +267,6 @@ def test_failed_wire_upload_releases_or_quarantines_charged_snapshot(mode, cuda_
     shim = Path(pyreloc.__file__).resolve().parent.parent / 'libtyped_dispatch_faults.so'
     env = dict(os.environ, LD_PRELOAD=str(shim), SYM_DISPATCH_FAULT_SHIM=str(shim))
     result = subprocess.run([sys.executable, str(Path(__file__).with_name('async_fault_scenario.py')),
-                             str(mode), 'wire'], env=env, text=True, capture_output=True, timeout=45)
+                             str(mode), path], env=env, text=True, capture_output=True, timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"passed": true' in result.stdout

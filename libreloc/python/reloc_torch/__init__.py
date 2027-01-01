@@ -43,6 +43,7 @@ __all__ = (
     "PreparedWeights",
     "PreparedTransfers",
     "PreparedWireWeights",
+    "PreparedWeightGroup",
     "TransferResources",
     "IndexedH2DPolicy",
     "AUTO",
@@ -111,6 +112,10 @@ def __getattr__(name):
         from .placement import PlacementPolicy, PlacementProfile
         globals().update(PlacementPolicy=PlacementPolicy, PlacementProfile=PlacementProfile)
         return globals()[name]
+    if name == "PreparedWeightGroup":
+        from .weight_group import PreparedWeightGroup
+        globals()[name] = PreparedWeightGroup
+        return PreparedWeightGroup
     if name == "PreparedWireWeights":
         from .wire_weights import PreparedWireWeights
         globals()[name] = PreparedWireWeights

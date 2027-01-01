@@ -6,6 +6,7 @@ load_state_dict and changed scales require another prepare(). Inputs must be
 ready and stable for the duration of prepare(); no writable CPU alias escapes.
 This deliberately differs from PreparedWeights' conservative live-slot cache.
 """
+from collections import OrderedDict
 from dataclasses import dataclass
 import os
 from threading import RLock
@@ -71,7 +72,7 @@ class PreparedWireWeights:
 
     def __init__(self, device='cuda:0', *, compiler=None, pin_memory=True,
                  max_prepared_bytes=1 << 30, max_pinned_bytes=1 << 30,
-                 max_entries=4096, max_in_flight=2, max_output_bytes=128 << 20,
+                 max_entries=4096, max_prepared_groups=16, max_in_flight=2, max_output_bytes=128 << 20,
                  max_scratch_bytes=64 << 20, gather_threads=8, dtype='float32'):
         import torch
         from .compiler import CompilerClient
@@ -80,6 +81,11 @@ class PreparedWireWeights:
 
         if type(pin_memory) is not bool:
             raise TypeError('pin_memory must be bool')
+        if type(max_prepared_groups) is not int or max_prepared_groups < 0:
+            raise ValueError('max_prepared_groups must be a nonnegative integer')
+        self._group_limit = max_prepared_groups
+        self._groups = OrderedDict()
+        self._handles = weakref.WeakSet()
         self._max_entries = _positive(max_entries, 'max_entries')
         self._budget = _Budget(_positive(max_prepared_bytes, 'max_prepared_bytes'),
                                _positive(max_pinned_bytes, 'max_pinned_bytes'), self._max_entries)
@@ -171,6 +177,7 @@ class PreparedWireWeights:
                     prepared_bytes=size, pinned_bytes=pinned))
                 self._entries[name] = _Entry(packed, template, bindings,
                     template.capability, template.selection, info)
+                self._evict(name)
                 self._revision = revision
                 return info
             except BaseException:
@@ -191,8 +198,15 @@ class PreparedWireWeights:
             self._open()
             if name is None:
                 self._entries.clear()
+                self._groups.clear()
             else:
                 del self._entries[name]
+                self._evict(name)
+
+    def _evict(self, name):
+        for names in tuple(self._groups):
+            if name in names:
+                del self._groups[names]
 
     def _transfer_queue(self):
         if self._queue is None:
@@ -204,35 +218,69 @@ class PreparedWireWeights:
             self._queue = TransferQueue(self._device, **self._queue_options)
         return self._queue
 
+    def _resolve(self, names):
+        if isinstance(names, str):
+            raise TypeError('use a sequence of weight names')
+        names = tuple(names)
+        self._open()
+        if not 1 <= len(names) <= 256:
+            raise ValueError('a group must contain between 1 and 256 weights')
+        entries = tuple(self._entries[name] for name in names)
+        size = sum(e.info['output_bytes'] for e in entries)
+        if size > self._queue_options['max_output_bytes']:
+            raise BufferError('transfer queue output/slot budget exceeded')
+        return names, entries, size
+
+    def _bind(self, entries):
+        from .fast import _load_native_views
+        from .weight_group import _WeightBinding
+
+        queue = self._transfer_queue()
+        bridge = _load_native_views()
+        if bridge is None:
+            return None
+        return _WeightBinding(bridge, entries, queue.device)
+
+    def prepare_group(self, names):
+        """Capture ordered revisions, including scales, until handle close.
+
+        Without the Torch extension the same snapshots use one-shot requests.
+        Neither replacement nor invalidation changes a captured group.
+        """
+        from .weight_group import PreparedWeightGroup
+
+        self._check()
+        with self._lock:
+            _, entries, size = self._resolve(names)
+            handle = PreparedWeightGroup(self, entries, self._bind(entries), size)
+            self._handles.add(handle)
+            return handle
+
     def _group(self, names):
+        self._check()
+        with self._lock:
+            return self._one_shot(self._resolve(names)[1])
+
+    def _one_shot(self, entries):
         from .dispatch import PreparedTypedTransfer
         from .group import prepare_transfer_group
         from .runtime import ConcreteDescriptor
         from .transport import _storage_view
 
-        self._check()
-        with self._lock:
-            self._open()
-            if isinstance(names, str):
-                raise TypeError('use a sequence of weight names')
-            names = tuple(names)
-            if not 1 <= len(names) <= 256:
-                raise ValueError('a group must contain between 1 and 256 weights')
-            entries = [self._entries[name] for name in names]
-            device = self._transfer_queue().device
-            requests = []
-            for entry in entries:
-                source, native = entry.source, entry.template
-                destination = ConcreteDescriptor(tuple(source.shape), tuple(source.stride()), self.output_dtype,
-                                                 device)
-                # Strong ownership replaces value freshness checks ONLY here:
-                # neither packed source nor bound parameters escape this owner.
-                # Ordinary prepare_typed_transfer retains its full recheck.
-                requests.append(PreparedTypedTransfer(self._compiled, source, entry.bindings,
-                    None, destination, 'h2d', device, _storage_view(source, 'host', -1),
-                    'auto', None, self._queue_options['gather_threads'], {}, {},
-                    entry.capability, entry.selection, template=native))
-            return prepare_transfer_group(requests)
+        device = self._transfer_queue().device
+        requests = []
+        for entry in entries:
+            source, native = entry.source, entry.template
+            destination = ConcreteDescriptor(tuple(source.shape), tuple(source.stride()), self.output_dtype,
+                                             device)
+            # Strong ownership replaces value freshness checks ONLY here:
+            # neither packed source nor bound parameters escape this owner.
+            # Ordinary prepare_typed_transfer retains its full recheck.
+            requests.append(PreparedTypedTransfer(self._compiled, source, entry.bindings,
+                None, destination, 'h2d', device, _storage_view(source, 'host', -1),
+                'auto', None, self._queue_options['gather_threads'], {}, {},
+                entry.capability, entry.selection, template=native))
+        return prepare_transfer_group(requests)
 
     def _submission_entries(self, names):
         """Borrow a consistent set of revisions for FastWeights submission only."""
@@ -254,9 +302,26 @@ class PreparedWireWeights:
 
     def submit(self, names):
         """Submit one named group; return a completion owning that revision."""
+        return self._submit_current(names)
+
+    def _submit_current(self, names, window=None):
         self._check()
         with self._lock:
-            return self._transfer_queue_checked().submit(self._group(names))
+            names, entries, size = self._resolve(names)
+            binding = self._groups.get(names)
+            if binding is not None:
+                self._groups.move_to_end(names)
+            elif self._group_limit:
+                binding = self._bind(entries)
+                if binding is not None:
+                    self._groups[names] = binding
+                    if len(self._groups) > self._group_limit:
+                        self._groups.popitem(last=False)
+            return self._submit_group(binding, entries, size, window)
+
+    def _submit_group(self, binding, entries, size, window=None):
+        group = binding if binding is not None else self._one_shot(entries)
+        return self._queue._submit(group, size, prepared=binding is not None, window=window)
 
     def _transfer_queue_checked(self):
         self._open()
@@ -275,13 +340,14 @@ class PreparedWireWeights:
         self._check()
         with self._lock:
             queue = self._transfer_queue_checked()
-            return queue.prefetch(self._group(names) for names in name_groups)
+            from .asynchronous import PrefetchWindow
+            return PrefetchWindow(queue, name_groups, submit_names=self._submit_current)
 
     def stats(self):
         self._check()
         with self._lock:
             with self._budget.lock:
-                result = dict(entries=len(self._entries), live_snapshots=self._budget.entries,
+                result = dict(cached_groups=len(self._groups), entries=len(self._entries), live_snapshots=self._budget.entries,
                     revisions=self._revision, closed=self._closed,
                     prepared_bytes=self._budget.live, pinned_bytes=self._budget.pinned,
                     peak_prepared_bytes=self._budget.peak, peak_pinned_bytes=self._budget.pin_peak)
@@ -292,6 +358,9 @@ class PreparedWireWeights:
         self._check()
         with self._lock:
             self._closed = True
+            for handle in tuple(self._handles):
+                handle.close()
+            self._groups.clear()
             self._entries.clear()
             if self._queue is not None:
                 self._queue.close()

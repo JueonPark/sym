@@ -159,93 +159,8 @@ int64_t tempBytes(const Program &p, uint32_t from, uint32_t to,
   return bytes;
 }
 
-//===----------------------------------------------------------------------===//
-// View validation for typed programs: dense source of the program's own
-// descriptor, dense destination of exactly the padded result.
-//===----------------------------------------------------------------------===//
-
-template <typename Layout>
-bool isDense(const Layout &view) {
-  int64_t expected = 1;
-  for (size_t k = view.extents.size(); k-- > 0;) {
-    if (view.extents[k] != 1 && view.strides[k] != expected)
-      return false;
-    if (__builtin_mul_overflow(expected, view.extents[k], &expected))
-      return false;
-  }
-  return true;
-}
-
-template <typename Layout>
-std::optional<TransferError>
-checkProgramLayout(const Program &program, const Layout &view, size_t span,
-                   bool isSource, TransferDirection direction) {
-  const char *what = isSource ? "source" : "destination";
-  if (direction == TransferDirection::HostToDevice && isSource &&
-      view.kind == MemoryKind::Cuda)
-    return fail("direction_mismatch",
-                "host-to-device source must be host memory");
-  if (direction == TransferDirection::DeviceToHost && !isSource &&
-      view.kind == MemoryKind::Cuda)
-    return fail("direction_mismatch",
-                "device-to-host destination must be host memory");
-  const uint32_t boundary =
-      isSource ? 0 : static_cast<uint32_t>(program.stages.size());
-  if (view.elementSize != typed::widthAt(program, boundary))
-    return fail("plan_mismatch",
-                std::string(what) +
-                    " element size differs from the typed "
-                    "program's " +
-                    std::string(isSource ? "source" : "result") + " type");
-  if (!isDense(view))
-    return fail("unsupported_layout",
-                std::string(what) + " view must be dense row-major");
-  if (isSource && !program.pooledTables.empty()) {
-    // Pooled programs validated their tables at preparation; the nominal
-    // source view only names the first table's allocation.
-    if (direction != TransferDirection::HostToDevice ||
-        view.kind != MemoryKind::Host)
-      return fail("plan_mismatch", "pooled producers upload from the host");
-    return std::nullopt;
-  }
-  if (!program.mask.empty() && (direction != TransferDirection::HostToDevice ||
-                                view.extents != program.plan.resultExtents))
-    return fail("plan_mismatch",
-                "masked fill requires the declared dense H2D shape");
-  if (isSource && program.indexedSourceRows) {
-    if (direction != TransferDirection::HostToDevice ||
-        view.extents != program.indexedSourceExtents)
-      return fail("plan_mismatch",
-                  "indexed source requires the prepared host row shape");
-    return std::nullopt; // the source spans the whole indexed table.
-  }
-  const int64_t expectedBytes = typed::bytesAt(program, boundary, !isSource);
-  if (span != static_cast<size_t>(expectedBytes))
-    return fail("plan_mismatch", std::string(what) + " view spans " +
-                                     std::to_string(span) +
-                                     " bytes but the typed program needs " +
-                                     std::to_string(expectedBytes));
-  if (isSource) {
-    int64_t elements = 1;
-    for (int64_t e : view.extents)
-      elements *= e;
-    if (elements != program.sourceElements)
-      return fail("plan_mismatch",
-                  "source view element count differs from the program's "
-                  "source descriptor");
-  }
-  return std::nullopt;
-}
-
-std::optional<TransferError> checkView(const Program &program,
-                                       const BufferView &view, bool isSource,
-                                       TransferDirection direction) {
-  auto span = viewSpanBytes(view, isSource ? "source" : "destination");
-  if (auto *error = std::get_if<TransferError>(&span))
-    return *error;
-  return checkProgramLayout(program, view, std::get<size_t>(span), isSource,
-                            direction);
-}
+using group_detail::checkView;
+using group_detail::isDense;
 
 //===----------------------------------------------------------------------===//
 // Execution helpers.
@@ -1230,62 +1145,6 @@ DispatchRequest makeRequest(const Program &program, const BufferView &source,
 }
 
 } // namespace
-
-std::optional<TransferError>
-group_detail::checkTyped(const DispatchTemplate &plan, const TensorSpec &source,
-                         const TensorSpec &destination) {
-  if (auto error = checkProgramLayout(plan.program, source.layout(),
-                                      source.spanBytes(), true, plan.direction))
-    return error;
-  if (auto error =
-          checkProgramLayout(plan.program, destination.layout(),
-                             destination.spanBytes(), false, plan.direction))
-    return error;
-  if (plan.cuda != (source.layout().kind == MemoryKind::Cuda ||
-                    destination.layout().kind == MemoryKind::Cuda))
-    return fail("backend_mismatch",
-                "views do not match the prepared device end");
-  return std::nullopt;
-}
-
-Report group_detail::typedReport(const Program &program,
-                                 TransferDirection direction,
-                                 const Selection &choice) {
-  Report report;
-  report.implementation = choice.row.label();
-  if (hasTypedId(program))
-    report.implementationId = typedId(direction, report.implementation);
-  report.policy = choice.policy;
-  report.placementReason = choice.reason;
-  report.method = choice.row.method;
-  report.wireBoundary = choice.row.wireBoundary;
-  report.sourceBytes =
-      program.indexedSourceRows
-          ? program.indexedSourceRows *
-                (program.gatherAxis >= 0 ? program.gatherColumns
-                                         : program.indexedRowElements) *
-                typed::widthAt(program, 0)
-          : program.plan.sourceBytes;
-  report.wireBytes = choice.row.wireBytes;
-  report.destinationBytes = program.plan.destinationBytes;
-  report.parameterBytes = program.plan.parameterBytes;
-  report.deviceTempBytes = choice.row.deviceTempBytes;
-  report.artifactVersion = !program.mask.empty()       ? 4
-                           : program.indexedSourceRows ? 2
-                                                       : 1;
-  const Implementation &row = choice.row;
-  const uint32_t stages = static_cast<uint32_t>(program.stages.size());
-  if (row.id == kCpuReference)
-    report.hostKernel =
-        typed::hostKernelName(typed::hostKernel(program, 0, stages));
-  else if (row.id == kCpuStagesCudaStages)
-    report.hostKernel =
-        typed::hostKernelName(typed::hostKernel(program, 0, row.wireBoundary));
-  else if (row.id == kCudaStagesThenCpu)
-    report.hostKernel = typed::hostKernelName(
-        typed::hostKernel(program, row.wireBoundary, stages));
-  return report;
-}
 
 //===----------------------------------------------------------------------===//
 // Capability.

@@ -12,7 +12,7 @@ from reloc_torch import CompilerClient, TransferQueue
 from test_async_transfers import artifact, group
 
 mode = int(sys.argv[1])
-wire = len(sys.argv) > 2 and sys.argv[2] == 'wire'
+wire = len(sys.argv) > 2 and sys.argv[2] in ('wire', 'bound')
 shim = ctypes.CDLL(os.environ['SYM_DISPATCH_FAULT_SHIM'])
 shim.sym_dispatch_fault_mode.argtypes = [ctypes.c_int]
 compiled = artifact(CompilerClient.from_environment())
@@ -44,9 +44,10 @@ handle = None
 try:
     # Three copies make the earlier member genuinely in-flight for modes 3/4.
     from reloc_torch import prepare_transfer_group
-    prepared = (weights._group(['w'] * 3) if wire else
+    prepared = (weights.prepare_group(['w'] * 3) if wire and sys.argv[2] == 'bound' else
+                weights._group(['w'] * 3) if wire else
                 prepare_transfer_group(tuple(group(compiled, source).requests[0] for _ in range(3))))
-    handle = queue.submit(prepared)
+    handle = prepared.submit() if wire and sys.argv[2] == 'bound' else queue.submit(prepared)
     assert mode in (5, 6)
     shim.sym_dispatch_fault_mode(mode)
     handle.wait()

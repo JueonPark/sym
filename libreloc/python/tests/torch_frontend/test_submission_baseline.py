@@ -46,7 +46,8 @@ def test_wire_probe_separates_first_and_warm_submissions(cuda_device, path):
     assert warm['parameter_snapshots'] == 0
     assert len(row['completed_ns']) == len(row['submit_ns']) >= 30
     if path == 'direct':
-        assert warm['python_requests'] == warm['reports'] == 20
+        assert warm['python_requests'] == 20
+        assert warm['reports'] == 10  # close reuses the immutable wait snapshot
         assert warm['python_groups'] == warm['native_groups'] == 10
         assert warm['full_views'] == 40
         assert warm['rebinds'] == 0

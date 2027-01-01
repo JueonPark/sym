@@ -12,7 +12,43 @@ def _account_binder(owner_ref, binder):
                 owner._prepared_counts[key] += value
 
 
-class PreparedGroup:
+class _PreparedSlots:
+    """One checked binder, one mutable request per outstanding submission.
+
+    The caller holds its owner/queue lock and admits work before acquisition.
+    Only successfully drained requests can return to the free list.
+    """
+
+    def __init__(self, bridge, members):
+        self._binder = bridge.PreparedTensorGroup(members)
+        self._free = []
+        self._slots = 0
+
+    def _acquire(self, sources, outputs):
+        native = self._free.pop() if self._free else None
+        try:
+            if native is None:
+                native = self._binder.prepare(sources, outputs)
+                self._slots += 1
+            else:
+                self._binder.rebind(native, sources, outputs)
+        except BaseException as error:
+            if native is not None:
+                self._free.append(native)  # failed binding is atomic
+            import pyreloc
+            if isinstance(error, pyreloc.TransferError):
+                raise RuntimeError(f"transfer group failed: {error}") from error
+            raise
+        return native
+
+    def _recycle(self, native, failed):
+        if failed:
+            self._slots -= 1
+        else:
+            self._free.append(native)
+
+
+class PreparedGroup(_PreparedSlots):
     """Immutable program revisions with up to ``owner.contexts`` reusable slots.
 
     Source values are read on every submission. Sources must stay unchanged
@@ -38,12 +74,11 @@ class PreparedGroup:
                             program.direction, program.signature_dtype, d.dtype,
                             program.signature[0], program.signature[1], program._view_device,
                             d.shape, d.strides, d.device.index if d.device.type == 'cuda' else -1))
-        self._binder = bridge.PreparedTensorGroup(members)
+        super().__init__(bridge, members)
         self._accounting = finalize(self, _account_binder, ref(owner), self._binder)
         self._accounting.atexit = False
         self._host = any(p.direction == 'd2h' for p in self._programs)
-        self._free, self._active = [], deque()
-        self._slots = 0
+        self._active = deque()
         self._closed = False
         owner._prepared_handles.add(self)
         owner._prepared_counts['handles_created'] += 1
@@ -79,20 +114,7 @@ class PreparedGroup:
         with torch.cuda.stream(self._owner._stream):
             if outputs is None:
                 outputs = self._owner._allocate_outputs(self._programs, pin_outputs=pin_outputs)
-        native = self._free.pop() if self._free else None
-        try:
-            if native is None:
-                native = self._binder.prepare(sources, outputs)
-                self._slots += 1
-            else:
-                self._binder.rebind(native, sources, outputs)
-        except BaseException as error:
-            if native is not None:
-                self._free.append(native)  # failed binding is atomic
-            import pyreloc
-            if isinstance(error, pyreloc.TransferError):
-                raise RuntimeError(f"transfer group failed: {error}") from error
-            raise
+        native = self._acquire(sources, outputs)
         try:
             completion = self._owner._launch_group(native, sources, outputs, extra_owners, gather_threads,
                                                    host=self._host, device_layout=device_layout,
@@ -107,10 +129,7 @@ class PreparedGroup:
 
     def _release(self, completion, native, *, failed=False):
         self._active.remove(completion)
-        if failed or self._closed:
-            self._slots -= 1
-        else:
-            self._free.append(native)
+        self._recycle(native, failed or self._closed)
 
     def close(self):
         self._owner._check_process()
