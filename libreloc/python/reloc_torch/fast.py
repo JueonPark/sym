@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from copy import deepcopy
 import os
 from threading import RLock
-from weakref import WeakSet
+from weakref import WeakSet, ref
 
 import pyreloc
 
@@ -1311,13 +1311,13 @@ class FastWeights:
             # eviction waits and keep the packed sources private to submission.
             for name, (template, source) in zip(names, self.weights._submission_entries(names)):
                 entry = self._entries.get(name)
-                if entry is None or entry[1] is not source:
+                if entry is None or entry[1]() is not source:
                     if entry is not None:
                         self.owner._invalidate_program(entry[0])
                     entry = self._entries[name] = (_WireEntry(self.owner, template, source,
                                                               getattr(self.weights, 'output_dtype', 'float32')),
-                                                   source)
-                items.append(entry)
+                                                   ref(source))
+                items.append((entry[0], source))
             return items
 
     def submit(self, names, *, outputs=None, device_layout=False, gather_threads=1):

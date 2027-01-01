@@ -25,7 +25,8 @@ def measure(case, path):
 
     def owners(stack):
         weights = stack.enter_context(PreparedWireWeights(
-            dtype='float16', gather_threads=1, max_in_flight=1, max_scratch_bytes=SCRATCH))
+            dtype='float16', gather_threads=1, max_in_flight=1, max_scratch_bytes=SCRATCH,
+            **({'max_prepared_groups': 0} if hasattr(PreparedWireWeights, 'prepare_group') else {})))
         if path == 'direct':
             return weights, None, weights
         fast = stack.enter_context(FastTransfers(contexts=1, gather_threads=1, max_scratch_bytes=SCRATCH))

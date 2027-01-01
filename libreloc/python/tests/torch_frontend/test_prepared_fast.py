@@ -125,7 +125,8 @@ def test_weight_revision_replaces_implicit_handle_and_retains_old_inflight_value
         weights.prepare('w', q, scale)
         loader = FastWeights(runtime, weights)
         old = loader.submit(['w'])
-        old_source = weakref.ref(loader._entries['w'][1])
+        old_source = loader._entries['w'][1]
+        assert old_source() is not None
         weights.prepare('w', q, scale * 2)
         new = loader.submit(['w'])
         assert torch.equal(old.wait()[0], q.float().t().contiguous().to(cuda_device))

@@ -3,9 +3,9 @@
 `PreparedWireWeights` owns an inference checkpoint in the final INT8 wire
 layout. A dense CPU `q[in, out]` and FP32 `scale[out]` become one private INT8
 `[out, in]` allocation and immutable native scale metadata. Loads upload INT8
-and dequantize into fresh contiguous FP32 `[out, in]` outputs. Arithmetic is
+and by default dequantize into fresh contiguous FP32 `[out, in]` outputs. Arithmetic is
 exactly `float32(q) * scale`, with zero point zero and output channel axis zero.
-No implicit quantization, FP16 conversion, or FP32 weight expansion occurs.
+With `dtype="float16"`, the fused device kernel casts that FP32 product to FP16.
 
 ```python
 from reloc_torch import PreparedWireWeights
@@ -25,11 +25,56 @@ compiler-produced identity/dequantization recipe. It obeys the caller's Torch
 CPU thread setting. The symbolic recipe compiles once per owner. This is
 explicit value preparation; it does not claim that symbolic compilation alone
 folds checkpoint values. Warm loads never scan the original weights or scales.
-They validate fresh buffer descriptors and reuse the immutable dispatch template.
+They check live tensor metadata and storage against the bound specifications.
 The native `cpu_stages_cuda_stages@0` row now uploads identity-layout inputs
 without a second host gather/staging copy; its report says `direct_dense` and
 zero host transformation bytes. Other layouts and nonzero stage boundaries
 retain their existing transformations.
+
+## Reusing an ordered group
+
+Use `prepare_group` for a stable set of 1–256 names. It captures the current
+revisions in order, including duplicates and bound scales. A scale-only
+replacement is a new revision. This example assumes room for both snapshots.
+
+```python
+with PreparedWireWeights("cuda:0", dtype="float16") as weights:
+    v1 = weights.prepare("up", q, scale)
+    with weights.prepare_group(["up"]) as fixed:
+        assert fixed.revisions == (v1["revision"],)
+        weights.prepare("up", q, scale * 2)
+        with fixed.submit() as pending:
+            original = pending.wait()       # captured scale
+        current = weights.load_many(["up"]) # doubled scale
+        with fixed.submit() as pending:
+            again = pending.wait()          # fresh output, captured scale
+```
+
+`submit(names)`, `load_many(names)` and each step of `prefetch(groups)` resolve
+current revisions under the publication lock. A bounded LRU keeps 16 ordered
+groups by default. Successful replacement or invalidation drops every cached
+group containing the name. Set `max_prepared_groups=0` for one-shot submission
+of changing groups. Without the optional Torch extension, even explicit
+handles use the one-shot path with captured snapshots (`fixed.native == False`).
+Unsupported live inputs and custom layouts belong on the general transfer
+path. Binding and execution errors propagate without fallback or retry.
+
+Explicit handles own their binder separately. Closing a handle releases its
+reference while pending work keeps its revision. Close completions even after
+`wait()`. A queue slot, its output reservation and the checked native request
+remain busy through consumer retirement. `wait_stream()` records consumer
+use. Call `release()` after enqueueing the last consumer and `close()` to drain.
+All paths share the owner's in-flight, output and scratch limits. A full queue
+raises `BufferError`. Prefetch can first retire its own oldest completion.
+Owner close invalidates group handles and drains the queue.
+
+`fixed.stats()` counts registrations, request constructions, full views and
+rebinds. A new concurrent submission may build another request, up to
+`max_in_flight`. Warm slots rebind live storage and allocate fresh outputs.
+`wait()` returns a per-call immutable report. The snapshot byte budget below
+excludes native plan and scale copies in each binder and slot. Bound this
+overhead with the cache limit, group size, queue depth and number of explicit
+handles. Release unused handles, especially for large channel counts.
 
 ## Freshness and lifetime
 

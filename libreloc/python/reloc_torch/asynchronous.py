@@ -34,6 +34,14 @@ def _output_bytes(group):
                * getattr(torch, d.dtype).itemsize for d in group.destinations)
 
 
+def _freeze_report(value):
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_report(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(map(_freeze_report, value))
+    return value
+
+
 class TransferCompletion:
     """One submitted group, retaining input/output owners until safe.
 
@@ -44,8 +52,10 @@ class TransferCompletion:
     Cancellation cannot retract CUDA work already submitted.
     """
 
-    def __init__(self, queue, group, native, tensors, descriptors, size):
+    def __init__(self, queue, group, native, tensors, descriptors, size, slot=None):
         self._queue, self._group, self._native = queue, group, native
+        self._slot = slot
+        self._snapshot = None
         self._tensors, self._descriptors, self._size = tensors, descriptors, size
         self._consumers, self._retired = {}, []
         self._released = self._closed = False
@@ -54,6 +64,10 @@ class TransferCompletion:
         self._queue._check_process()
         if self._closed:
             raise RuntimeError('transfer completion is closed')
+
+    def _report(self):
+        request = self._group.native if self._slot is None else self._slot
+        return request.report
 
     def done(self):
         """Poll and finalize completed GPU work, including any D2H CPU transform."""
@@ -74,8 +88,9 @@ class TransferCompletion:
             if not self._released and any(t.is_cuda for t in self._tensors):
                 import torch
                 self._record_consumer(torch.cuda.current_stream(self._queue.device))
-            return GroupResult(self._tensors, self._descriptors,
-                               MappingProxyType(dict(self._group.native.report)))
+            if self._snapshot is None:
+                self._snapshot = _freeze_report(self._report())
+            return GroupResult(self._tensors, self._descriptors, self._snapshot)
 
     def wait_stream(self, stream=None):
         """H2D-only GPU dependency; does not synchronize the host."""
@@ -126,7 +141,7 @@ class TransferCompletion:
                 error = failure
             try:
                 self._native.wait()
-                self._queue._record(dict(self._group.native.report))
+                self._queue._record(self._snapshot or self._report())
             except Exception as failure:
                 # Native failures drain or quarantine all producer owners.
                 error = error or failure
@@ -143,7 +158,10 @@ class TransferCompletion:
                 error = error or failure
                 self._queue._closed = True
             self._closed = True
-            self._native = self._group = None
+            if self._slot is not None:
+                self._group._recycle(self._slot, error is not None)
+                self._slot = None
+            self._native = self._group = self._snapshot = None
             self._tensors, self._descriptors = (), ()
             self._consumers.clear()
             self._retired.clear()
@@ -223,8 +241,11 @@ class TransferQueue:
     def can_submit(self, group):
         self._check_process()
         with self._lock:
-            return (not self._closed and len(self._held) < self.max_in_flight and
-                    self._bytes + _output_bytes(group) <= self.max_output_bytes)
+            return self._fits(_output_bytes(group))
+
+    def _fits(self, size):
+        return (not self._closed and len(self._held) < self.max_in_flight and
+                self._bytes + size <= self.max_output_bytes)
 
     def submit(self, group, *, producer_stream=None):
         """Submit a fresh group; CPU input values must already be ready.
@@ -233,28 +254,38 @@ class TransferQueue:
         CPU-only sources are independent of model compute. An explicit producer
         stream orders GPU accesses, not CPU reads of asynchronously produced RAM.
         """
-        import torch
         self._check_process()
         if not isinstance(group, PreparedTransferGroup):
             raise TypeError('submit expects a PreparedTransferGroup')
+        return self._submit(group, _output_bytes(group), producer_stream=producer_stream)
+
+    def _submit(self, group, size, *, producer_stream=None, prepared=False, window=None):
+        import torch
+        self._check_process()
         with self._lock:
             if self._closed:
                 raise RuntimeError('transfer queue is closed')
             if group.device != self.device:
                 raise ValueError('group device differs from the transfer queue')
-            size = _output_bytes(group)
-            if not self.can_submit(group):
+            while window and not self._fits(size):
+                window.popleft().close()
+            if not self._fits(size):
                 raise BufferError('transfer queue output/slot budget exceeded; close a prior completion')
-            if producer_stream is None and any(r.direction == 'd2h' for r in group.requests):
+            if not prepared and producer_stream is None and any(r.direction == 'd2h' for r in group.requests):
                 producer_stream = torch.cuda.current_stream(self.device)
             if producer_stream is not None:
                 self._check_stream(producer_stream)
                 self._stream.wait_stream(producer_stream)
             with torch.cuda.stream(self._stream):
-                native, tensors, descriptors = _execute_transfer_group(group, submit=True,
-                    resources=self._resources, gather_threads=self.gather_threads,
-                    pinning=self.pinning, max_scratch_bytes=self.max_scratch_bytes)
-            handle = TransferCompletion(self, group, native, tensors, descriptors, size)
+                if prepared:
+                    native, tensors, slot = group._launch(self)
+                    descriptors = group.destinations
+                else:
+                    slot = None
+                    native, tensors, descriptors = _execute_transfer_group(group, submit=True,
+                        resources=self._resources, gather_threads=self.gather_threads,
+                        pinning=self.pinning, max_scratch_bytes=self.max_scratch_bytes)
+            handle = TransferCompletion(self, group, native, tensors, descriptors, size, slot)
             self._held.add(handle)
             self._bytes += size
             self._submitted += 1
@@ -326,7 +357,8 @@ class PrefetchWindow:
     it, so routing can explicitly determine the eligible expert sequence.
     """
 
-    def __init__(self, queue, groups):
+    def __init__(self, queue, groups, *, submit_names=None):
+        self._submit_names = submit_names
         self._queue, self._groups = queue, iter(groups)
         self._handles, self._last = deque(), None
         self._closed = False
@@ -345,9 +377,12 @@ class PrefetchWindow:
         except StopIteration:
             self.close()
             raise
-        while not self._queue.can_submit(group) and self._handles:
-            self._handles.popleft().close()
-        handle = self._queue.submit(group)
+        if self._submit_names is None:
+            while not self._queue.can_submit(group) and self._handles:
+                self._handles.popleft().close()
+            handle = self._queue.submit(group)
+        else:
+            handle = self._submit_names(group, self._handles)
         self._handles.append(handle)
         self._last = handle
         return handle.wait_stream()
