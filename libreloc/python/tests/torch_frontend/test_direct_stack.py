@@ -633,6 +633,7 @@ def test_native_compact_checks_all_storage_before_copy(cuda_device, compiler):
 
 @pytest.mark.gpu
 def test_native_compact_reuses_only_geometry(cuda_device, monkeypatch):
+    import weakref
     from reloc_torch import compat, transport
 
     ext = pytest.importorskip("pyreloc._pyreloc_torch")
@@ -642,13 +643,18 @@ def test_native_compact_reuses_only_geometry(cuda_device, monkeypatch):
         with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
             a, b = images(reverse)
             run = backend(torch.fx.symbolic_trace(reverse), (a, b))
+            b = b.clone()  # Keep the runtime owner distinct from example inputs.
             monkeypatch.setattr(transport, "_storage_view", lambda *args: pytest.fail("rebuilt view"))
             monkeypatch.setattr(transport, "ConcreteDescriptor", lambda *args: pytest.fail("rebuilt descriptor"))
             first = run(a, b)
             expected = reverse(a, b)
             a.add_(3)
-            b = b.clone().sub_(2)
-            second = run(a, b)
+            previous = weakref.ref(b)
+            b = torch.nn.Parameter(b.clone().sub_(2))
+            assert previous() is None
+            with torch.cuda.stream(torch.cuda.Stream()):
+                second = run(a, b)
+                torch.cuda.current_stream().synchronize()
             assert first.data_ptr() != second.data_ptr()
             for actual, ref in ((first, expected), (second, reverse(a, b))):
                 assert actual.device == ref.device and actual.stride() == ref.stride()
@@ -671,3 +677,35 @@ def test_native_compact_reuses_only_geometry(cuda_device, monkeypatch):
                 run(a, b)
     finally:
         backend.close()
+
+
+def test_compact_storage_rejects_overlaps_and_short_spans(compiler):
+    # No CUDA allocation needed. The build-only harness supplies storage
+    # addresses directly, including aliases that Torch cannot safely create.
+    harness = pytest.importorskip("_reloc_transfer_test")
+    a, b = images(pair)
+    layout = compiler.compile(recipe(pair, (a, b))).with_compact_stack().compact_stack
+    buffers = [(4096, a.nbytes, 0), (8192, b.nbytes, 0), (16384, layout.pitch, 0)]
+
+    def rejected(index, replacement, reason):
+        live = buffers.copy()
+        live[index] = replacement
+        assert reason in harness.reject_compact_storage(layout, live)
+
+    for i, (base, size, _) in enumerate(buffers):
+        rejected(i, (base, size+4, 4), "zero storage offset")
+        rejected(i, (base, size-1, 0), "does not fit")
+        rejected(i, (base+1, size, 0), "unaligned")
+    for base, size, _ in buffers[:2]:
+        rejected(2, (base+size-4, layout.pitch, 0), "overlaps")
+
+
+def test_compact_fake_metadata_without_live_handle():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from reloc_torch.ops import COMPACT_STACK_OP
+
+    with FakeTensorMode():
+        sources = [torch.empty(3, 5, 4), torch.empty(3, 3, 7)]
+        out = COMPACT_STACK_OP(sources, "missing", [123], torch.device("cuda:0"))
+        assert out.shape == (123,) and out.stride() == (1,) and out.storage_offset() == 0
+        assert out.device == torch.device("cuda:0") and out.dtype == torch.float32
