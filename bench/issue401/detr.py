@@ -16,6 +16,7 @@ PAIRS = {0: ((42102, 298251), (1333, 512), (331, 1333)),
 
 class DETR(Study):
     staging_limit = None
+    timer = None
     samples = 20
     execution = dict(backend="inductor", dynamic=False, fullgraph=True, mode="inference",
                      consumer="eager_detr", stream="nondefault", pinning="pageable",
@@ -140,7 +141,7 @@ class DETR(Study):
 
         return measure(pixels, batch.images, self.wires(name), decision, selection_us, rng,
                        dynamic=False, make_backend=self.backend, counters=self.counters, check=check,
-                       consumer=detect if reference is not None else None, blocks=self.samples,
+                       consumer=detect if reference is not None else None, blocks=self.samples, timer=self.timer,
                        trace_prefix=f"430:{name}" if trace else None)
 
 

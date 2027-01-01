@@ -28,8 +28,10 @@ add_library(reloc_runtime SHARED
   src/DispatchResourcePool.cpp
   src/Bind.cpp
   src/bind/Tensor.cpp
+  src/bind/Placement.cpp
   src/bind/DispatchGroup.cpp
   src/runtime/Storage.cpp
+  src/runtime/Placement.cpp
   src/runtime/DispatchGroup.cpp
   src/Execute.cpp
   src/Transpose.cpp

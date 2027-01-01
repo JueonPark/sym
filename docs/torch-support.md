@@ -395,6 +395,14 @@ stack operand order. A single stream synchronization completes both uploads.
 The backing stays live through its two CHW views and their Inductor consumer.
 The original padding values, pad positions and stack remain in FX.
 
+With the optional Torch extension and an indexed CUDA destination, the
+graph handle owns three bound tensor specifications. Each call passes the
+two live tensors and a fresh backing to one native check and submission.
+All three storage offsets must be zero. The adapter reads the current Torch
+stream on every call. Builds without the bridge and unindexed destinations
+continue to use the Python descriptor path. Execution errors propagate
+without replay.
+
 The `stack_scratch_bytes` option caps this plan's compact device allocation
 at 32 MiB by default. The required capacity is the sum of the two unpadded
 image sizes. A smaller cap gives `stack_scratch_limit` before registration.

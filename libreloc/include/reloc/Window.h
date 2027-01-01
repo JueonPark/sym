@@ -52,10 +52,12 @@ public:
 
 private:
   friend class WindowProgram;
+  friend class CompactPlacement;
   PlacementLayout() = default;
 #ifdef RELOC_ENABLE_CUDA
-  std::optional<std::string> executeCuda(const std::vector<BufferView> &inputs,
-                                         const BufferView &output, void *stream,
+  std::optional<std::string> executeCuda(const uintptr_t *inputs,
+                                         uintptr_t output, int device,
+                                         void *stream,
                                          std::shared_ptr<void> owners) const;
 #endif
   std::vector<WindowTensor> sources;

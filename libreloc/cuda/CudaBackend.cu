@@ -401,17 +401,17 @@ static cudaError_t submitBox(const PlacementLayout::Box &box, uintptr_t base,
 }
 
 std::optional<std::string>
-PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
-                             const BufferView &output, void *stream,
+PlacementLayout::executeCuda(const uintptr_t *inputs, uintptr_t output,
+                             int device, void *stream,
                              std::shared_ptr<void> owners) const {
-  DeviceScope scope(output.device);
+  DeviceScope scope(device);
   if (scope.status != cudaSuccess)
     return cudaGetErrorString(scope.status);
   int ordinal = -1;
   std::string error;
-  if (!cudaPointerDevice(reinterpret_cast<void *>(output.base), ordinal, error))
+  if (!cudaPointerDevice(reinterpret_cast<void *>(output), ordinal, error))
     return error;
-  if (ordinal != output.device || !owners)
+  if (ordinal != device || !owners)
     return "placement requires the destination device and strong owners";
   if (stack) {
     // All source pitches are at most the destination pitch. Reject
@@ -426,6 +426,14 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
       for (const auto &box : *boxes)
         if ((box.rows > 1 || box.planes > 1) && box.pitch > limit)
           return "padded stack rectangle exceeds the device pitch limit";
+#if CUDART_VERSION >= 13000
+    // Torch obtains the current stream by destination ordinal. Check the
+    // raw handle too on toolkits exposing its owning device.
+    int streamDevice = -1;
+    status = cudaStreamGetDevice(asStream(stream), &streamDevice);
+    if (status != cudaSuccess || streamDevice != ordinal)
+      return "placement stream belongs to a different device";
+#endif
     cudaStreamCaptureStatus capture;
     status = cudaStreamIsCapturing(asStream(stream), &capture);
     if (status != cudaSuccess || capture != cudaStreamCaptureStatusNone)
@@ -442,24 +450,24 @@ PlacementLayout::executeCuda(const std::vector<BufferView> &inputs,
   cudaError_t status = cudaSuccess;
   if (stack) {
     for (const auto &box : stack->fills) {
-      status = submitBox(box, output.base, nullptr, asStream(stream));
+      status = submitBox(box, output, nullptr, asStream(stream));
       if (status != cudaSuccess)
         break;
     }
   }
-  for (size_t i = 0; i < inputs.size() && status == cudaSuccess; ++i) {
+  for (size_t i = 0; i < sources.size() && status == cudaSuccess; ++i) {
     if (stack && !stack->uploads.empty()) {
-      status = submitBox(stack->uploads[i], output.base,
-                         reinterpret_cast<const void *>(inputs[i].base),
+      status = submitBox(stack->uploads[i], output,
+                         reinterpret_cast<const void *>(inputs[i]),
                          asStream(stream));
       continue;
     }
     auto [planes, rows, width] = regions[i];
     for (int64_t plane = 0; plane < planes; ++plane) {
-      auto *dst = reinterpret_cast<void *>(output.base + prefixes[i] +
+      auto *dst = reinterpret_cast<void *>(output + prefixes[i] +
                                            plane * rowCount * rowPitch);
       auto *src =
-          reinterpret_cast<const void *>(inputs[i].base + plane * rows * width);
+          reinterpret_cast<const void *>(inputs[i] + plane * rows * width);
       // One dense backing needs no pitch and can exceed the device's pitch
       // limit.
       if (!stack && rows == 1 && width == rowPitch)

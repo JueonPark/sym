@@ -292,6 +292,19 @@ def execute_split(entry, source, axis, sizes, device, drop_axis=False):
         return list(result.tensors)
 
 
+def prepare_compact(artifact, device, scratch_bytes):
+    """Bind once per handle. An unindexed device follows Torch at invocation."""
+    from .fast import _load_native_views
+
+    bridge = getattr(_load_native_views(), "CompactPlacement", None)
+    if bridge is None or device.index is None:
+        return None
+    # The option accepts arbitrary Python integers. Only the required bytes
+    # need to cross the size_t boundary for a larger budget.
+    budget = min(scratch_bytes, artifact.compact_stack.pitch)
+    return bridge(artifact.compact_stack, device.index, budget), artifact.compact_shape, device
+
+
 def execute_placement(entry, sources, out_shape, device):
     """Validate every slot before submitting the first blocking H2D."""
     import torch
@@ -301,6 +314,20 @@ def execute_placement(entry, sources, out_shape, device):
     if entry.closed:
         raise RuntimeError("execution entry is closed")
     artifact = entry.compiled
+    if entry.compact_placement is not None:
+        placement, shape, expected_device = entry.compact_placement
+        if tuple(out_shape) != shape or device != expected_device:
+            raise RuntimeError("placement signature mismatch")
+        entry.runtime._require_open()
+        with suspend_interception():
+            out = torch.empty(shape, dtype=torch.float32, device=device)
+            entry.diagnostics.increment("runtime_executions")
+            placement.execute(sources, out)
+            entry.diagnostics.increment("compact_stack_payload_bytes", out.nbytes)
+            entry.diagnostics.increment("compact_stack_copy_calls", len(sources))
+            entry.diagnostics.record_execution("native", fx_region=entry.fx_region)
+            return out
+
     recipe = artifact.recipe
     packed = isinstance(recipe, (RepeatedReadRecipe, UnbindRecipe))
     kind = recipe.kind if isinstance(recipe, RepeatedReadRecipe) else "unbind"

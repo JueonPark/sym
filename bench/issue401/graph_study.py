@@ -66,7 +66,7 @@ def compare(cases, selected, paths, samples=SAMPLES):
 
 
 def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backend, counters,
-            check, consumer=None, blocks=SAMPLES, trace_prefix=None):
+            check, consumer=None, blocks=SAMPLES, trace_prefix=None, timer=None):
     import torch
     from bench.issue333.padded_stack import timed
     from reloc_torch import compat
@@ -76,6 +76,7 @@ def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backe
 
     graphs, owners, runs = {}, {}, {"eager": fn}
     first, peaks, samples = {}, {}, []
+    submissions = []
     with ExitStack() as stack:
         def compiler(arm, path):
             if path != FX:
@@ -99,7 +100,7 @@ def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backe
         order = list(runs)
         for i in range(1 + WARMUPS + blocks):
             rng.shuffle(order)
-            block = {}
+            block, submitted = {}, {}
             for arm in order:
                 if arm in owners:
                     owners[arm].stats()  # Retire the previous completed group.
@@ -107,10 +108,11 @@ def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backe
                 marker = (torch.cuda.nvtx.range(f"{trace_prefix}:{arm}:{i-WARMUPS-1}")
                           if trace_prefix and i > WARMUPS else nullcontext())
                 with marker:
-                    if consumer is None:
-                        out, ms, peak = timed(lambda: run(*args))
+                    call = (lambda: run(*args)) if consumer is None else (lambda: consumer(run(*args)))
+                    if timer is None:
+                        out, ms, peak = timed(call)
                     else:
-                        out, ms, peak = timed(lambda: consumer(run(*args)))
+                        out, ms, peak, submitted[arm] = timer(call)
                 check(arm, out)
                 del out
                 if i == 0:
@@ -120,11 +122,15 @@ def measure(fn, args, paths, decision, selection_us, rng, *, dynamic, make_backe
                     block[arm] = 1000*ms
             if block:
                 samples.append(block)
+                if submitted:
+                    submissions.append(submitted)
         for arm, owner in owners.items():
             stats = owner.stats()
             graphs[arm]["stats"] = {key: stats[key] for key in counters}
         case = dict(graphs=graphs, decision=decision, selection_us=selection_us, first_us=first,
                     peak_cuda_bytes=peaks, samples=samples)
+        if submissions:
+            case["submission_us"] = submissions
         return case
 
 
