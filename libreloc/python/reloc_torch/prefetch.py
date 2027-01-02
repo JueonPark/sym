@@ -1,4 +1,4 @@
-"""Compile-only host schedules for two independent uploads in one capture.
+"""Compile-only host schedules for uploads and consumer partitions in one capture.
 
 The host graph is an effect program, never an input to AOT. Its driver is
 deliberately unbound. Only the original graph or the pure compute regions
@@ -50,7 +50,7 @@ def _region(nodes):
     return GraphModule({}, graph), inputs, outputs
 
 
-def _host_graph(gm, parts, uploads, keep_first, *, lookahead):
+def _host_graph(gm, parts, uploads, sources, last_region, *, lookahead):
     """Thread an explicit submission token through every effect up to return.
 
     A launch consumes the ready source and returns a ticket. Wait yields the
@@ -67,8 +67,8 @@ def _host_graph(gm, parts, uploads, keep_first, *, lookahead):
         token = graph.call_method(method, (driver, *args, token))
         return token
 
-    def launch(node):
-        return emit('launch', node.name, env[node.all_input_nodes[0]])
+    def launch(i):
+        return emit('launch', uploads[i].name, env[sources[i]])
 
     def compute(i):
         _, inputs, outputs = parts[i]
@@ -76,25 +76,20 @@ def _host_graph(gm, parts, uploads, keep_first, *, lookahead):
         for j, n in enumerate(outputs):
             env[n] = graph.call_function(operator.getitem, (results, j))
 
-    first, second = uploads
-    # Ready covers *both* producers before submission. On a side stream
-    # the driver must order DMA after producer readiness, never after a
-    # future compute that itself requires the copy.
-    emit('ready', tuple(env[n.all_input_nodes[0]] for n in uploads))
-    first_ticket = launch(first)
-    env[first] = emit('wait', first.name, first_ticket)
-    if lookahead:
-        ticket = launch(second)
-    compute(0)
-    if not keep_first:
-        emit('release', first.name, env[first])
-    if not lookahead:
-        ticket = launch(second)
-    env[second] = emit('wait', second.name, ticket)
-    compute(1)
-    if keep_first:
-        emit('release', first.name, env[first])
-    emit('release', second.name, env[second])
+    # Guard every producer before the first submission. A side-stream
+    # launch needs producer readiness even when the source is shared.
+    emit('ready', tuple(env[n] for n in dict.fromkeys(sources)))
+    ticket = launch(0)
+    for i, upload in enumerate(uploads):
+        if i and not lookahead:
+            ticket = launch(i)
+        env[upload] = emit('wait', upload.name, ticket)
+        if lookahead and i + 1 < len(uploads):
+            ticket = launch(i + 1)
+        compute(i)
+        for slot, last in zip(uploads, last_region, strict=True):
+            if i == last:
+                emit('release', slot.name, env[slot])
     output = next(n for n in gm.graph.nodes if n.op == 'output')
     graph.output(emit('finish', map_arg(output.args[0], env.__getitem__)))
     graph.lint()
@@ -144,10 +139,12 @@ def lower(gm, examples, importer):
 
     parts = _region(left), _region(right)
     keep_first = names[first.last_use] in right
+    sources = tuple(names[row.source] for row in rows)
+    last = (int(keep_first), 1)
     sizes = [prod(c.recipe.shape) * ELEMENT_BYTES[c.recipe.dtype] for c in candidates]
-    serial = Variant('upload.v1/serial', _host_graph(gm, parts, (a, b), keep_first, lookahead=False),
+    serial = Variant('upload.v1/serial', _host_graph(gm, parts, (a, b), sources, last, lookahead=False),
                      ('current', 'current'), sum(sizes) if keep_first else max(sizes), sum(sizes))
-    ahead = Variant('upload.v1/lookahead', _host_graph(gm, parts, (a, b), keep_first, lookahead=True),
+    ahead = Variant('upload.v1/lookahead', _host_graph(gm, parts, (a, b), sources, last, lookahead=True),
                     ('current', 'copy'), sum(sizes), sum(sizes))
     return Schedules((intact, serial, ahead), rows, transfers=candidates,
                      regions=tuple(part[0] for part in parts))
