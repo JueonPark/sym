@@ -66,6 +66,15 @@ def _window(spec, op, drop):
     return TensorSpec(tuple(shape), tuple(strides), offset, spec.dtype)
 
 
+def _matrix_transpose(node):
+    import torch
+    # Dynamo and symbolic_trace spell the same rank-two .T differently.
+    return (node.op == 'call_function' and not node.kwargs and
+            ((node.target is getattr and node.args[1:] == ('T',)) or
+             (node.target in (torch.ops.aten.numpy_T, torch.ops.aten.numpy_T.default)
+              and len(node.args) == 1)))
+
+
 def _view(node, spec, kind):
     """Compose static coordinate maps without indexing a fake CUDA tensor."""
     shape, strides = spec.shape, spec.strides
@@ -74,7 +83,9 @@ def _view(node, spec, kind):
         for op, drop in _windows(node, shape):
             spec = _window(spec, op, drop)
         return spec
-    if node.target is getattr and node.args[1:] == ('T',) and rank == 2:
+    if _matrix_transpose(node):
+        if rank != 2:
+            raise _Reject('unsupported_view')
         return replace(spec, shape=shape[::-1], strides=strides[::-1])
     if 'reloc_reason' in node.meta:
         raise _Reject(node.meta['reloc_reason'])
@@ -157,7 +168,7 @@ def _trace(nodes, start, spec, captured_empty):
                 elif effect in ('compute', 'copy'):
                     role = 'consumer'
                 elif (effect == 'view' or node.target is operator.getitem
-                      or (node.target is getattr and node.args[1:] == ('T',))):
+                      or _matrix_transpose(node)):
                     paths[node] = _view(node, region, kind), copies, None
                     continue
                 else:
@@ -175,6 +186,10 @@ def _trace(nodes, start, spec, captured_empty):
 def analyze_consumer_reads(gm, example_inputs=None):
     """Return ordered logical uses. The original movement fences remain binding."""
     nodes = tuple(normalize_graph(gm, example_inputs).graph.nodes)
+    return _reports(gm, nodes, example_inputs)
+
+
+def _reports(gm, nodes, example_inputs):
     roots = [n for n in nodes if n.op == 'placeholder']
     examples = dict(zip(roots, example_inputs or ()))
     names = {n.name: n for n in nodes}
