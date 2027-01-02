@@ -166,7 +166,9 @@ def test_region_output_is_forwarded_to_later_consumer(lower):
         a = upload(x)
         p = torch.cat((a, a))
         b = upload(y)
-        return p, torch.sin(b) + p[:3]
+        # CPU-only PyTorch cannot evaluate Python slicing on fake CUDA
+        # tensors. narrow normalizes to the equivalent ATen slice.
+        return p, torch.sin(b) + p.narrow(0, 0, 3)
 
     plans = lower(capture(dependent))
     assert plans.rejection is None
