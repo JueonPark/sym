@@ -24,6 +24,7 @@ __all__ = (
     "normalize_graph",
     "import_graph",
     "analyze_uploads",
+    "analyze_consumer_reads",
     "CompilerClient",
     "CompiledRecipe",
     "UnsupportedRecipe",
@@ -169,6 +170,10 @@ def __getattr__(name):
 
         globals().update(import_graph=import_graph, normalize_graph=normalize_graph)
         return globals()[name]
+    if name == "analyze_consumer_reads":
+        from .consumer_reads import analyze_consumer_reads
+        globals()[name] = analyze_consumer_reads
+        return analyze_consumer_reads
     if name == "analyze_uploads":
         from .upload_analysis import analyze_uploads
         globals()[name] = analyze_uploads

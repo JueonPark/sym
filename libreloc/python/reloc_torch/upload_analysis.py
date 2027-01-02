@@ -134,6 +134,10 @@ def analyze_uploads(gm, example_inputs=None):
     """
     nodes = tuple(normalize_graph(gm, example_inputs).graph.nodes)
     examples = dict(zip((n for n in nodes if n.op == 'placeholder'), example_inputs or ()))
+    return _analyze_nodes(nodes, examples)
+
+
+def _analyze_nodes(nodes, examples):
     positions = {n: i for i, n in enumerate(nodes)}
     uploads = {}
     effects = {}
