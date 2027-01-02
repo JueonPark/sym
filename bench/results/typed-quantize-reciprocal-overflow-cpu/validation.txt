@@ -1,0 +1,57 @@
+..                                                                       [100%]
+2 passed in 0.51s
+Focused pytest exit status: 0
+
+........................................................................ [ 22%]
+sssEEEEEEEEEEEEEEEEEEE.................................................. [ 45%]
+........................................................................ [ 67%]
+........................................................................ [ 90%]
+....F............F.............                                          [100%]
+=========================== short test summary info ============================
+FAILED libreloc/python/tests/test_typed_conformance.py::test_re_export_is_byte_identical[cast_transpose_bf16]
+FAILED libreloc/python/tests/test_typed_conformance.py::test_re_export_is_byte_identical[widen_bf16_reshape]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_symbolic_native_execution_and_accounting[8-5-3]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_symbolic_native_execution_and_accounting[3-129-11]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_symbolic_native_execution_and_accounting[19-1-7]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_fresh_process_only_needs_saved_wire_and_runtime
+ERROR libreloc/python/tests/test_indexed_plan.py::test_decoder_rejects_corruption_and_wrong_loaders
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_invalid_values_and_shapes[values0-symbols0]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_invalid_values_and_shapes[values1-symbols1]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_invalid_values_and_shapes[values2-symbols2]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_invalid_values_and_shapes[values3-symbols3]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_invalid_values_and_shapes[values4-symbols4]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_invalid_values_and_shapes[values5-symbols5]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_invalid_values_and_shapes[values6-symbols6]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_invalid_values_and_shapes[values7-symbols7]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_index_descriptor_and_bytes[operand0]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_index_descriptor_and_bytes[operand1]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_index_descriptor_and_bytes[operand2]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binder_rejects_index_descriptor_and_bytes[operand3]
+ERROR libreloc/python/tests/test_indexed_plan.py::test_symbolic_result_must_agree_with_both_operands
+ERROR libreloc/python/tests/test_indexed_plan.py::test_binding_owns_index_values
+2 failed, 295 passed, 3 skipped, 19 errors in 9.02s
+Torch-free pytest exit status: 1
+
+........................................................................ [ 24%]
+sss..................................................................... [ 48%]
+........................................................................ [ 72%]
+........................................................................ [ 96%]
+..........                                                               [100%]
+=========================== short test summary info ============================
+SKIPPED [3] libreloc/python/tests/test_gpu.py:29: pyreloc built without RELOC_ENABLE_CUDA
+295 passed, 3 skipped, 2 deselected in 8.77s
+Filtered Torch-free pytest exit status: 0
+
+Internal ctest changing into directory: /tmp/sym-d1-reciprocal-overflow.YMAM2K/build
+Test project /tmp/sym-d1-reciprocal-overflow.YMAM2K/build
+    Start 2: reloc-runtime-mlir-free
+1/3 Test #2: reloc-runtime-mlir-free ...........   Passed    0.01 sec
+    Start 3: reloc-runtime-no-mlir-includes
+2/3 Test #3: reloc-runtime-no-mlir-includes ....   Passed    0.39 sec
+    Start 4: pyreloc-transfer-harness-import
+3/3 Test #4: pyreloc-transfer-harness-import ...   Passed    0.01 sec
+
+100% tests passed, 0 tests failed out of 3
+
+Total Test time (real) =   0.41 sec
+Selected CTest exit status: 0
