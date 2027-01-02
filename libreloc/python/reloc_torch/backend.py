@@ -474,6 +474,17 @@ class RelocBackend:
         entry.handle = f"eager/{direction}/{dtype}/rank{src.dim()}"
         return entry
 
+    def prefetch_schedules(self, gm, example_inputs=None):
+        """Inspect conditional upload schedules before FX rewrite. No dispatch."""
+        from .prefetch import lower
+
+        self._require_open()
+        _require_inference()
+        if (self._compute_backend != "inductor" or self._stack_plan is not None
+                or self._stack_h2d != "staged" or self._consumer_layout):
+            raise ValueError("prefetch_schedules requires Inductor without layout or stack overrides")
+        return lower(gm, example_inputs, self.importer)
+
     def stack_plans(self, gm, example_inputs):
         """Inspect static feasibility without FX edits, handles or CUDA work.
 
